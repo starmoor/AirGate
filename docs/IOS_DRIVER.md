@@ -1,0 +1,38 @@
+# iOS Platform Driver Internals
+
+Verified on iPhone 15 Pro, iOS 17.2, roothide Dopamine 3 (`arm64e`).
+
+## 1. Wi-Fi Concurrency (`wifid`)
+
+- Modern Apple Broadcom SoCs (RSDB) natively support `STA + SoftAP` and `STA + AWDL + SoftAP` concurrency (`en0` + `ap1` + `awdl0`).
+- On older chips or specific band/compatibility transitions, `/usr/sbin/wifid` forcibly disconnects `en0` by calling internal C function `WiFiDeviceManagerDisassociate(mgr, dev, reason)` with `reason == 0x3ef` (`1007`, logged as `"Enabling SoftAP. Now disconnecting from %@"` / `"Enabling MIS. Now disconnecting from %@"`).
+- **Dynamic Symbol Resolution**: `AirGateWiFi.dylib` locates `WiFiDeviceManagerDisassociate` at runtime with zero hardcoded offsets by scanning the main `MH_EXECUTE` image's `__TEXT,__cstring` for `"WiFiDeviceManagerDisassociate"`, finding the `ADRP + ADD` xref in `__TEXT,__text`, and walking backwards to `pacibsp` (`0xd503237f`).
+- **Safety**: Only `reason == 0x3ef` is suppressed when `hotspot.keep_wifi_connected == true`. Manual disconnects, roaming, and AWDL/AirDrop/AirPlay are untouched.
+
+## 2. Uplink Routing & Bridging (`misd`)
+
+- `/usr/libexec/misd` (`MobileInternetSharing`) manages `bridge100` (which bridges `ap1`, USB tether interfaces, and Bluetooth PAN), `bootpd` DHCP, and XNU `PacketFilter.framework` NAT/NAT64/NAT66 rules.
+- **Uplink Override**: `misd` queries the external interface name via Objective-C method `-[misCTClientSharedInstance getTetheringInterfaceName:(char *)ifname]` (returns `0` on success, writes BSD interface name up to `IFNAMSIZ`).
+  - Returning `"en0"` configures `bridge100` NAT and IPv6 prefix delegation against Wi-Fi (verified live on iOS 17.2: `bridge100` receives the upstream router's IPv6 prefix and routes IPv4/IPv6 over `en0`).
+  - Returning `"utunX"` routes hotspot clients through an active VPN/proxy tunnel (e.g., Shadowrocket).
+  - Returning `"en1"` / `"en2"` / `"anpi0"` routes hotspot clients through a USB Ethernet adapter.
+- **Wi-Fi to USB Tethering**: Because `misd` bridges USB tethering interfaces into the same `bridge100`, overriding the external interface to `en0` natively enables Wi-Fi-to-USB sharing with zero extra NAT code.
+- **Offline Cellular / Airplane Mode**: When cellular data is off, `misCTClientSharedInstance` reports data plan disabled or tethering inactive. `AirGateMIS.dylib` hooks `isDataPlanEnabled:` and `misPdpMaxHosts` (when configured) to allow non-cellular uplinks.
+- **Note on Cellular Assertion**: When `uplink.allow_offline_cellular` is enabled and a non-cellular uplink is active, `misd` still expects connection state callbacks; further refinement in M1/M2 verifies full Airplane Mode activation.
+
+## 3. Roothide & Entitlements
+
+- All binaries targeting system daemons (`wifid`, `misd`) must be fat `arm64 + arm64e`.
+- `airgated` and `airgatectl` require roothide sandbox-escape entitlements (`platform-application`, `com.apple.private.security.no-sandbox`, `AppBundles`, `AppDataContainers`).
+- LaunchDaemon plist at `/Library/LaunchDaemons/com.starmoor.airgated.plist` must be `0644 root:wheel`.
+- Runtime writable paths (config, socket, logs) live strictly under `jbroot("/var/...")`.
+
+## 4. Android Porting Correspondence
+
+| AirGate Concept | iOS Driver | Android Equivalent |
+|---|---|---|
+| STA + SoftAP Concurrency | `wifid` (`en0` + `ap1`) | `WifiManager` / `SoftApManager` (`wlan0` + `wlan1`/`ap0`) |
+| Downstream Bridge | `bridge100` (`misd` + `bootpd`) | `TetheringManager` / `dnsmasq` |
+| Uplink NAT & Redirect | XNU `/dev/pf` (`PacketFilter`) | `nftables` / `iptables` + `ip rule` / `ip route` |
+| Client Telemetry | `ARP` + `getifaddrs` + `pf` | `/proc/net/arp` + `netlink` + `xt_quota` |
+| On-Demand Capture | `/dev/bpf*` | `AF_PACKET` / `libpcap` |

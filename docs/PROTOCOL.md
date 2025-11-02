@@ -1,0 +1,143 @@
+# AirGate Control Protocol (v1)
+
+Platform-neutral control protocol shared across iOS (`airgated`), future Android ports, `airgatectl`, UI frontends, and external orchestrators (e.g., Axon).
+
+## Transport
+
+- **Socket**: Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`).
+  - iOS roothide: `jbroot("/var/run/airgate.sock")`
+  - iOS rootless: `/var/jb/var/run/airgate.sock`
+  - Android (planned): `/data/local/tmp/airgate.sock` or abstract `@airgate`
+- **Framing**: Newline-delimited JSON (NDJSON). One JSON-RPC 2.0 object per line (`\n`).
+- **Permissions**: Socket mode `0660` (root:wheel on iOS) or configurable group for trusted local clients.
+
+## Config Schema (`/var/mobile/Library/Preferences/com.starmoor.airgate.json` under jbroot)
+
+```json
+{
+  "version": 1,
+  "enabled": true,
+  "uplink": {
+    "mode": "auto",
+    "interface": "",
+    "allow_offline_cellular": false,
+    "failover_enabled": false,
+    "fallback_interface": "pdp_ip0"
+  },
+  "hotspot": {
+    "max_hosts": 0,
+    "keep_wifi_connected": true,
+    "carplay_yield": true
+  },
+  "telemetry": {
+    "enabled": false,
+    "interval_ms": 2000
+  },
+  "redirect": {
+    "enabled": false,
+    "rules": []
+  },
+  "capture": {
+    "enabled": false
+  }
+}
+```
+
+### Uplink Modes
+
+| Mode | Resolution Behavior |
+|---|---|
+| `native` | Passthrough to OS default (cellular). |
+| `wifi` | Force primary Wi-Fi station interface (`en0` on iOS, `wlan0` on Android). |
+| `vpn` | Auto-select active VPN/TUN interface (`utun*` with VPN agent/route on iOS, `tun0` on Android), or explicit `uplink.interface`. |
+| `usb` | Auto-select active USB Ethernet uplink (`en1`/`en2`/`anpi*` on iOS, `eth0`/`usb0` on Android), or explicit `uplink.interface`. |
+| `interface` | Use exact BSD/Linux interface name in `uplink.interface`. |
+| `auto` | Priority order: active `usb` -> active `vpn` -> active `wifi` -> `native`. |
+
+## JSON-RPC 2.0 Methods
+
+### `system.ping`
+Health check and daemon metadata.
+- **Params**: `{}`
+- **Result**: `{ "pong": true, "version": "0.1.0", "platform": "ios", "pid": 1234, "uptime_sec": 42 }`
+
+### `network.interfaces`
+Enumerate all candidate uplink and downlink interfaces.
+- **Params**: `{}`
+- **Result**:
+```json
+{
+  "interfaces": [
+    {
+      "name": "en0",
+      "kind": "wifi",
+      "up": true,
+      "running": true,
+      "ipv4": "192.168.2.19",
+      "ipv6": "2409:8a02:...",
+      "mac": "02:b1:46:8f:ff:98",
+      "rx_bytes": 123456,
+      "tx_bytes": 654321
+    }
+  ]
+}
+```
+`kind` enum: `wifi`, `cellular`, `vpn`, `usb`, `ap`, `bridge`, `loopback`, `other`.
+
+### `gateway.status`
+Current gateway state, resolved uplink, downlink bridge state, and active client count.
+- **Params**: `{}`
+- **Result**:
+```json
+{
+  "enabled": true,
+  "hotspot_active": true,
+  "bridge_interface": "bridge100",
+  "bridge_ipv4": "172.20.10.1",
+  "ap_active": true,
+  "uplink_mode": "wifi",
+  "resolved_uplink": "en0",
+  "effective_uplink": "en0",
+  "clients_count": 1,
+  "telemetry_enabled": false,
+  "redirect_enabled": false,
+  "capture_active": false
+}
+```
+
+### `config.get`
+Return full current configuration object.
+
+### `config.set`
+Partial or full configuration update (atomic write + live notification).
+- **Params**: Partial JSON matching the config schema (e.g. `{ "uplink": { "mode": "vpn" } }`).
+- **Result**: Updated full config object + `{ "resolved_uplink": "utun11" }`.
+
+### `clients.list` (M2)
+List downstream clients attached to the hotspot bridge (ARP/DHCP + optional live throughput when `telemetry.enabled == true`).
+
+### `redirect.set` / `redirect.clear` (M2)
+Manage PF transparent `rdr` rules for development traffic interception/modification:
+```json
+{
+  "client_ip": "172.20.10.4",
+  "proto": "tcp",
+  "dst_ports": [80, 443],
+  "target_host": "192.168.2.10",
+  "target_port": 8888
+}
+```
+
+### `capture.start` / `capture.stop` (M2)
+On-demand BPF/pcap capture on a selected interface with optional BPF filter and auto-stop timeout.
+
+## Error Codes
+
+| Code | Meaning |
+|---|---|
+| `-32600` | Invalid JSON-RPC request |
+| `-32601` | Method not found |
+| `-32602` | Invalid parameters |
+| `-32001` | Requested uplink interface not available |
+| `-32002` | Feature disabled in config |
+| `-32003` | Platform driver error (PF / socket / permission) |
