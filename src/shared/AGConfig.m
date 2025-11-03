@@ -1,0 +1,241 @@
+#import "AGConfig.h"
+#import "AGPaths.h"
+#import <arpa/inet.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <net/if_dl.h>
+#import <netinet/in.h>
+#import <sys/stat.h>
+
+NSDictionary *AGConfigDefault(void) {
+    return @{
+        @"version": @1,
+        @"enabled": @YES,
+        @"uplink": @{
+            @"mode": @"wifi",
+            @"interface": @"",
+            @"allow_offline_cellular": @NO,
+            @"failover_enabled": @NO,
+            @"fallback_interface": @"pdp_ip0"
+        },
+        @"hotspot": @{
+            @"max_hosts": @0,
+            @"keep_wifi_connected": @YES,
+            @"carplay_yield": @YES
+        },
+        @"telemetry": @{
+            @"enabled": @NO,
+            @"interval_ms": @2000
+        },
+        @"redirect": @{
+            @"enabled": @NO,
+            @"rules": @[]
+        },
+        @"capture": @{
+            @"enabled": @NO
+        }
+    };
+}
+
+NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch) {
+    NSMutableDictionary *merged = [base mutableCopy];
+    for (NSString *key in patch) {
+        id patchVal = patch[key];
+        id baseVal = merged[key];
+        if ([baseVal isKindOfClass:[NSDictionary class]] && [patchVal isKindOfClass:[NSDictionary class]]) {
+            merged[key] = AGConfigMerge(baseVal, patchVal);
+        } else {
+            merged[key] = patchVal;
+        }
+    }
+    return [merged copy];
+}
+
+NSDictionary *AGConfigLoad(void) {
+    NSDictionary *defaults = AGConfigDefault();
+    NSData *data = [NSData dataWithContentsOfFile:AGConfigPath()];
+    if (!data) return defaults;
+
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return defaults;
+    return AGConfigMerge(defaults, obj);
+}
+
+BOOL AGConfigSave(NSDictionary *config, NSError **error) {
+    NSString *path = AGConfigPath();
+    NSString *dir = [path stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+
+    NSData *data = [NSJSONSerialization dataWithJSONObject:config
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:error];
+    if (!data) return NO;
+
+    NSString *tmpPath = [path stringByAppendingString:@".tmp"];
+    if (![data writeToFile:tmpPath options:0 error:error]) return NO;
+    chmod(tmpPath.UTF8String, 0644);
+    if (rename(tmpPath.UTF8String, path.UTF8String) != 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        }
+        return NO;
+    }
+    return YES;
+}
+
+static NSString *AGClassifyInterface(NSString *name) {
+    if ([name isEqualToString:@"en0"]) return @"wifi";
+    if ([name hasPrefix:@"ap"]) return @"ap";
+    if ([name hasPrefix:@"bridge"]) return @"bridge";
+    if ([name hasPrefix:@"pdp_ip"]) return @"cellular";
+    if ([name hasPrefix:@"utun"] || [name hasPrefix:@"ipsec"]) return @"vpn";
+    if ([name hasPrefix:@"en"] || [name hasPrefix:@"anpi"]) return @"usb";
+    if ([name hasPrefix:@"lo"]) return @"loopback";
+    return @"other";
+}
+
+static BOOL AGIsLinkLocalV4(NSString *ip) {
+    return [ip hasPrefix:@"169.254."] || [ip hasPrefix:@"127."];
+}
+
+NSArray<NSDictionary *> *AGListInterfaces(void) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return @[];
+
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *map = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name) continue;
+        NSString *name = [NSString stringWithUTF8String:ifa->ifa_name];
+        NSMutableDictionary *entry = map[name];
+        if (!entry) {
+            BOOL up = (ifa->ifa_flags & IFF_UP) != 0;
+            BOOL running = (ifa->ifa_flags & IFF_RUNNING) != 0;
+            entry = [@{
+                @"name": name,
+                @"kind": AGClassifyInterface(name),
+                @"up": @(up),
+                @"running": @(running),
+                @"ipv4": @"",
+                @"ipv6": @"",
+                @"mac": @"",
+                @"rx_bytes": @0,
+                @"tx_bytes": @0
+            } mutableCopy];
+            map[name] = entry;
+            [order addObject:name];
+        }
+
+        if (!ifa->ifa_addr) continue;
+        sa_family_t family = ifa->ifa_addr->sa_family;
+
+        if (family == AF_INET) {
+            char buf[INET_ADDRSTRLEN] = {0};
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
+                entry[@"ipv4"] = [NSString stringWithUTF8String:buf];
+            }
+        } else if (family == AF_INET6) {
+            char buf[INET6_ADDRSTRLEN] = {0};
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+            if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) {
+                NSString *v6 = [NSString stringWithUTF8String:buf];
+                // Prefer non-link-local IPv6
+                if ([entry[@"ipv6"] length] == 0 || ![v6 hasPrefix:@"fe80:"]) {
+                    entry[@"ipv6"] = v6;
+                }
+            }
+        } else if (family == AF_LINK) {
+            struct sockaddr_dl *sdl = (struct sockaddr_dl *)ifa->ifa_addr;
+            if (sdl->sdl_alen == 6) {
+                const unsigned char *mac = (const unsigned char *)LLADDR(sdl);
+                entry[@"mac"] = [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",
+                                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
+            }
+            if (ifa->ifa_data) {
+                struct if_data *ifd = (struct if_data *)ifa->ifa_data;
+                entry[@"rx_bytes"] = @(ifd->ifi_ibytes);
+                entry[@"tx_bytes"] = @(ifd->ifi_obytes);
+            }
+        }
+    }
+
+    freeifaddrs(ifaddr);
+
+    NSMutableArray *result = [NSMutableArray arrayWithCapacity:order.count];
+    for (NSString *name in order) {
+        [result addObject:[map[name] copy]];
+    }
+    return result;
+}
+
+static NSString *AGFindActiveByKind(NSArray<NSDictionary *> *ifaces, NSString *kind, BOOL requireNonLinkLocalV4) {
+    for (NSDictionary *info in ifaces) {
+        if (![info[@"kind"] isEqualToString:kind]) continue;
+        if (![info[@"up"] boolValue] || ![info[@"running"] boolValue]) continue;
+        NSString *v4 = info[@"ipv4"];
+        if (v4.length == 0) continue;
+        if (requireNonLinkLocalV4 && AGIsLinkLocalV4(v4)) continue;
+        return info[@"name"];
+    }
+    return nil;
+}
+
+NSString *AGResolveUplinkInterface(NSDictionary *config) {
+    if (![config[@"enabled"] boolValue]) return nil;
+
+    NSDictionary *uplink = config[@"uplink"];
+    NSString *mode = uplink[@"mode"] ?: @"native";
+    NSString *explicitIf = uplink[@"interface"] ?: @"";
+
+    if ([mode isEqualToString:@"native"]) return nil;
+
+    NSArray<NSDictionary *> *ifaces = AGListInterfaces();
+
+    if ([mode isEqualToString:@"interface"]) {
+        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+            return explicitIf;
+        }
+        return nil;
+    }
+    if ([mode isEqualToString:@"wifi"]) {
+        return AGFindActiveByKind(ifaces, @"wifi", YES);
+    }
+    if ([mode isEqualToString:@"vpn"]) {
+        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+            return explicitIf;
+        }
+        // Prefer utun* with an assigned IPv4 (e.g. Shadowrocket, WireGuard, Tailscale)
+        for (NSDictionary *info in ifaces) {
+            NSString *name = info[@"name"];
+            if (![name hasPrefix:@"utun"]) continue;
+            if (![info[@"up"] boolValue] || ![info[@"running"] boolValue]) continue;
+            if ([info[@"ipv4"] length] > 0) return name;
+        }
+        return nil;
+    }
+    if ([mode isEqualToString:@"usb"]) {
+        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+            return explicitIf;
+        }
+        return AGFindActiveByKind(ifaces, @"usb", YES);
+    }
+    if ([mode isEqualToString:@"auto"]) {
+        NSString *usb = AGFindActiveByKind(ifaces, @"usb", YES);
+        if (usb) return usb;
+        for (NSDictionary *info in ifaces) {
+            NSString *name = info[@"name"];
+            if ([name hasPrefix:@"utun"] && [info[@"up"] boolValue] && [info[@"running"] boolValue] && [info[@"ipv4"] length] > 0) {
+                return name;
+            }
+        }
+        NSString *wifi = AGFindActiveByKind(ifaces, @"wifi", YES);
+        if (wifi) return wifi;
+        return nil;
+    }
+    return nil;
+}
