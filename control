@@ -1,0 +1,9 @@
+Package: com.starmoor.airgate
+Name: AirGate
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Modular iOS network gateway, Wi-Fi repeater, and multi-uplink hotspot engine with JSON-RPC daemon and CLI.
+Maintainer: starmoor
+Author: starmoor
+Section: System
+Depends: mobilesubstrate
