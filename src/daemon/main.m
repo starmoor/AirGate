@@ -1,9 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <signal.h>
+#import "AGCapture.h"
 #import "AGConfig.h"
 #import "AGLog.h"
 #import "AGPaths.h"
+#import "AGPfEngine.h"
 #import "AGRpcServer.h"
+#import "AGTelemetry.h"
 
 static AGRpcServer *gServer = nil;
 
@@ -12,12 +15,25 @@ int main(int argc, const char *argv[]) {
         AGLogInit(@"daemon");
         AGLog(@"airgated %s starting (pid=%d, uid=%d)", AG_VERSION, getpid(), getuid());
 
-        // Ensure default config exists on first boot
         if (![[NSFileManager defaultManager] fileExistsAtPath:AGConfigPath()]) {
             AGConfigSave(AGConfigDefault(), nil);
         }
 
+        NSDictionary *cfg = AGConfigLoad();
+
+        AGTelemetry *telemetry = [[AGTelemetry alloc] init];
+        [telemetry applyConfig:cfg];
+
+        AGPfEngine *pfEngine = [[AGPfEngine alloc] init];
+        [pfEngine applyConfig:cfg error:nil];
+
+        AGCapture *capture = [[AGCapture alloc] init];
+
         gServer = [[AGRpcServer alloc] init];
+        gServer.telemetry = telemetry;
+        gServer.pfEngine = pfEngine;
+        gServer.capture = capture;
+
         NSError *err = nil;
         if (![gServer startAtPath:AGSocketPath() error:&err]) {
             AGLog(@"Failed to start RPC server: %@", err);
@@ -29,6 +45,9 @@ int main(int argc, const char *argv[]) {
         dispatch_source_t termSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
+            [capture stop];
+            [telemetry stop];
+            [pfEngine clearAll];
             [gServer stop];
             exit(0);
         });

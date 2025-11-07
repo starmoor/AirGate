@@ -1,0 +1,260 @@
+#import "AGCapture.h"
+#import "AGLog.h"
+#import "AGPaths.h"
+#import "AGRouteCompat.h"
+#import <fcntl.h>
+#import <net/if.h>
+#import <sys/ioctl.h>
+#import <sys/stat.h>
+#import <unistd.h>
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint16_t version_major;
+    uint16_t version_minor;
+    int32_t  thiszone;
+    uint32_t sigfigs;
+    uint32_t snaplen;
+    uint32_t network;
+} ag_pcap_hdr_t;
+
+typedef struct {
+    uint32_t ts_sec;
+    uint32_t ts_usec;
+    uint32_t incl_len;
+    uint32_t orig_len;
+} ag_pcaprec_hdr_t;
+#pragma pack(pop)
+
+@implementation AGCapture {
+    dispatch_queue_t _queue;
+    dispatch_source_t _readSource;
+    dispatch_source_t _timeoutTimer;
+    int _bpfFd;
+    FILE *_outFp;
+    uint8_t *_buf;
+    u_int _bufLen;
+
+    NSString *_interface;
+    NSString *_outputPath;
+    uint64_t _packetsCaptured;
+    uint64_t _bytesWritten;
+    uint64_t _maxBytes;
+    time_t _startTime;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.starmoor.airgate.capture", DISPATCH_QUEUE_SERIAL);
+        _bpfFd = -1;
+    }
+    return self;
+}
+
+- (BOOL)active {
+    return _bpfFd >= 0;
+}
+
+- (NSDictionary *)status {
+    __block NSDictionary *st = nil;
+    dispatch_sync(_queue, ^{
+        st = @{
+            @"active": @(self->_bpfFd >= 0),
+            @"interface": self->_interface ?: @"",
+            @"output_path": self->_outputPath ?: @"",
+            @"packets": @(self->_packetsCaptured),
+            @"bytes": @(self->_bytesWritten),
+            @"elapsed_sec": self->_bpfFd >= 0 ? @(time(NULL) - self->_startTime) : @0
+        };
+    });
+    return st;
+}
+
+- (BOOL)startOnInterface:(NSString *)ifname
+              outputPath:(NSString *)outputPath
+              timeoutSec:(NSUInteger)timeoutSec
+                maxBytes:(uint64_t)maxBytes
+                   error:(NSError **)error {
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+
+    dispatch_sync(_queue, ^{
+        if (self->_bpfFd >= 0) {
+            [self stopLocked];
+        }
+
+        NSString *iface = (ifname.length > 0) ? ifname : @"bridge100";
+        if (if_nametoindex(iface.UTF8String) == 0) {
+            localErr = [NSError errorWithDomain:@"AirGateCapture" code:-32001 userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Interface not found: %@", iface] }];
+            return;
+        }
+
+        int fd = -1;
+        for (int i = 0; i < 32; i++) {
+            char dev[32];
+            snprintf(dev, sizeof(dev), "/dev/bpf%d", i);
+            fd = open(dev, O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) break;
+        }
+        if (fd < 0) {
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{ NSLocalizedDescriptionKey: @"No available /dev/bpf device" }];
+            return;
+        }
+
+        u_int bufLen = 65536;
+        (void)ioctl(fd, AG_BIOCSBLEN, &bufLen);
+        if (ioctl(fd, AG_BIOCGBLEN, &bufLen) < 0 || bufLen == 0) bufLen = 65536;
+
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        strlcpy(ifr.ifr_name, iface.UTF8String, sizeof(ifr.ifr_name));
+        if (ioctl(fd, AG_BIOCSETIF, &ifr) < 0) {
+            int e = errno;
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"BIOCSETIF(%@) failed: %s", iface, strerror(e)] }];
+            return;
+        }
+
+        u_int immediate = 1;
+        (void)ioctl(fd, AG_BIOCIMMEDIATE, &immediate);
+        u_int dlt = AG_DLT_EN10MB;
+        (void)ioctl(fd, AG_BIOCGDLT, &dlt);
+
+        NSString *outPath = outputPath;
+        if (outPath.length == 0) {
+            outPath = jbroot([NSString stringWithFormat:@"/var/tmp/airgate-%ld.pcap", (long)time(NULL)]);
+        }
+        FILE *fp = fopen(outPath.UTF8String, "wb");
+        if (!fp) {
+            int e = errno;
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Cannot open %@: %s", outPath, strerror(e)] }];
+            return;
+        }
+        chmod(outPath.UTF8String, 0644);
+
+        ag_pcap_hdr_t gh = {
+            .magic = 0xa1b2c3d4,
+            .version_major = 2,
+            .version_minor = 4,
+            .thiszone = 0,
+            .sigfigs = 0,
+            .snaplen = 65535,
+            .network = dlt
+        };
+        fwrite(&gh, sizeof(gh), 1, fp);
+        fflush(fp);
+
+        self->_bpfFd = fd;
+        self->_outFp = fp;
+        self->_bufLen = bufLen;
+        self->_buf = (uint8_t *)malloc(bufLen);
+        self->_interface = [iface copy];
+        self->_outputPath = [outPath copy];
+        self->_packetsCaptured = 0;
+        self->_bytesWritten = sizeof(gh);
+        self->_maxBytes = (maxBytes > 0) ? maxBytes : (20ULL * 1024 * 1024);
+        self->_startTime = time(NULL);
+
+        __weak typeof(self) weakSelf = self;
+        self->_readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self->_queue);
+        dispatch_source_set_event_handler(self->_readSource, ^{
+            [weakSelf drainBpfLocked];
+        });
+        dispatch_resume(self->_readSource);
+
+        NSUInteger limitSec = (timeoutSec > 0 && timeoutSec <= 600) ? timeoutSec : 60;
+        self->_timeoutTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
+        dispatch_source_set_timer(self->_timeoutTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(limitSec * NSEC_PER_SEC)),
+                                  DISPATCH_TIME_FOREVER,
+                                  NSEC_PER_SEC);
+        dispatch_source_set_event_handler(self->_timeoutTimer, ^{
+            AGLog(@"Capture auto-stopped after %lus timeout", (unsigned long)limitSec);
+            [weakSelf stopLocked];
+        });
+        dispatch_resume(self->_timeoutTimer);
+
+        AGLog(@"Capture started on %@ -> %@ (dlt=%u, timeout=%lus, max=%lluB)",
+              iface, outPath, dlt, (unsigned long)limitSec, self->_maxBytes);
+        ok = YES;
+    });
+
+    if (!ok && error) *error = localErr;
+    return ok;
+}
+
+- (void)drainBpfLocked {
+    if (_bpfFd < 0 || !_outFp || !_buf) return;
+    ssize_t n = read(_bpfFd, _buf, _bufLen);
+    if (n <= 0) return;
+
+    uint8_t *ptr = _buf;
+    uint8_t *end = _buf + n;
+    while (ptr + sizeof(struct ag_bpf_hdr) <= end) {
+        struct ag_bpf_hdr *bh = (struct ag_bpf_hdr *)ptr;
+        if (bh->bh_hdrlen == 0 || ptr + bh->bh_hdrlen + bh->bh_caplen > end) break;
+
+        ag_pcaprec_hdr_t rh = {
+            .ts_sec = (uint32_t)bh->bh_tstamp.tv_sec,
+            .ts_usec = (uint32_t)bh->bh_tstamp.tv_usec,
+            .incl_len = bh->bh_caplen,
+            .orig_len = bh->bh_datalen
+        };
+        fwrite(&rh, sizeof(rh), 1, _outFp);
+        fwrite(ptr + bh->bh_hdrlen, 1, bh->bh_caplen, _outFp);
+        _packetsCaptured++;
+        _bytesWritten += sizeof(rh) + bh->bh_caplen;
+
+        ptr += AG_BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
+        if (_bytesWritten >= _maxBytes) {
+            AGLog(@"Capture reached max size (%llu bytes), stopping", _maxBytes);
+            [self stopLocked];
+            return;
+        }
+    }
+    fflush(_outFp);
+}
+
+- (void)stopLocked {
+    if (_timeoutTimer) {
+        dispatch_source_cancel(_timeoutTimer);
+        _timeoutTimer = nil;
+    }
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+    }
+    if (_bpfFd >= 0) {
+        close(_bpfFd);
+        _bpfFd = -1;
+    }
+    if (_outFp) {
+        fclose(_outFp);
+        _outFp = nil;
+    }
+    if (_buf) {
+        free(_buf);
+        _buf = nil;
+    }
+}
+
+- (NSDictionary *)stop {
+    __block NSDictionary *st = nil;
+    dispatch_sync(_queue, ^{
+        [self stopLocked];
+        st = @{
+            @"active": @NO,
+            @"interface": self->_interface ?: @"",
+            @"output_path": self->_outputPath ?: @"",
+            @"packets": @(self->_packetsCaptured),
+            @"bytes": @(self->_bytesWritten)
+        };
+        AGLog(@"Capture stopped (packets=%llu, bytes=%llu)", self->_packetsCaptured, self->_bytesWritten);
+    });
+    return st;
+}
+
+@end

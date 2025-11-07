@@ -3,7 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <roothide.h>
 
-#define AG_VERSION "0.1.0"
+#define AG_VERSION "0.2.0"
 
 static inline NSString *AGConfigPath(void) {
     return jbroot(@"/var/mobile/Library/Preferences/com.starmoor.airgate.json");

@@ -1,8 +1,11 @@
 #import "AGRpcServer.h"
+#import "AGCapture.h"
 #import "AGConfig.h"
 #import "AGLog.h"
 #import "AGNetworkMonitor.h"
 #import "AGPaths.h"
+#import "AGPfEngine.h"
+#import "AGTelemetry.h"
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <sys/un.h>
@@ -135,6 +138,11 @@
     };
 }
 
+- (void)applyRuntimeConfig:(NSDictionary *)cfg {
+    [self.telemetry applyConfig:cfg];
+    [self.pfEngine applyConfig:cfg error:nil];
+}
+
 - (NSDictionary *)handleRequestData:(NSData *)data {
     NSError *err = nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
@@ -165,11 +173,93 @@
 
     if ([method isEqualToString:@"gateway.status"]) {
         NSDictionary *cfg = AGConfigLoad();
-        return [self okResponse:reqId result:AGBuildGatewayStatus(cfg)];
+        NSMutableDictionary *st = [AGBuildGatewayStatus(cfg) mutableCopy];
+        st[@"capture_active"] = @(self.capture.active);
+        st[@"pf_available"] = @(self.pfEngine.available);
+        st[@"blocked_count"] = @(self.pfEngine.activeBlockCount);
+        st[@"redirect_count"] = @(self.pfEngine.activeRedirectCount);
+        st[@"traffic"] = [self.telemetry trafficSnapshot];
+        return [self okResponse:reqId result:st];
     }
 
     if ([method isEqualToString:@"clients.list"]) {
-        return [self okResponse:reqId result:@{ @"clients": AGListBridgeClients() }];
+        NSDictionary *cfg = AGConfigLoad();
+        NSArray *clients = self.telemetry ? [self.telemetry clientsWithConfig:cfg] : AGListBridgeClients();
+        return [self okResponse:reqId result:@{
+            @"clients": clients,
+            @"traffic": self.telemetry ? [self.telemetry trafficSnapshot] : @{}
+        }];
+    }
+
+    if ([method isEqualToString:@"clients.block"] || [method isEqualToString:@"clients.unblock"]) {
+        NSString *ip = params[@"ip"];
+        if (![ip isKindOfClass:[NSString class]] || ip.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Missing client ip"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSetWithArray:(cur[@"firewall"][@"blocked_ips"] ?: @[])];
+        if ([method isEqualToString:@"clients.block"]) [set addObject:ip];
+        else [set removeObject:ip];
+
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"firewall": @{ @"blocked_ips": set.array } });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self.pfEngine applyConfig:updated error:nil];
+        return [self okResponse:reqId result:@{ @"blocked_ips": set.array }];
+    }
+
+    if ([method isEqualToString:@"telemetry.status"]) {
+        return [self okResponse:reqId result:[self.telemetry trafficSnapshot]];
+    }
+
+    if ([method isEqualToString:@"redirect.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *rules = [params[@"rules"] isKindOfClass:[NSArray class]] ? params[@"rules"] : @[params];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"redirect": @{ @"enabled": @YES, @"rules": rules } });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:@"Failed to save config"];
+        }
+        NSError *pfErr = nil;
+        BOOL ok = [self.pfEngine applyConfig:updated error:&pfErr];
+        if (!ok) {
+            return [self errorResponse:reqId code:-32003 message:pfErr.localizedDescription ?: @"PF redirect failed"];
+        }
+        return [self okResponse:reqId result:@{
+            @"enabled": @YES,
+            @"active_rules": @(self.pfEngine.activeRedirectCount),
+            @"rules": rules
+        }];
+    }
+
+    if ([method isEqualToString:@"redirect.clear"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"redirect": @{ @"enabled": @NO, @"rules": @[] } });
+        AGConfigSave(updated, nil);
+        [self.pfEngine applyConfig:updated error:nil];
+        return [self okResponse:reqId result:@{ @"enabled": @NO, @"active_rules": @0 }];
+    }
+
+    if ([method isEqualToString:@"capture.status"]) {
+        return [self okResponse:reqId result:[self.capture status]];
+    }
+
+    if ([method isEqualToString:@"capture.start"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"bridge100";
+        NSString *outPath = [params[@"output_path"] isKindOfClass:[NSString class]] ? params[@"output_path"] : @"";
+        NSUInteger timeoutSec = [params[@"timeout_sec"] unsignedIntegerValue];
+        uint64_t maxBytes = [params[@"max_bytes"] unsignedLongLongValue];
+        NSError *capErr = nil;
+        if (![self.capture startOnInterface:iface outputPath:outPath timeoutSec:timeoutSec maxBytes:maxBytes error:&capErr]) {
+            return [self errorResponse:reqId code:-32003 message:capErr.localizedDescription ?: @"Capture failed"];
+        }
+        return [self okResponse:reqId result:[self.capture status]];
+    }
+
+    if ([method isEqualToString:@"capture.stop"]) {
+        return [self okResponse:reqId result:[self.capture stop]];
     }
 
     if ([method isEqualToString:@"config.get"]) {
@@ -183,6 +273,7 @@
         if (!AGConfigSave(updated, &saveErr)) {
             return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
         }
+        [self applyRuntimeConfig:updated];
         NSString *resolved = AGResolveUplinkInterface(updated) ?: @"";
         AGLog(@"Config updated via RPC (mode=%@, resolved=%@)", updated[@"uplink"][@"mode"], resolved);
         return [self okResponse:reqId result:@{

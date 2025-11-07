@@ -49,3 +49,28 @@ struct ag_sockaddr_inarp {
     u_short sin_tos;
     u_short sin_other;
 };
+
+// XNU BPF ABI (matches macOS/iOS net/bpf.h)
+#import <net/if.h>
+#import <sys/ioccom.h>
+
+#define AG_BIOCGBLEN     _IOR('B', 102, u_int)
+#define AG_BIOCSBLEN     _IOWR('B', 102, u_int)
+#define AG_BIOCGDLT      _IOR('B', 106, u_int)
+#define AG_BIOCSETIF     _IOW('B', 108, struct ifreq)
+#define AG_BIOCIMMEDIATE _IOW('B', 112, u_int)
+#define AG_DLT_EN10MB    1
+#define AG_BPF_ALIGNMENT sizeof(int32_t)
+#define AG_BPF_WORDALIGN(x) (((x) + (AG_BPF_ALIGNMENT - 1)) & ~(AG_BPF_ALIGNMENT - 1))
+
+struct ag_bpf_timeval {
+    int32_t tv_sec;
+    int32_t tv_usec;
+};
+
+struct ag_bpf_hdr {
+    struct ag_bpf_timeval bh_tstamp;
+    uint32_t bh_caplen;
+    uint32_t bh_datalen;
+    uint16_t bh_hdrlen;
+};

@@ -27,6 +27,9 @@ NSDictionary *AGConfigDefault(void) {
             @"enabled": @NO,
             @"interval_ms": @2000
         },
+        @"firewall": @{
+            @"blocked_ips": @[]
+        },
         @"redirect": @{
             @"enabled": @NO,
             @"rules": @[]
