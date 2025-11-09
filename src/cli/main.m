@@ -1,79 +1,23 @@
 #import <Foundation/Foundation.h>
-#import <sys/socket.h>
-#import <sys/un.h>
-#import <unistd.h>
-#import "AGPaths.h"
-
-static NSDictionary *AGRpcCall(NSString *method, NSDictionary *params, NSError **error) {
-    NSString *sockPath = AGSocketPath();
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
-        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
-        return nil;
-    }
-
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strlcpy(addr.sun_path, sockPath.UTF8String, sizeof(addr.sun_path));
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int e = errno;
-        close(fd);
-        if (error) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain
-                                         code:e
-                                     userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Cannot connect to airgated (%@): %s", sockPath, strerror(e)] }];
-        }
-        return nil;
-    }
-
-    NSDictionary *req = @{
-        @"jsonrpc": @"2.0",
-        @"id": @1,
-        @"method": method,
-        @"params": params ?: @{}
-    };
-    NSData *reqData = [NSJSONSerialization dataWithJSONObject:req options:0 error:error];
-    if (!reqData) {
-        close(fd);
-        return nil;
-    }
-
-    NSMutableData *line = [reqData mutableCopy];
-    [line appendBytes:"\n" length:1];
-    (void)write(fd, line.bytes, line.length);
-
-    NSMutableData *respBuf = [NSMutableData data];
-    char chunk[4096];
-    ssize_t n = 0;
-    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
-        [respBuf appendBytes:chunk length:(NSUInteger)n];
-        if (memchr(chunk, '\n', (size_t)n) != NULL) break;
-    }
-    close(fd);
-
-    if (respBuf.length == 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"AirGateCLI" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"Empty response from airgated" }];
-        }
-        return nil;
-    }
-    return [NSJSONSerialization JSONObjectWithData:respBuf options:0 error:error];
-}
+#import "AGRpcClient.h"
 
 static void AGPrintUsage(void) {
     printf("Usage: airgatectl [--json] <command> [args...]\n"
            "Commands:\n"
-           "  ping                              Check airgated health\n"
-           "  status                            Show gateway status\n"
-           "  interfaces                        List network interfaces\n"
-           "  clients                           List downstream bridge clients\n"
-           "  enable | disable                  Enable or disable AirGate\n"
-           "  uplink <mode> [ifname]            Set uplink mode: native|wifi|vpn|usb|auto|interface\n"
-           "  config get                        Show full config\n"
-           "  config set <json>                 Merge JSON config patch\n"
-           "  rpc <method> [params_json]        Raw JSON-RPC 2.0 call\n");
+           "  ping                                        Check airgated health\n"
+           "  status                                      Show gateway status and traffic\n"
+           "  interfaces                                  List active network interfaces\n"
+           "  clients                                     List bridge clients (IP/MAC/hostname)\n"
+           "  block <ip> | unblock <ip>                   Block/unblock client IP via PF\n"
+           "  enable | disable                            Enable or disable AirGate\n"
+           "  uplink <mode> [ifname]                      Set uplink: native|wifi|vpn|usb|auto|interface\n"
+           "  telemetry <on|off|status>                   Toggle opt-in throughput sampler\n"
+           "  redirect set <host> <port> [ports] [ip]     Transparent PF redirect for dev proxy\n"
+           "  redirect clear                              Clear transparent PF redirects\n"
+           "  capture start [iface] [timeout_sec]         Start opt-in BPF pcap capture\n"
+           "  capture stop | capture status               Stop or inspect pcap capture\n"
+           "  config get | config set <json>              Read or merge JSON config\n"
+           "  rpc <method> [params_json]                  Raw JSON-RPC 2.0 call\n");
 }
 
 static void AGPrintJson(id obj) {
@@ -90,11 +34,8 @@ int main(int argc, const char *argv[]) {
         NSMutableArray<NSString *> *args = [NSMutableArray array];
         for (int i = 1; i < argc; i++) {
             NSString *a = [NSString stringWithUTF8String:argv[i]];
-            if ([a isEqualToString:@"--json"]) {
-                jsonOut = YES;
-            } else {
-                [args addObject:a];
-            }
+            if ([a isEqualToString:@"--json"]) jsonOut = YES;
+            else [args addObject:a];
         }
 
         if (args.count == 0) {
@@ -114,6 +55,12 @@ int main(int argc, const char *argv[]) {
             method = @"network.interfaces";
         } else if ([cmd isEqualToString:@"clients"]) {
             method = @"clients.list";
+        } else if ([cmd isEqualToString:@"block"] && args.count >= 2) {
+            method = @"clients.block";
+            params = @{ @"ip": args[1] };
+        } else if ([cmd isEqualToString:@"unblock"] && args.count >= 2) {
+            method = @"clients.unblock";
+            params = @{ @"ip": args[1] };
         } else if ([cmd isEqualToString:@"enable"]) {
             method = @"config.set";
             params = @{ @"enabled": @YES };
@@ -122,9 +69,49 @@ int main(int argc, const char *argv[]) {
             params = @{ @"enabled": @NO };
         } else if ([cmd isEqualToString:@"uplink"] && args.count >= 2) {
             method = @"config.set";
-            NSString *mode = args[1];
-            NSString *ifname = (args.count >= 3) ? args[2] : @"";
-            params = @{ @"uplink": @{ @"mode": mode, @"interface": ifname } };
+            params = @{ @"uplink": @{ @"mode": args[1], @"interface": (args.count >= 3 ? args[2] : @"") } };
+        } else if ([cmd isEqualToString:@"telemetry"] && args.count >= 2) {
+            if ([args[1] isEqualToString:@"status"]) {
+                method = @"telemetry.status";
+            } else {
+                BOOL on = ([args[1] isEqualToString:@"on"] || [args[1] isEqualToString:@"1"] || [args[1] isEqualToString:@"true"]);
+                method = @"config.set";
+                params = @{ @"telemetry": @{ @"enabled": @(on) } };
+            }
+        } else if ([cmd isEqualToString:@"redirect"] && args.count >= 2) {
+            if ([args[1] isEqualToString:@"clear"]) {
+                method = @"redirect.clear";
+            } else if ([args[1] isEqualToString:@"set"] && args.count >= 4) {
+                method = @"redirect.set";
+                NSMutableArray *ports = [NSMutableArray array];
+                if (args.count >= 5) {
+                    for (NSString *p in [args[4] componentsSeparatedByString:@","]) {
+                        NSInteger v = p.integerValue;
+                        if (v > 0 && v <= 65535) [ports addObject:@(v)];
+                    }
+                }
+                if (ports.count == 0) [ports addObjectsFromArray:@[@80, @443]];
+                NSMutableDictionary *rule = [@{
+                    @"proto": @"tcp",
+                    @"target_host": args[2],
+                    @"target_port": @(args[3].integerValue),
+                    @"dst_ports": ports
+                } mutableCopy];
+                if (args.count >= 6) rule[@"client_ip"] = args[5];
+                params = @{ @"rules": @[rule] };
+            }
+        } else if ([cmd isEqualToString:@"capture"] && args.count >= 2) {
+            if ([args[1] isEqualToString:@"start"]) {
+                method = @"capture.start";
+                params = @{
+                    @"interface": (args.count >= 3 ? args[2] : @"bridge100"),
+                    @"timeout_sec": (args.count >= 4 ? @(args[3].integerValue) : @60)
+                };
+            } else if ([args[1] isEqualToString:@"stop"]) {
+                method = @"capture.stop";
+            } else if ([args[1] isEqualToString:@"status"]) {
+                method = @"capture.status";
+            }
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([args[1] isEqualToString:@"get"]) {
                 method = @"config.get";
@@ -182,6 +169,19 @@ int main(int argc, const char *argv[]) {
             printf("uplink_mode:      %s\n", [res[@"uplink_mode"] UTF8String]);
             printf("resolved_uplink:  %s\n", [res[@"resolved_uplink"] length] ? [res[@"resolved_uplink"] UTF8String] : "(native)");
             printf("clients_count:    %ld\n", (long)[res[@"clients_count"] integerValue]);
+            printf("pf_rules:         blocked=%ld redirect=%ld (available=%s)\n",
+                   (long)[res[@"blocked_count"] integerValue],
+                   (long)[res[@"redirect_count"] integerValue],
+                   [res[@"pf_available"] boolValue] ? "true" : "false");
+            printf("capture_active:   %s\n", [res[@"capture_active"] boolValue] ? "true" : "false");
+            NSDictionary *t = res[@"traffic"];
+            if ([t[@"enabled"] boolValue]) {
+                printf("throughput:       RX %s/s  TX %s/s  (session %s / %s)\n",
+                       [AGFormatBytes([t[@"bridge_rx_bps"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"bridge_tx_bps"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"session_rx_bytes"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"session_tx_bytes"] unsignedLongLongValue]) UTF8String]);
+            }
         } else if ([cmd isEqualToString:@"interfaces"]) {
             printf("%-10s %-9s %-5s %-16s %s\n", "NAME", "KIND", "STATE", "IPV4", "IPV6");
             for (NSDictionary *i in res[@"interfaces"]) {
@@ -198,9 +198,13 @@ int main(int argc, const char *argv[]) {
             if (clients.count == 0) {
                 printf("No active clients on bridge100\n");
             } else {
-                printf("%-16s %-18s %s\n", "IP", "MAC", "IFACE");
+                printf("%-16s %-18s %-20s %s\n", "IP", "MAC", "HOSTNAME", "STATE");
                 for (NSDictionary *c in clients) {
-                    printf("%-16s %-18s %s\n", [c[@"ip"] UTF8String], [c[@"mac"] UTF8String], [c[@"interface"] UTF8String]);
+                    printf("%-16s %-18s %-20s %s\n",
+                           [c[@"ip"] UTF8String],
+                           [c[@"mac"] UTF8String],
+                           [c[@"hostname"] length] ? [c[@"hostname"] UTF8String] : "-",
+                           [c[@"blocked"] boolValue] ? "BLOCKED" : "OK");
                 }
             }
         } else {
