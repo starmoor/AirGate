@@ -113,23 +113,37 @@ Partial or full configuration update (atomic write + live notification).
 - **Params**: Partial JSON matching the config schema (e.g. `{ "uplink": { "mode": "vpn" } }`).
 - **Result**: Updated full config object + `{ "resolved_uplink": "utun11" }`.
 
-### `clients.list` (M2)
-List downstream clients attached to the hotspot bridge (ARP/DHCP + optional live throughput when `telemetry.enabled == true`).
+### `clients.list`
+List downstream clients attached to the hotspot bridge (ARP + DHCP hostnames + block status).
 
-### `redirect.set` / `redirect.clear` (M2)
+### `clients.block` / `clients.unblock`
+Block or unblock a downstream client IP on `bridge100` via PF (`AGPfEngine`).
+- **Params**: `{ "ip": "172.20.10.4" }`
+- **Result**: `{ "blocked_ips": ["172.20.10.4"] }`
+
+### `telemetry.status`
+Return current throughput snapshot (`bridge_rx_bps`, `bridge_tx_bps`, `uplink_rx_bps`, `uplink_tx_bps`, `session_rx_bytes`, `session_tx_bytes`). Zero background sampling unless `telemetry.enabled == true`.
+
+### `redirect.set` / `redirect.clear`
 Manage PF transparent `rdr` rules for development traffic interception/modification:
 ```json
 {
-  "client_ip": "172.20.10.4",
-  "proto": "tcp",
-  "dst_ports": [80, 443],
-  "target_host": "192.168.2.10",
-  "target_port": 8888
+  "rules": [
+    {
+      "client_ip": "172.20.10.4",
+      "proto": "tcp",
+      "dst_ports": [80, 443],
+      "target_host": "192.168.2.10",
+      "target_port": 8888
+    }
+  ]
 }
 ```
 
-### `capture.start` / `capture.stop` (M2)
-On-demand BPF/pcap capture on a selected interface with optional BPF filter and auto-stop timeout.
+### `capture.start` / `capture.stop` / `capture.status`
+On-demand BPF/pcap capture on a selected interface with auto-stop timeout (default 60s, max 600s) and max size cap (default 20 MB).
+- **`capture.start` Params**: `{ "interface": "bridge100", "timeout_sec": 60, "max_bytes": 20971520, "output_path": "" }`
+- **Result**: `{ "active": true, "interface": "bridge100", "output_path": ".../airgate-173...pcap", "packets": 0, "bytes": 24 }`
 
 ## Error Codes
 

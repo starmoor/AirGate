@@ -31,28 +31,47 @@ AirGateMIS_LDFLAGS = $(COMMON_LDFLAGS)
 
 TOOL_NAME = airgated airgatectl
 
-airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/shared/AGConfig.m src/shared/AGLog.m
+airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/shared/AGConfig.m src/shared/AGLog.m
 airgated_CFLAGS = $(COMMON_CFLAGS)
 airgated_LDFLAGS = $(COMMON_LDFLAGS)
 airgated_CODESIGN_FLAGS = -Sentitlements.plist
 airgated_INSTALL_PATH = /usr/libexec
 
-airgatectl_FILES = src/cli/main.m
+airgatectl_FILES = src/cli/main.m src/shared/AGRpcClient.m
 airgatectl_CFLAGS = $(COMMON_CFLAGS)
 airgatectl_LDFLAGS = $(COMMON_LDFLAGS)
 airgatectl_CODESIGN_FLAGS = -Sentitlements.plist
 airgatectl_INSTALL_PATH = /usr/bin
 
+BUNDLE_NAME = AirGatePrefs
+AirGatePrefs_FILES = src/prefs/AGPrefsController.m src/shared/AGRpcClient.m
+AirGatePrefs_CFLAGS = $(COMMON_CFLAGS)
+AirGatePrefs_LDFLAGS = $(COMMON_LDFLAGS)
+AirGatePrefs_INSTALL_PATH = /Library/PreferenceBundles
+AirGatePrefs_PRIVATE_FRAMEWORKS = Preferences
+AirGatePrefs_RESOURCE_DIRS = src/prefs/Resources
+
+APPLICATION_NAME = AirGate
+AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/shared/AGRpcClient.m
+AirGate_CFLAGS = $(COMMON_CFLAGS)
+AirGate_LDFLAGS = $(COMMON_LDFLAGS)
+AirGate_FRAMEWORKS = UIKit Foundation
+AirGate_CODESIGN_FLAGS = -Sentitlements.plist
+AirGate_RESOURCE_DIRS = src/app/Resources
+
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/tool.mk
+include $(THEOS_MAKE_PATH)/bundle.mk
+include $(THEOS_MAKE_PATH)/application.mk
 
 before-package::
 	chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst" "$(THEOS_STAGING_DIR)/DEBIAN/prerm" 2>/dev/null || true
 	chmod 644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.starmoor.airgated.plist" 2>/dev/null || true
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
-	find "$(THEOS_STAGING_DIR)" -type f -name "*.dylib" -exec ldid -S {} +
+	find "$(THEOS_STAGING_DIR)" -type f \( -name "*.dylib" -o -name "AirGatePrefs" \) -exec ldid -S {} +
 	ldid -Sentitlements.plist "$(THEOS_STAGING_DIR)/usr/libexec/airgated"
 	ldid -Sentitlements.plist "$(THEOS_STAGING_DIR)/usr/bin/airgatectl"
+	ldid -Sentitlements.plist "$(THEOS_STAGING_DIR)/Applications/AirGate.app/AirGate"
 	sed -e 's/^Package: com\.starmoor\.airgate$$/Package: com.starmoor.airgate.roothide/' \
 	    -e 's/^Name: AirGate$$/Name: AirGate (roothide)/' \
 	    "$(THEOS_STAGING_DIR)/DEBIAN/control" > "$(THEOS_STAGING_DIR)/DEBIAN/control.tmp" \

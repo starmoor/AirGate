@@ -9,19 +9,21 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `docs/PROTOCOL.md` | Unix socket JSON-RPC 2.0 specification, config schema, error codes | Platform-neutral |
 | `docs/IOS_DRIVER.md` | iOS driver internals (`wifid`, `misd`, `pf`, `bridge100`, USB) | iOS-specific |
 | `src/shared/AGPaths.h` | Roothide/rootless path resolution (`jbroot` wrapper) | Shared |
-| `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, validation | Shared |
-| `src/shared/AGLog.h,.m` | Lightweight rolling file + os_log logger | Shared |
+| `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, uplink resolver | Shared |
+| `src/shared/AGLog.h,.m` | Lightweight rolling file logger (256 KB cap) | Shared |
+| `src/shared/AGRpcClient.h,.m` | Shared Unix socket JSON-RPC 2.0 client & byte formatter | Shared |
 | `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) | iOS hook |
 | `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular bypass, max-hosts | iOS hook |
-| `src/daemon/main.m` | `airgated` entry point, signal handling, dispatch runloop | Daemon |
-| `src/daemon/AGRpcServer.h,.m` | Unix domain socket JSON-RPC 2.0 server | Daemon |
-| `src/daemon/AGNetworkMonitor.h,.m` | Interface inventory (`wifi`, `cellular`, `vpn`, `usb`, `bridge`) & events | Daemon |
-| `src/daemon/AGPfEngine.h,.m` | Kernel PF anchor management (block, redirect, DNS) | Daemon (M2) |
-| `src/daemon/AGTelemetry.h,.m` | Opt-in ARP/DHCP client inventory & throughput counters | Daemon (M2) |
-| `src/daemon/AGCapture.h,.m` | Opt-in on-demand BPF/pcap stream capture | Daemon (M2) |
+| `src/daemon/main.m` | `airgated` entry point, signal handling, module lifecycle | Daemon |
+| `src/daemon/AGRpcServer.h,.m` | Event-driven Unix socket JSON-RPC 2.0 server | Daemon |
+| `src/daemon/AGNetworkMonitor.h,.m` | Kernel ARP & interface inventory (`wifi`, `cellular`, `vpn`, `usb`, `bridge`) | Daemon |
+| `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
+| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, transparent `rdr`) | Daemon |
+| `src/daemon/AGTelemetry.h,.m` | DHCP lease parser + opt-in interface throughput/session sampler | Daemon |
+| `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap capture with timeout & size cap | Daemon |
 | `src/cli/main.m` | `airgatectl` CLI (human-readable & `--json`) | CLI |
-| `src/prefs/` | `AirGatePrefs` Settings bundle (standalone basic controls) | UI (M2) |
-| `src/app/` | Optional standalone `AirGate.app` dashboard | UI (M3) |
+| `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls, zh/en) | UI |
+| `src/app/AGDashboardController.m` | Optional standalone `AirGate.app` dashboard (RPC client, zh/en) | UI |
 
 ## Layer Boundaries
 

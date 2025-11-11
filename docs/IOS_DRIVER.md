@@ -23,9 +23,10 @@ Verified on iPhone 15 Pro, iOS 17.2, roothide Dopamine 3 (`arm64e`).
 ## 3. Roothide & Entitlements
 
 - All binaries targeting system daemons (`wifid`, `misd`) must be fat `arm64 + arm64e`.
-- `airgated` and `airgatectl` require roothide sandbox-escape entitlements (`platform-application`, `com.apple.private.security.no-sandbox`, `AppBundles`, `AppDataContainers`).
+- `airgated`, `airgatectl`, and `AirGate.app` require roothide sandbox-escape entitlements (`platform-application`, `com.apple.private.security.no-sandbox`, `AppBundles`, `AppDataContainers`).
+- `airgated` additionally requires `com.apple.pf.allow` to open `PacketFilter.framework` handles (`PFUserCreate` with `kPFInternetSharing`).
 - LaunchDaemon plist at `/Library/LaunchDaemons/com.starmoor.airgated.plist` must be `0644 root:wheel`.
-- Runtime writable paths (config, socket, logs) live strictly under `jbroot("/var/...")`.
+- Runtime writable paths (config, socket, logs, `.pcap` captures) live strictly under `jbroot("/var/...")`.
 
 ## 4. Android Porting Correspondence
 
