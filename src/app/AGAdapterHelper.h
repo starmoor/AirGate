@@ -1,0 +1,31 @@
+#pragma once
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+BOOL AGAppIsZh(void);
+NSString *AGL(NSString *zh, NSString *en);
+
+/// Human-readable adapter title, e.g. "Wi-Fi", "VPN 隧道", "个人热点网桥".
+NSString *AGAdapterDisplayName(NSDictionary *iface);
+
+/// Short human-readable label with interface ID, e.g. "VPN 隧道 (utun13)".
+NSString *AGAdapterShortLabel(NSString *ifname, NSArray<NSDictionary *> * _Nullable ifaces);
+
+/// Human-readable uplink mode title.
+NSString *AGUplinkModeTitle(NSString *mode);
+
+/// Whether this adapter belongs in the primary Windows-style adapter list (hides lo0/awdl0/idle system utuns).
+BOOL AGIsPrimaryAdapter(NSDictionary *iface, NSString * _Nullable resolvedUplink);
+
+/// Whether this adapter can be manually pinned as hotspot uplink.
+BOOL AGCanBeUplinkAdapter(NSDictionary *iface);
+
+/// Role badge text for an adapter ("当前出口", "共享输出", "已连接", "仅链路本地", "未连接").
+NSString *AGAdapterRoleBadge(NSDictionary *iface, NSString * _Nullable resolvedUplink, BOOL hotspotActive);
+
+/// Subtitle line for an adapter row (interface ID + IP + role).
+NSString *AGAdapterSubtitle(NSDictionary *iface, NSString * _Nullable resolvedUplink, BOOL hotspotActive);
+
+NS_ASSUME_NONNULL_END

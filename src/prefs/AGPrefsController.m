@@ -71,10 +71,13 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [specs addObject:stSpec];
 
         // Uplink group
-        PSSpecifier *g2 = [PSSpecifier groupSpecifierWithName:AGStr(@"上游出口", @"Uplink")];
+        PSSpecifier *g2 = [PSSpecifier groupSpecifierWithName:AGStr(@"出口策略", @"Uplink Policy")];
+        [g2 setProperty:AGStr(@"自动切换优先级：USB 网卡 → VPN 隧道 → Wi-Fi → 蜂窝数据。「无蜂窝时允许开启热点」可在关闭蜂窝数据或无 SIM 卡时开启个人热点。",
+                              @"Auto priority: USB Ethernet → VPN Tunnel → Wi-Fi → Cellular. \"Allow Hotspot Without Cellular\" permits hotspot without SIM or cellular data.")
+                 forKey:@"footerText"];
         [specs addObject:g2];
 
-        PSSpecifier *modeSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"出口模式", @"Uplink Mode")
+        PSSpecifier *modeSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"出口策略", @"Uplink Policy")
                                                                target:self
                                                                   set:@selector(setValue:forSpecifier:)
                                                                   get:@selector(readValueForSpecifier:)
@@ -82,17 +85,23 @@ static NSString *AGStr(NSString *zh, NSString *en) {
                                                                  cell:PSLinkListCell
                                                                  edit:Nil];
         [modeSpec setProperty:@"uplink.mode" forKey:@"key"];
-        [modeSpec setValues:@[@"wifi", @"vpn", @"usb", @"auto", @"native"]
-                     titles:@[
-                         AGStr(@"Wi-Fi 中继 (en0)", @"Wi-Fi Repeater (en0)"),
-                         AGStr(@"代理 / VPN (utun)", @"Proxy / VPN (utun)"),
-                         AGStr(@"USB 网卡", @"USB Ethernet"),
-                         AGStr(@"自动选择", @"Auto"),
-                         AGStr(@"系统默认 (蜂窝)", @"Native (Cellular)")
-                     ]];
+        NSMutableArray *modeValues = [@[@"auto", @"wifi", @"vpn", @"usb", @"native"] mutableCopy];
+        NSMutableArray *modeTitles = [@[
+            AGStr(@"自动切换 (USB → VPN → Wi-Fi → 蜂窝)", @"Auto (USB → VPN → Wi-Fi → Cellular)"),
+            AGStr(@"Wi-Fi (en0)", @"Wi-Fi (en0)"),
+            AGStr(@"VPN / 代理隧道 (utun)", @"VPN / Proxy Tunnel (utun)"),
+            AGStr(@"USB 网卡", @"USB Ethernet"),
+            AGStr(@"蜂窝数据 (系统默认)", @"Cellular (Native)")
+        ] mutableCopy];
+        if ([self.config[@"uplink"][@"mode"] isEqualToString:@"interface"]) {
+            NSString *pinned = self.config[@"uplink"][@"interface"] ?: @"";
+            [modeValues addObject:@"interface"];
+            [modeTitles addObject:[NSString stringWithFormat:AGStr(@"指定网卡 (%@)", @"Pinned (%@)"), pinned]];
+        }
+        [modeSpec setValues:modeValues titles:modeTitles];
         [specs addObject:modeSpec];
 
-        PSSpecifier *offlineSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无蜂窝中继", @"Allow Offline Cellular")
+        PSSpecifier *offlineSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无蜂窝时允许开启热点", @"Allow Hotspot Without Cellular")
                                                                   target:self
                                                                      set:@selector(setValue:forSpecifier:)
                                                                      get:@selector(readValueForSpecifier:)
@@ -134,7 +143,10 @@ static NSString *AGStr(NSString *zh, NSString *en) {
 - (id)activeUplinkSummary:(PSSpecifier *)specifier {
     if (!self.status.count) return AGStr(@"未连接守护进程", @"Daemon Offline");
     NSString *u = self.status[@"resolved_uplink"];
-    return u.length ? u : AGStr(@"蜂窝默认", @"Native");
+    if (!u.length) return AGStr(@"蜂窝数据 (默认)", @"Cellular (Default)");
+    if ([u isEqualToString:@"en0"]) return @"Wi-Fi (en0)";
+    if ([u hasPrefix:@"utun"]) return [NSString stringWithFormat:@"%@ (%@)", AGStr(@"VPN 隧道", @"VPN Tunnel"), u];
+    return u;
 }
 
 - (id)readValueForSpecifier:(PSSpecifier *)specifier {

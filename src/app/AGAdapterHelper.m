@@ -1,0 +1,146 @@
+#import "AGAdapterHelper.h"
+
+BOOL AGAppIsZh(void) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
+    return [lang hasPrefix:@"zh"];
+}
+
+NSString *AGL(NSString *zh, NSString *en) {
+    return AGAppIsZh() ? zh : en;
+}
+
+static BOOL AGIsLinkLocalV4(NSString *ip) {
+    return [ip hasPrefix:@"169.254."] || [ip hasPrefix:@"127."];
+}
+
+NSString *AGAdapterDisplayName(NSDictionary *iface) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *kind = iface[@"kind"] ?: @"other";
+
+    if ([name isEqualToString:@"en0"] || [kind isEqualToString:@"wifi"]) {
+        return @"Wi-Fi";
+    }
+    if ([name isEqualToString:@"bridge100"] || [kind isEqualToString:@"bridge"]) {
+        return AGL(@"个人热点网桥", @"Hotspot Bridge");
+    }
+    if ([kind isEqualToString:@"ap"]) {
+        return AGL(@"热点无线射频", @"Hotspot Radio (AP)");
+    }
+    if ([kind isEqualToString:@"cellular"]) {
+        return [name isEqualToString:@"pdp_ip0"]
+            ? AGL(@"蜂窝移动数据", @"Cellular Data")
+            : AGL(@"蜂窝辅助通道", @"Cellular Aux");
+    }
+    if ([kind isEqualToString:@"vpn"]) {
+        if ([name hasPrefix:@"utun"]) {
+            NSString *v4 = iface[@"ipv4"] ?: @"";
+            if ([v4 hasPrefix:@"198.18."]) {
+                return AGL(@"代理 / VPN 隧道", @"Proxy / VPN Tunnel");
+            }
+            return AGL(@"VPN 隧道", @"VPN Tunnel");
+        }
+        return AGL(@"IPSec 隧道", @"IPSec Tunnel");
+    }
+    if ([kind isEqualToString:@"usb"]) {
+        return AGL(@"USB 网卡 / 共享", @"USB Ethernet");
+    }
+    if ([kind isEqualToString:@"loopback"]) {
+        return AGL(@"本地回环", @"Loopback");
+    }
+    if ([name hasPrefix:@"awdl"]) {
+        return @"AirDrop / AWDL";
+    }
+    return name;
+}
+
+NSString *AGAdapterShortLabel(NSString *ifname, NSArray<NSDictionary *> *ifaces) {
+    if (ifname.length == 0) return AGL(@"蜂窝数据 (默认)", @"Cellular (Default)");
+    for (NSDictionary *info in ifaces) {
+        if ([info[@"name"] isEqualToString:ifname]) {
+            return [NSString stringWithFormat:@"%@ (%@)", AGAdapterDisplayName(info), ifname];
+        }
+    }
+    if ([ifname isEqualToString:@"en0"]) return @"Wi-Fi (en0)";
+    if ([ifname hasPrefix:@"utun"]) return [NSString stringWithFormat:@"%@ (%@)", AGL(@"VPN 隧道", @"VPN Tunnel"), ifname];
+    if ([ifname hasPrefix:@"pdp_ip"]) return [NSString stringWithFormat:@"%@ (%@)", AGL(@"蜂窝数据", @"Cellular"), ifname];
+    if ([ifname hasPrefix:@"bridge"]) return [NSString stringWithFormat:@"%@ (%@)", AGL(@"热点网桥", @"Hotspot Bridge"), ifname];
+    return ifname;
+}
+
+NSString *AGUplinkModeTitle(NSString *mode) {
+    if ([mode isEqualToString:@"auto"])      return AGL(@"自动切换", @"Auto");
+    if ([mode isEqualToString:@"wifi"])      return @"Wi-Fi";
+    if ([mode isEqualToString:@"vpn"])       return AGL(@"VPN / 代理隧道", @"VPN / Proxy");
+    if ([mode isEqualToString:@"usb"])       return AGL(@"USB 网卡", @"USB Ethernet");
+    if ([mode isEqualToString:@"native"])    return AGL(@"蜂窝数据 (系统默认)", @"Cellular (Native)");
+    if ([mode isEqualToString:@"interface"]) return AGL(@"指定网卡", @"Pinned Adapter");
+    return mode ?: @"auto";
+}
+
+BOOL AGIsPrimaryAdapter(NSDictionary *iface, NSString *resolvedUplink) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *kind = iface[@"kind"] ?: @"other";
+    NSString *v4 = iface[@"ipv4"] ?: @"";
+    BOOL up = [iface[@"up"] boolValue] && [iface[@"running"] boolValue];
+
+    // Always show the currently selected uplink
+    if (resolvedUplink.length > 0 && [name isEqualToString:resolvedUplink]) return YES;
+
+    // Primary hardware & hotspot adapters
+    if ([name isEqualToString:@"en0"]) return YES;
+    if ([name isEqualToString:@"bridge100"]) return YES;
+    if ([name isEqualToString:@"pdp_ip0"]) return YES;
+
+    // Active VPN tunnels with an assigned IPv4 (e.g. Shadowrocket/WireGuard/Tailscale)
+    if ([name hasPrefix:@"utun"] && up && v4.length > 0) return YES;
+
+    // USB Ethernet adapters (en1/en2/... when present and up with IPv4)
+    if ([kind isEqualToString:@"usb"] && [name hasPrefix:@"en"] && up && v4.length > 0) return YES;
+
+    return NO;
+}
+
+BOOL AGCanBeUplinkAdapter(NSDictionary *iface) {
+    NSString *kind = iface[@"kind"] ?: @"other";
+    return [kind isEqualToString:@"wifi"]
+        || [kind isEqualToString:@"vpn"]
+        || [kind isEqualToString:@"usb"]
+        || [kind isEqualToString:@"cellular"];
+}
+
+NSString *AGAdapterRoleBadge(NSDictionary *iface, NSString *resolvedUplink, BOOL hotspotActive) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *kind = iface[@"kind"] ?: @"other";
+    NSString *v4 = iface[@"ipv4"] ?: @"";
+    BOOL up = [iface[@"up"] boolValue] && [iface[@"running"] boolValue];
+
+    if (resolvedUplink.length > 0 && [name isEqualToString:resolvedUplink]) {
+        return AGL(@"当前出口", @"Active Uplink");
+    }
+    if ([name isEqualToString:@"pdp_ip0"] && resolvedUplink.length == 0 && up) {
+        return AGL(@"默认出口", @"Default Uplink");
+    }
+    if ([kind isEqualToString:@"bridge"]) {
+        return hotspotActive ? AGL(@"共享输出中", @"Sharing Active") : AGL(@"未开启", @"Inactive");
+    }
+    if (!up) {
+        return AGL(@"未启用", @"Down");
+    }
+    if (v4.length == 0) {
+        return AGL(@"无 IPv4", @"No IPv4");
+    }
+    if (AGIsLinkLocalV4(v4)) {
+        return AGL(@"仅链路本地", @"Link-Local");
+    }
+    return AGL(@"就绪", @"Ready");
+}
+
+NSString *AGAdapterSubtitle(NSDictionary *iface, NSString *resolvedUplink, BOOL hotspotActive) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *v4 = iface[@"ipv4"] ?: @"";
+    NSString *role = AGAdapterRoleBadge(iface, resolvedUplink, hotspotActive);
+    if (v4.length > 0) {
+        return [NSString stringWithFormat:@"%@ · %@ · %@", name, v4, role];
+    }
+    return [NSString stringWithFormat:@"%@ · %@", name, role];
+}

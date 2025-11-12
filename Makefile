@@ -52,7 +52,7 @@ AirGatePrefs_PRIVATE_FRAMEWORKS = Preferences
 AirGatePrefs_RESOURCE_DIRS = src/prefs/Resources
 
 APPLICATION_NAME = AirGate
-AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/shared/AGRpcClient.m
+AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/app/AGAdapterHelper.m src/app/AGAdapterDetailController.m src/shared/AGRpcClient.m
 AirGate_CFLAGS = $(COMMON_CFLAGS)
 AirGate_LDFLAGS = $(COMMON_LDFLAGS)
 AirGate_FRAMEWORKS = UIKit Foundation

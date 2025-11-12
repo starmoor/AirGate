@@ -1,26 +1,21 @@
 #import "AGDashboardController.h"
+#import "AGAdapterDetailController.h"
+#import "AGAdapterHelper.h"
 #import "AGRpcClient.h"
 
-static BOOL AGAppIsZh(void) {
-    NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
-    return [lang hasPrefix:@"zh"];
-}
-
-static NSString *AGL(NSString *zh, NSString *en) {
-    return AGAppIsZh() ? zh : en;
-}
-
 typedef NS_ENUM(NSInteger, AGSection) {
-    AGSectionStatus = 0,
-    AGSectionUplink,
+    AGSectionOverview = 0,
+    AGSectionAdapters,
     AGSectionClients,
-    AGSectionDebug,
+    AGSectionOptions,
     AGSectionCount
 };
 
 @implementation AGDashboardController {
     NSDictionary *_status;
     NSDictionary *_config;
+    NSArray<NSDictionary *> *_interfaces;
+    NSArray<NSDictionary *> *_primaryAdapters;
     NSArray<NSDictionary *> *_clients;
     NSDictionary *_capture;
     NSTimer *_refreshTimer;
@@ -55,12 +50,33 @@ typedef NS_ENUM(NSInteger, AGSection) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *st = AGRpcCall(@"gateway.status", @{}, nil)[@"result"];
         NSDictionary *cfg = AGRpcCall(@"config.get", @{}, nil)[@"result"];
+        NSArray *ifs = AGRpcCall(@"interfaces.list", @{}, nil)[@"result"][@"interfaces"];
         NSArray *cls = AGRpcCall(@"clients.list", @{}, nil)[@"result"][@"clients"];
         NSDictionary *cap = AGRpcCall(@"capture.status", @{}, nil)[@"result"];
+
+        NSString *resolved = st[@"resolved_uplink"] ?: @"";
+        NSMutableArray<NSDictionary *> *primary = [NSMutableArray array];
+        for (NSDictionary *iface in ifs) {
+            if (AGIsPrimaryAdapter(iface, resolved)) {
+                [primary addObject:iface];
+            }
+        }
+        // Sort primary adapters: Wi-Fi -> VPN -> USB -> Cellular -> Bridge
+        NSDictionary<NSString *, NSNumber *> *order = @{
+            @"wifi": @0, @"vpn": @1, @"usb": @2, @"cellular": @3, @"bridge": @4
+        };
+        [primary sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSInteger oa = order[a[@"kind"]] ? [order[a[@"kind"]] integerValue] : 9;
+            NSInteger ob = order[b[@"kind"]] ? [order[b[@"kind"]] integerValue] : 9;
+            if (oa != ob) return oa < ob ? NSOrderedAscending : NSOrderedDescending;
+            return [a[@"name"] compare:b[@"name"]];
+        }];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_status = st ?: @{};
             self->_config = cfg ?: @{};
+            self->_interfaces = ifs ?: @[];
+            self->_primaryAdapters = primary;
             self->_clients = cls ?: @[];
             self->_capture = cap ?: @{};
             [self.refreshControl endRefreshing];
@@ -84,29 +100,52 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionStatus:  return AGL(@"网关状态", @"Gateway");
-        case AGSectionUplink:  return AGL(@"上游出口", @"Uplink");
-        case AGSectionClients: return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"在线客户端", @"Clients"), (unsigned long)_clients.count];
-        case AGSectionDebug:   return AGL(@"开发调试", @"Traffic Inspection");
+        case AGSectionOverview: return AGL(@"网关总览", @"Gateway Overview");
+        case AGSectionAdapters: return AGL(@"网络适配器", @"Network Adapters");
+        case AGSectionClients:  return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"在线客户端", @"Connected Clients"), (unsigned long)_clients.count];
+        case AGSectionOptions:  return AGL(@"高级选项与调试", @"Options & Diagnostics");
         default: return nil;
     }
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == AGSectionOverview) {
+        NSString *mode = _config[@"uplink"][@"mode"] ?: @"wifi";
+        if ([mode isEqualToString:@"auto"]) {
+            return AGL(@"自动切换优先级：USB 网卡 → VPN 隧道 → Wi-Fi → 蜂窝数据。",
+                       @"Auto priority: USB Ethernet → VPN Tunnel → Wi-Fi → Cellular.");
+        }
+        return nil;
+    }
+    if (section == AGSectionAdapters) {
+        return AGL(@"点击任意适配器可查看详情、流量统计或直接指定为热点出口。",
+                   @"Tap any adapter to inspect addresses, counters, or pin it as hotspot uplink.");
+    }
+    if (section == AGSectionOptions) {
+        return AGL(@"「无蜂窝时允许开启热点」用于在关闭蜂窝数据或无 SIM 卡时开启个人热点。流量统计默认关闭以节省电量。",
+                   @"\"Allow Hotspot Without Cellular\" permits starting Personal Hotspot when cellular data is off or no SIM is present.");
+    }
+    return nil;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionStatus:  return [_config[@"telemetry"][@"enabled"] boolValue] ? 3 : 2;
-        case AGSectionUplink:  return 3;
-        case AGSectionClients: return MAX((NSInteger)_clients.count, 1);
-        case AGSectionDebug:   return 3;
+        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 4 : 3;
+        case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
+        case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
+        case AGSectionOptions:  return 5;
         default: return 0;
     }
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSString *resolved = _status[@"resolved_uplink"] ?: @"";
+    BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
 
-    if (indexPath.section == AGSectionStatus) {
+    if (indexPath.section == AGSectionOverview) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
         if (indexPath.row == 0) {
             cell.textLabel.text = AGL(@"启用 AirGate", @"Enable AirGate");
             UISwitch *sw = [[UISwitch alloc] init];
@@ -114,9 +153,22 @@ typedef NS_ENUM(NSInteger, AGSection) {
             [sw addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         } else if (indexPath.row == 1) {
-            cell.textLabel.text = AGL(@"热点网桥", @"Hotspot Bridge");
-            BOOL active = [_status[@"hotspot_active"] boolValue];
-            cell.detailTextLabel.text = active ? [NSString stringWithFormat:@"%@ (%@)", _status[@"bridge_interface"], _status[@"bridge_ipv4"]] : AGL(@"未开启", @"Inactive");
+            cell.textLabel.text = AGL(@"转发路径", @"Forwarding");
+            NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
+            if (hotspotActive) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ → %@", uplinkLabel, AGL(@"热点", @"Hotspot")];
+                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            } else {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"热点未开", @"Idle"), uplinkLabel];
+            }
+        } else if (indexPath.row == 2) {
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.textLabel.text = AGL(@"出口策略", @"Uplink Policy");
+            NSString *mode = _config[@"uplink"][@"mode"] ?: @"wifi";
+            cell.detailTextLabel.text = [mode isEqualToString:@"interface"]
+                ? [NSString stringWithFormat:@"%@ (%@)", AGUplinkModeTitle(mode), _config[@"uplink"][@"interface"] ?: @""]
+                : AGUplinkModeTitle(mode);
         } else {
             cell.textLabel.text = AGL(@"实时吞吐", @"Throughput");
             NSDictionary *t = _status[@"traffic"];
@@ -127,34 +179,37 @@ typedef NS_ENUM(NSInteger, AGSection) {
         return cell;
     }
 
-    if (indexPath.section == AGSectionUplink) {
-        if (indexPath.row == 0) {
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.section == AGSectionAdapters) {
+        if (indexPath.row < (NSInteger)_primaryAdapters.count) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+            NSDictionary *iface = _primaryAdapters[indexPath.row];
+            NSString *name = iface[@"name"] ?: @"";
+            BOOL isActiveUplink = resolved.length > 0 && [name isEqualToString:resolved];
+            BOOL isActiveBridge = [name isEqualToString:@"bridge100"] && hotspotActive;
+
+            cell.textLabel.text = AGAdapterDisplayName(iface);
+            cell.detailTextLabel.text = AGAdapterSubtitle(iface, resolved, hotspotActive);
+            cell.detailTextLabel.textColor = (isActiveUplink || isActiveBridge)
+                ? [UIColor systemGreenColor]
+                : [UIColor secondaryLabelColor];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.textLabel.text = AGL(@"出口模式", @"Uplink Mode");
-            NSString *mode = _config[@"uplink"][@"mode"] ?: @"wifi";
-            NSString *resolved = _status[@"resolved_uplink"] ?: @"";
-            cell.detailTextLabel.text = resolved.length ? [NSString stringWithFormat:@"%@ → %@", mode, resolved] : mode;
-        } else if (indexPath.row == 1) {
-            cell.textLabel.text = AGL(@"无蜂窝中继", @"Offline Cellular Bypass");
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = [_config[@"uplink"][@"allow_offline_cellular"] boolValue];
-            [sw addTarget:self action:@selector(toggleOffline:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
-        } else {
-            cell.textLabel.text = AGL(@"流量统计（可选）", @"Telemetry (Opt-In)");
-            UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = [_config[@"telemetry"][@"enabled"] boolValue];
-            [sw addTarget:self action:@selector(toggleTelemetry:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
+            return cell;
         }
-        return cell;
+
+        UITableViewCell *allCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        allCell.textLabel.text = AGL(@"全部系统网络接口", @"All System Interfaces");
+        allCell.textLabel.textColor = [UIColor systemBlueColor];
+        allCell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)_interfaces.count];
+        allCell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return allCell;
     }
 
     if (indexPath.section == AGSectionClients) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         if (_clients.count == 0) {
             cell.textLabel.text = AGL(@"暂无接入设备", @"No connected clients");
             cell.textLabel.textColor = [UIColor secondaryLabelColor];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
         NSDictionary *c = _clients[indexPath.row];
@@ -164,18 +219,32 @@ typedef NS_ENUM(NSInteger, AGSection) {
             ? [NSString stringWithFormat:@"%@ · %@", c[@"ip"], AGL(@"已封禁", @"Blocked")]
             : c[@"ip"];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         return cell;
     }
 
-    // AGSectionDebug
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    // AGSectionOptions
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (indexPath.row == 0) {
+        cell.textLabel.text = AGL(@"无蜂窝时允许开启热点", @"Allow Hotspot Without Cellular");
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = [_config[@"uplink"][@"allow_offline_cellular"] boolValue];
+        [sw addTarget:self action:@selector(toggleOffline:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+    } else if (indexPath.row == 1) {
+        cell.textLabel.text = AGL(@"流量与网速统计", @"Traffic & Speed Stats");
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = [_config[@"telemetry"][@"enabled"] boolValue];
+        [sw addTarget:self action:@selector(toggleTelemetry:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+    } else if (indexPath.row == 2) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = AGL(@"透明代理重定向 (PF)", @"Transparent Redirect (PF)");
         NSInteger cnt = [_status[@"redirect_count"] integerValue];
         cell.detailTextLabel.text = cnt > 0 ? [NSString stringWithFormat:@"%ld %@", (long)cnt, AGL(@"条规则", @"rules")] : AGL(@"关闭", @"Off");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (indexPath.row == 1) {
+    } else if (indexPath.row == 3) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         BOOL capOn = [_capture[@"active"] boolValue];
         cell.textLabel.text = capOn ? AGL(@"停止抓包 (BPF)", @"Stop Capture (BPF)") : AGL(@"开始抓包 (bridge100 / 60s)", @"Start Capture (bridge100 / 60s)");
         cell.textLabel.textColor = capOn ? [UIColor systemRedColor] : [UIColor systemBlueColor];
@@ -188,7 +257,6 @@ typedef NS_ENUM(NSInteger, AGSection) {
         cell.textLabel.text = AGL(@"最近抓包文件", @"Last Capture File");
         NSString *path = _capture[@"output_path"] ?: @"";
         cell.detailTextLabel.text = path.length ? path.lastPathComponent : @"-";
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
     return cell;
 }
@@ -209,14 +277,31 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSString *resolved = _status[@"resolved_uplink"] ?: @"";
+    BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
 
-    if (indexPath.section == AGSectionUplink && indexPath.row == 0) {
+    if (indexPath.section == AGSectionOverview && indexPath.row == 2) {
         [self presentUplinkPicker];
+    } else if (indexPath.section == AGSectionAdapters) {
+        __weak typeof(self) weakSelf = self;
+        if (indexPath.row < (NSInteger)_primaryAdapters.count) {
+            AGAdapterDetailController *vc = [[AGAdapterDetailController alloc] initWithAdapter:_primaryAdapters[indexPath.row]
+                                                                                resolvedUplink:resolved
+                                                                                 hotspotActive:hotspotActive
+                                                                                    onModified:^{ [weakSelf refreshData]; }];
+            [self.navigationController pushViewController:vc animated:YES];
+        } else {
+            AGAllAdaptersController *vc = [[AGAllAdaptersController alloc] initWithInterfaces:_interfaces
+                                                                               resolvedUplink:resolved
+                                                                                hotspotActive:hotspotActive
+                                                                                   onModified:^{ [weakSelf refreshData]; }];
+            [self.navigationController pushViewController:vc animated:YES];
+        }
     } else if (indexPath.section == AGSectionClients && _clients.count > 0) {
         [self presentClientDetail:_clients[indexPath.row]];
-    } else if (indexPath.section == AGSectionDebug && indexPath.row == 0) {
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 2) {
         [self presentRedirectPromptForClient:nil];
-    } else if (indexPath.section == AGSectionDebug && indexPath.row == 1) {
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 3) {
         BOOL capOn = [_capture[@"active"] boolValue];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (capOn) AGRpcCall(@"capture.stop", @{}, nil);
@@ -266,19 +351,32 @@ typedef NS_ENUM(NSInteger, AGSection) {
 }
 
 - (void)presentUplinkPicker {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"选择上游出口", @"Select Uplink")
-                                                                message:nil
+    NSString *activeVpn = nil;
+    for (NSDictionary *iface in _interfaces) {
+        if ([iface[@"name"] hasPrefix:@"utun"] && [iface[@"up"] boolValue] && [iface[@"running"] boolValue] && [iface[@"ipv4"] length] > 0) {
+            activeVpn = iface[@"name"];
+            break;
+        }
+    }
+    NSString *vpnTitle = activeVpn
+        ? [NSString stringWithFormat:AGL(@"VPN / 代理隧道 (当前: %@)", @"VPN / Proxy (Active: %@)"), activeVpn]
+        : AGL(@"VPN / 代理隧道 (utun)", @"VPN / Proxy (utun)");
+
+    NSString *msg = AGL(@"自动切换按优先级选择可用出口：USB 网卡 → VPN 隧道 → Wi-Fi → 蜂窝数据。也可在下方「网络适配器」中直接指定任意网卡。",
+                        @"Auto priority: USB Ethernet → VPN Tunnel → Wi-Fi → Cellular. You can also pin any specific adapter below.");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"选择热点出口策略", @"Select Uplink Policy")
+                                                                message:msg
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray *modes = @[
-        @[@"wifi",   AGL(@"Wi-Fi 中继 (en0)", @"Wi-Fi Repeater (en0)")],
-        @[@"vpn",    AGL(@"代理 / VPN (utun)", @"Proxy / VPN (utun)")],
+        @[@"auto",   AGL(@"自动切换 (USB → VPN → Wi-Fi → 蜂窝)", @"Auto (USB → VPN → Wi-Fi → Cellular)")],
+        @[@"wifi",   AGL(@"Wi-Fi (en0)", @"Wi-Fi (en0)")],
+        @[@"vpn",    vpnTitle],
         @[@"usb",    AGL(@"USB 网卡", @"USB Ethernet")],
-        @[@"auto",   AGL(@"自动选择", @"Auto")],
-        @[@"native", AGL(@"系统默认 (蜂窝)", @"Native (Cellular)")]
+        @[@"native", AGL(@"蜂窝数据 (系统默认)", @"Cellular (Native)")]
     ];
     for (NSArray *m in modes) {
         [ac addAction:[UIAlertAction actionWithTitle:m[1] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            [self rpcSetConfig:@{ @"uplink": @{ @"mode": m[0] } }];
+            [self rpcSetConfig:@{ @"uplink": @{ @"mode": m[0], @"interface": @"" } }];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
