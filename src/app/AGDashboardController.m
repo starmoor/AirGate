@@ -94,7 +94,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionStatus:  return 3;
+        case AGSectionStatus:  return [_config[@"telemetry"][@"enabled"] boolValue] ? 3 : 2;
         case AGSectionUplink:  return 3;
         case AGSectionClients: return MAX((NSInteger)_clients.count, 1);
         case AGSectionDebug:   return 3;
@@ -120,13 +120,9 @@ typedef NS_ENUM(NSInteger, AGSection) {
         } else {
             cell.textLabel.text = AGL(@"实时吞吐", @"Throughput");
             NSDictionary *t = _status[@"traffic"];
-            if ([t[@"enabled"] boolValue]) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@/s ↑%@/s",
-                                             AGFormatBytes([t[@"bridge_rx_bps"] unsignedLongLongValue]),
-                                             AGFormatBytes([t[@"bridge_tx_bps"] unsignedLongLongValue])];
-            } else {
-                cell.detailTextLabel.text = AGL(@"未启用", @"Off");
-            }
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@/s ↑%@/s",
+                                         AGFormatBytes([t[@"bridge_rx_bps"] unsignedLongLongValue]),
+                                         AGFormatBytes([t[@"bridge_tx_bps"] unsignedLongLongValue])];
         }
         return cell;
     }
@@ -166,7 +162,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
         cell.textLabel.text = host;
         cell.detailTextLabel.text = [c[@"blocked"] boolValue]
             ? [NSString stringWithFormat:@"%@ · %@", c[@"ip"], AGL(@"已封禁", @"Blocked")]
-            : [NSString stringWithFormat:@"%@ · %@", c[@"ip"], c[@"mac"]];
+            : c[@"ip"];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         return cell;
     }
@@ -216,15 +213,9 @@ typedef NS_ENUM(NSInteger, AGSection) {
     if (indexPath.section == AGSectionUplink && indexPath.row == 0) {
         [self presentUplinkPicker];
     } else if (indexPath.section == AGSectionClients && _clients.count > 0) {
-        NSDictionary *c = _clients[indexPath.row];
-        BOOL blocked = [c[@"blocked"] boolValue];
-        NSString *method = blocked ? @"clients.unblock" : @"clients.block";
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(method, @{ @"ip": c[@"ip"] }, nil);
-            [self refreshData];
-        });
+        [self presentClientDetail:_clients[indexPath.row]];
     } else if (indexPath.section == AGSectionDebug && indexPath.row == 0) {
-        [self presentRedirectPrompt];
+        [self presentRedirectPromptForClient:nil];
     } else if (indexPath.section == AGSectionDebug && indexPath.row == 1) {
         BOOL capOn = [_capture[@"active"] boolValue];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -233,6 +224,45 @@ typedef NS_ENUM(NSInteger, AGSection) {
             [self refreshData];
         });
     }
+}
+
+- (void)presentClientDetail:(NSDictionary *)client {
+    NSString *ip = client[@"ip"] ?: @"";
+    NSString *mac = client[@"mac"] ?: @"-";
+    NSString *host = [client[@"hostname"] length] ? client[@"hostname"] : @"-";
+    NSString *iface = client[@"interface"] ?: @"bridge100";
+    BOOL blocked = [client[@"blocked"] boolValue];
+
+    NSString *info = [NSString stringWithFormat:@"%@: %@\nIP: %@\nMAC: %@\n%@: %@\n%@: %@",
+                      AGL(@"主机名", @"Hostname"), host,
+                      ip, mac,
+                      AGL(@"网卡", @"Interface"), iface,
+                      AGL(@"状态", @"Status"), blocked ? AGL(@"已封禁", @"Blocked") : AGL(@"正常", @"Active")];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:([host isEqualToString:@"-"] ? ip : host)
+                                                                message:info
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP", @"Copy IP")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *action) {
+        [UIPasteboard generalPasteboard].string = ip;
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"为此设备配置透明重定向", @"Redirect Traffic for Client")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *action) {
+        [self presentRedirectPromptForClient:ip];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(blocked ? AGL(@"解除封禁", @"Unblock Client") : AGL(@"封禁此设备", @"Block Client"))
+                                           style:(blocked ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
+                                         handler:^(UIAlertAction *action) {
+        NSString *method = blocked ? @"clients.unblock" : @"clients.block";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AGRpcCall(method, @{ @"ip": ip }, nil);
+            [self refreshData];
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)presentUplinkPicker {
@@ -255,9 +285,12 @@ typedef NS_ENUM(NSInteger, AGSection) {
     [self presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)presentRedirectPrompt {
+- (void)presentRedirectPromptForClient:(NSString *)clientIp {
+    NSString *msg = clientIp.length
+        ? [NSString stringWithFormat:AGL(@"将 %@ 的 80/443 流量重定向至目标代理", @"Redirect %@ ports 80/443 to proxy"), clientIp]
+        : AGL(@"将热点 80/443 流量重定向至目标代理", @"Redirect bridge100 ports 80/443 to proxy");
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"透明代理重定向", @"Transparent Redirect")
-                                                                message:AGL(@"将热点 80/443 流量重定向至目标代理", @"Redirect bridge100 ports 80/443 to proxy")
+                                                                message:msg
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"192.168.2.10";
@@ -271,8 +304,10 @@ typedef NS_ENUM(NSInteger, AGSection) {
         NSString *host = ac.textFields[0].text;
         NSInteger port = ac.textFields[1].text.integerValue;
         if (host.length > 0 && port > 0) {
+            NSMutableDictionary *rule = [@{ @"proto": @"tcp", @"target_host": host, @"target_port": @(port), @"dst_ports": @[@80, @443] } mutableCopy];
+            if (clientIp.length > 0) rule[@"client_ip"] = clientIp;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"redirect.set", @{ @"rules": @[@{ @"proto": @"tcp", @"target_host": host, @"target_port": @(port), @"dst_ports": @[@80, @443] }] }, nil);
+                AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, nil);
                 [self refreshData];
             });
         }
