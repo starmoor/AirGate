@@ -10,6 +10,7 @@ typedef BOOL (*ag_netrb_get_state_fn)(void *client, uint32_t *state, uint32_t *r
 typedef void (*ag_netrb_destroy_fn)(void *client);
 
 static const uint32_t kAGNetrbStateDisabled = 1022;
+static const uint32_t kAGNetrbStateEnabled  = 1023;
 
 @implementation AGHotspotController {
     dispatch_queue_t _queue;
@@ -147,7 +148,7 @@ static const uint32_t kAGNetrbStateDisabled = 1022;
     }
 }
 
-- (BOOL)disableHotspotLocked:(NSError **)error {
+- (BOOL)setHotspotEnabledLocked:(BOOL)enabled error:(NSError **)error {
     if (!_fnCreate || !_fnSetState || !_fnDestroy) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGateHotspot"
@@ -167,27 +168,51 @@ static const uint32_t kAGNetrbStateDisabled = 1022;
         return NO;
     }
 
-    BOOL ok = _fnSetState(client, kAGNetrbStateDisabled);
+    uint32_t targetState = enabled ? kAGNetrbStateEnabled : kAGNetrbStateDisabled;
+    BOOL ok = _fnSetState(client, targetState);
     _fnDestroy(client);
 
     if (!ok && error) {
         *error = [NSError errorWithDomain:@"AirGateHotspot"
                                      code:-32004
-                                 userInfo:@{ NSLocalizedDescriptionKey: @"_NETRBClientSetGlobalServiceState(1022) failed" }];
+                                 userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"_NETRBClientSetGlobalServiceState(%u) failed", targetState] }];
     } else if (ok) {
-        AGLog(@"Personal Hotspot disabled via Netrb");
+        AGLog(@"Personal Hotspot %@ via Netrb", enabled ? @"enabled" : @"disabled");
     }
     return ok;
 }
 
-- (BOOL)disableHotspot:(NSError **)error {
+- (BOOL)disableHotspotLocked:(NSError **)error {
+    return [self setHotspotEnabledLocked:NO error:error];
+}
+
+- (BOOL)setHotspotEnabled:(BOOL)enabled error:(NSError **)error {
     __block BOOL ok = NO;
     __block NSError *localErr = nil;
     dispatch_sync(_queue, ^{
-        ok = [self disableHotspotLocked:&localErr];
+        ok = [self setHotspotEnabledLocked:enabled error:&localErr];
     });
     if (!ok && error) *error = localErr;
     return ok;
+}
+
+- (BOOL)disableHotspot:(NSError **)error {
+    return [self setHotspotEnabled:NO error:error];
+}
+
+- (BOOL)hotspotServiceEnabled {
+    __block BOOL enabled = NO;
+    dispatch_sync(_queue, ^{
+        if (!self->_fnCreate || !self->_fnGetState || !self->_fnDestroy) return;
+        void *client = self->_fnCreate(NULL, nil, NULL);
+        if (!client) return;
+        uint32_t state = 0, reason = 0;
+        if (self->_fnGetState(client, &state, &reason)) {
+            enabled = (state == kAGNetrbStateEnabled);
+        }
+        self->_fnDestroy(client);
+    });
+    return enabled;
 }
 
 @end

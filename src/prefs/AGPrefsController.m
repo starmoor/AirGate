@@ -131,7 +131,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [autoOffSpec setProperty:@"hotspot.auto_off_idle_sec" forKey:@"key"];
         [autoOffSpec setValues:@[@0, @300, @600, @900, @1800, @3600]
                         titles:@[
-                            AGStr(@"关闭（永不自动关闭）", @"Off"),
+                            AGStr(@"永不", @"Never"),
                             AGStr(@"无设备 5 分钟后", @"After 5 min idle"),
                             AGStr(@"无设备 10 分钟后", @"After 10 min idle"),
                             AGStr(@"无设备 15 分钟后", @"After 15 min idle"),

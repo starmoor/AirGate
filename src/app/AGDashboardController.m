@@ -137,7 +137,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 5 : 3;
+        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
         case AGSectionOptions:  return 6;
@@ -146,7 +146,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
 }
 
 static NSString *AGFormatIdlePolicy(NSUInteger sec) {
-    if (sec == 0) return AGL(@"关闭（永不自动关闭）", @"Off");
+    if (sec == 0) return AGL(@"永不", @"Never");
     if (sec < 3600) return [NSString stringWithFormat:AGL(@"无设备 %lu 分钟后", @"After %lu min idle"), (unsigned long)(sec / 60)];
     return [NSString stringWithFormat:AGL(@"无设备 %lu 小时后", @"After %lu hr idle"), (unsigned long)(sec / 3600)];
 }
@@ -166,6 +166,12 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             [sw addTarget:self action:@selector(toggleEnabled:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         } else if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"个人热点", @"Personal Hotspot");
+            UISwitch *sw = [[UISwitch alloc] init];
+            sw.on = [_status[@"hotspot_service_enabled"] boolValue] || hotspotActive;
+            [sw addTarget:self action:@selector(toggleHotspot:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = AGL(@"转发路径", @"Forwarding");
             NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
             if (hotspotActive) {
@@ -174,7 +180,7 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             } else {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"热点未开", @"Idle"), uplinkLabel];
             }
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.textLabel.text = AGL(@"出口策略", @"Uplink Policy");
@@ -182,7 +188,7 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             cell.detailTextLabel.text = [mode isEqualToString:@"interface"]
                 ? [NSString stringWithFormat:@"%@ (%@)", AGUplinkModeTitle(mode), _config[@"uplink"][@"interface"] ?: @""]
                 : AGUplinkModeTitle(mode);
-        } else if (indexPath.row == 3) {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = AGL(@"热点共享网速", @"Hotspot Speed");
             NSDictionary *t = _status[@"traffic"];
             uint64_t downBps = [t[@"client_down_bps"] unsignedLongLongValue];
@@ -217,10 +223,15 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             return cell;
         }
 
+        NSUInteger activeCount = 0;
+        for (NSDictionary *iface in _interfaces) {
+            if (AGAdapterGroupBucket(iface, resolved) == 0) activeCount++;
+        }
         UITableViewCell *allCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         allCell.textLabel.text = AGL(@"全部系统网络接口", @"All System Interfaces");
         allCell.textLabel.textColor = [UIColor systemBlueColor];
-        allCell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)_interfaces.count];
+        allCell.detailTextLabel.text = [NSString stringWithFormat:AGL(@"活跃 %lu / 共 %lu", @"%lu active / %lu"),
+                                        (unsigned long)activeCount, (unsigned long)_interfaces.count];
         allCell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return allCell;
     }
@@ -314,6 +325,14 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
     [self rpcSetConfig:@{ @"enabled": @(sw.on) }];
 }
 
+- (void)toggleHotspot:(UISwitch *)sw {
+    BOOL target = sw.on;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AGRpcCall(@"hotspot.set", @{ @"enabled": @(target) }, nil);
+        [self refreshData];
+    });
+}
+
 - (void)toggleOffline:(UISwitch *)sw {
     [self rpcSetConfig:@{ @"uplink": @{ @"allow_offline_cellular": @(sw.on) } }];
 }
@@ -327,7 +346,7 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
     NSString *resolved = _status[@"resolved_uplink"] ?: @"";
     BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
 
-    if (indexPath.section == AGSectionOverview && indexPath.row == 2) {
+    if (indexPath.section == AGSectionOverview && indexPath.row == 3) {
         [self presentUplinkPicker];
     } else if (indexPath.section == AGSectionAdapters) {
         __weak typeof(self) weakSelf = self;

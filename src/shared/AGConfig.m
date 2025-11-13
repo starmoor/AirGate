@@ -5,7 +5,10 @@
 #import <net/if.h>
 #import <net/if_dl.h>
 #import <netinet/in.h>
+#import <sys/ioctl.h>
+#import <sys/socket.h>
 #import <sys/stat.h>
+#import <unistd.h>
 
 NSDictionary *AGConfigDefault(void) {
     return @{
@@ -119,16 +122,24 @@ NSArray<NSDictionary *> *AGListInterfaces(void) {
         if (!entry) {
             BOOL up = (ifa->ifa_flags & IFF_UP) != 0;
             BOOL running = (ifa->ifa_flags & IFF_RUNNING) != 0;
+            BOOL p2p = (ifa->ifa_flags & IFF_POINTOPOINT) != 0;
             entry = [@{
                 @"name": name,
                 @"kind": AGClassifyInterface(name),
                 @"up": @(up),
                 @"running": @(running),
+                @"point_to_point": @(p2p),
                 @"ipv4": @"",
+                @"ipv4_prefix": @0,
                 @"ipv6": @"",
                 @"mac": @"",
+                @"mtu": @0,
                 @"rx_bytes": @0,
-                @"tx_bytes": @0
+                @"tx_bytes": @0,
+                @"rx_packets": @0,
+                @"tx_packets": @0,
+                @"rx_errors": @0,
+                @"tx_errors": @0
             } mutableCopy];
             map[name] = entry;
             [order addObject:name];
@@ -142,6 +153,10 @@ NSArray<NSDictionary *> *AGListInterfaces(void) {
             struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
             if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
                 entry[@"ipv4"] = [NSString stringWithUTF8String:buf];
+            }
+            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+                entry[@"ipv4_prefix"] = @(__builtin_popcount(mask));
             }
         } else if (family == AF_INET6) {
             char buf[INET6_ADDRSTRLEN] = {0};
@@ -162,8 +177,13 @@ NSArray<NSDictionary *> *AGListInterfaces(void) {
             }
             if (ifa->ifa_data) {
                 struct if_data *ifd = (struct if_data *)ifa->ifa_data;
+                entry[@"mtu"] = @(ifd->ifi_mtu);
                 entry[@"rx_bytes"] = @(ifd->ifi_ibytes);
                 entry[@"tx_bytes"] = @(ifd->ifi_obytes);
+                entry[@"rx_packets"] = @(ifd->ifi_ipackets);
+                entry[@"tx_packets"] = @(ifd->ifi_opackets);
+                entry[@"rx_errors"] = @(ifd->ifi_ierrors);
+                entry[@"tx_errors"] = @(ifd->ifi_oerrors);
             }
         }
     }

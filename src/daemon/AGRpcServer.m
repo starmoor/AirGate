@@ -173,6 +173,23 @@
         return [self okResponse:reqId result:@{ @"interfaces": AGListInterfaces() }];
     }
 
+    if ([method isEqualToString:@"network.probe"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"223.5.5.5";
+        uint16_t port = (uint16_t)[params[@"port"] unsignedIntegerValue];
+        return [self okResponse:reqId result:AGProbeInterface(iface, host, port)];
+    }
+
+    if ([method isEqualToString:@"network.set_mtu"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSUInteger mtu = [params[@"mtu"] unsignedIntegerValue];
+        NSError *mtuErr = nil;
+        if (!AGSetInterfaceMTU(iface, mtu, &mtuErr)) {
+            return [self errorResponse:reqId code:-32003 message:mtuErr.localizedDescription ?: @"Failed to set MTU"];
+        }
+        return [self okResponse:reqId result:@{ @"interface": iface, @"mtu": @(mtu) }];
+    }
+
     if ([method isEqualToString:@"gateway.status"]) {
         NSDictionary *cfg = AGConfigLoad();
         NSMutableDictionary *st = [AGBuildGatewayStatus(cfg) mutableCopy];
@@ -180,10 +197,20 @@
         st[@"pf_available"] = @(self.pfEngine.available);
         st[@"blocked_count"] = @(self.pfEngine.activeBlockCount);
         st[@"redirect_count"] = @(self.pfEngine.activeRedirectCount);
+        st[@"hotspot_service_enabled"] = @([self.hotspotController hotspotServiceEnabled]);
         st[@"auto_off_idle_sec"] = @(self.hotspotController.autoOffIdleSec);
         st[@"hotspot_idle_sec"] = @(self.hotspotController.currentIdleSec);
         st[@"traffic"] = [self.telemetry trafficSnapshot];
         return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"hotspot.set"]) {
+        BOOL en = [params[@"enabled"] boolValue];
+        NSError *hsErr = nil;
+        if (![self.hotspotController setHotspotEnabled:en error:&hsErr]) {
+            return [self errorResponse:reqId code:-32004 message:hsErr.localizedDescription ?: @"Failed to toggle hotspot"];
+        }
+        return [self okResponse:reqId result:@{ @"enabled": @(en) }];
     }
 
     if ([method isEqualToString:@"hotspot.disable"]) {

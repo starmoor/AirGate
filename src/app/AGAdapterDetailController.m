@@ -40,18 +40,29 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     switch (section) {
         case AGAdapterDetailSectionInfo:       return AGL(@"适配器状态", @"Adapter Status");
         case AGAdapterDetailSectionAddressing: return AGL(@"网络地址", @"Addressing");
-        case AGAdapterDetailSectionTraffic:    return AGL(@"累计流量", @"Interface Counters");
-        case AGAdapterDetailSectionActions:    return AGL(@"操作", @"Actions");
+        case AGAdapterDetailSectionTraffic:    return AGL(@"流量与包统计", @"Interface Counters");
+        case AGAdapterDetailSectionActions:    return AGL(@"操作与诊断", @"Actions & Diagnostics");
         default: return nil;
     }
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == AGAdapterDetailSectionAddressing) {
+        return AGL(@"点击任意地址行即可复制。", @"Tap any address row to copy.");
+    }
+    if (section == AGAdapterDetailSectionActions) {
+        return AGL(@"连通性测试通过 IP_BOUND_IF 强制绑定此网卡直连探测，不受默认路由干扰。",
+                   @"Connectivity probe binds directly to this interface via IP_BOUND_IF.");
+    }
+    return nil;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGAdapterDetailSectionInfo:       return 4;
+        case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionAddressing: return 3;
-        case AGAdapterDetailSectionTraffic:    return 2;
-        case AGAdapterDetailSectionActions:    return AGCanBeUplinkAdapter(_adapter) ? 3 : 2;
+        case AGAdapterDetailSectionTraffic:    return 3;
+        case AGAdapterDetailSectionActions:    return AGCanBeUplinkAdapter(_adapter) ? 5 : 4;
         default: return 0;
     }
 }
@@ -62,9 +73,15 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
     NSString *name = _adapter[@"name"] ?: @"";
     NSString *v4 = [_adapter[@"ipv4"] length] ? _adapter[@"ipv4"] : @"-";
+    NSInteger prefix = [_adapter[@"ipv4_prefix"] integerValue];
+    NSString *v4Display = (![v4 isEqualToString:@"-"] && prefix > 0)
+        ? [NSString stringWithFormat:@"%@/%ld", v4, (long)prefix]
+        : v4;
     NSString *v6 = [_adapter[@"ipv6"] length] ? _adapter[@"ipv6"] : @"-";
     NSString *mac = [_adapter[@"mac"] length] ? _adapter[@"mac"] : @"-";
     BOOL up = [_adapter[@"up"] boolValue] && [_adapter[@"running"] boolValue];
+    BOOL p2p = [_adapter[@"point_to_point"] boolValue];
+    NSUInteger mtu = [_adapter[@"mtu"] unsignedIntegerValue];
 
     if (indexPath.section == AGAdapterDetailSectionInfo) {
         if (indexPath.row == 0) {
@@ -74,9 +91,18 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             cell.textLabel.text = AGL(@"内核接口", @"Kernel Interface");
             cell.detailTextLabel.text = name;
         } else if (indexPath.row == 2) {
+            cell.textLabel.text = AGL(@"用途", @"Purpose");
+            cell.detailTextLabel.text = AGAdapterPurpose(_adapter);
+        } else if (indexPath.row == 3) {
             cell.textLabel.text = AGL(@"链路状态", @"Link State");
-            cell.detailTextLabel.text = up ? AGL(@"已连接 (UP)", @"Connected (UP)") : AGL(@"未连接 (DOWN)", @"Disconnected (DOWN)");
+            NSString *mode = p2p ? @"L3 P2P" : @"L2";
+            cell.detailTextLabel.text = up
+                ? [NSString stringWithFormat:@"%@ (%@)", AGL(@"已连接", @"UP"), mode]
+                : AGL(@"未连接", @"DOWN");
             cell.detailTextLabel.textColor = up ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
+        } else if (indexPath.row == 4) {
+            cell.textLabel.text = @"MTU";
+            cell.detailTextLabel.text = mtu > 0 ? [NSString stringWithFormat:@"%lu B", (unsigned long)mtu] : @"-";
         } else {
             cell.textLabel.text = AGL(@"当前角色", @"Role");
             cell.detailTextLabel.text = AGAdapterRoleBadge(_adapter, _resolvedUplink, _hotspotActive);
@@ -88,7 +114,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         if (indexPath.row == 0) {
             cell.textLabel.text = @"IPv4";
-            cell.detailTextLabel.text = v4;
+            cell.detailTextLabel.text = v4Display;
         } else if (indexPath.row == 1) {
             cell.textLabel.text = @"IPv6";
             cell.detailTextLabel.text = v6;
@@ -103,10 +129,20 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     if (indexPath.section == AGAdapterDetailSectionTraffic) {
         if (indexPath.row == 0) {
             cell.textLabel.text = AGL(@"累计接收 (RX)", @"Received (RX)");
-            cell.detailTextLabel.text = AGFormatBytes([_adapter[@"rx_bytes"] unsignedLongLongValue]);
-        } else {
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ pkts",
+                                         AGFormatBytes([_adapter[@"rx_bytes"] unsignedLongLongValue]),
+                                         _adapter[@"rx_packets"] ?: @0];
+        } else if (indexPath.row == 1) {
             cell.textLabel.text = AGL(@"累计发送 (TX)", @"Transmitted (TX)");
-            cell.detailTextLabel.text = AGFormatBytes([_adapter[@"tx_bytes"] unsignedLongLongValue]);
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ pkts",
+                                         AGFormatBytes([_adapter[@"tx_bytes"] unsignedLongLongValue]),
+                                         _adapter[@"tx_packets"] ?: @0];
+        } else {
+            cell.textLabel.text = AGL(@"收发错误", @"I/O Errors");
+            uint64_t ierr = [_adapter[@"rx_errors"] unsignedLongLongValue];
+            uint64_t oerr = [_adapter[@"tx_errors"] unsignedLongLongValue];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"RX %llu / TX %llu", ierr, oerr];
+            if (ierr > 0 || oerr > 0) cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
         }
         return cell;
     }
@@ -126,10 +162,16 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
     NSInteger actionIdx = canUplink ? (row - 1) : row;
     if (actionIdx == 0) {
+        cell.textLabel.text = AGL(@"测试此接口连通性 (TCP 延迟)", @"Probe Connectivity (TCP RTT)");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if (actionIdx == 1) {
+        cell.textLabel.text = AGL(@"调整接口 MTU", @"Set Interface MTU");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if (actionIdx == 2) {
         cell.textLabel.text = [NSString stringWithFormat:AGL(@"在此接口抓包 (%@ / 60s)", @"Capture on %@ (60s)"), name];
         cell.textLabel.textColor = [UIColor systemBlueColor];
     } else {
-        cell.textLabel.text = AGL(@"复制接口信息", @"Copy Adapter Summary");
+        cell.textLabel.text = AGL(@"复制完整诊断信息", @"Copy Diagnostics");
         cell.textLabel.textColor = [UIColor systemBlueColor];
     }
     return cell;
@@ -170,6 +212,10 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
     NSInteger actionIdx = canUplink ? (indexPath.row - 1) : indexPath.row;
     if (actionIdx == 0) {
+        [self runInterfaceProbe:name];
+    } else if (actionIdx == 1) {
+        [self presentMtuPicker:name];
+    } else if (actionIdx == 2) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             AGRpcCall(@"capture.start", @{ @"interface": name, @"timeout_sec": @60 }, nil);
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -178,13 +224,56 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             });
         });
     } else {
-        NSString *summary = [NSString stringWithFormat:@"%@ (%@) IPv4=%@ IPv6=%@ MAC=%@",
-                             AGAdapterDisplayName(_adapter), name,
-                             _adapter[@"ipv4"] ?: @"-",
-                             _adapter[@"ipv6"] ?: @"-",
-                             _adapter[@"mac"] ?: @"-"];
+        NSString *summary = [NSString stringWithFormat:@"%@ (%@) %@ MTU=%@ IPv4=%@/%@ IPv6=%@ MAC=%@ RX=%@ TX=%@",
+                             AGAdapterDisplayName(_adapter), name, AGAdapterPurpose(_adapter),
+                             _adapter[@"mtu"] ?: @0,
+                             _adapter[@"ipv4"] ?: @"-", _adapter[@"ipv4_prefix"] ?: @0,
+                             _adapter[@"ipv6"] ?: @"-", _adapter[@"mac"] ?: @"-",
+                             AGFormatBytes([_adapter[@"rx_bytes"] unsignedLongLongValue]),
+                             AGFormatBytes([_adapter[@"tx_bytes"] unsignedLongLongValue])];
         [UIPasteboard generalPasteboard].string = summary;
     }
+}
+
+- (void)runInterfaceProbe:(NSString *)ifname {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *res = AGRpcCall(@"network.probe", @{ @"interface": ifname, @"host": @"223.5.5.5", @"port": @443 }, nil)[@"result"];
+        BOOL ok = [res[@"ok"] boolValue];
+        NSString *msg = ok
+            ? [NSString stringWithFormat:AGL(@"经 %@ 直连 223.5.5.5:443 成功\nTCP 握手延迟: %@ ms",
+                                             @"Direct probe via %@ to 223.5.5.5:443 succeeded\nTCP RTT: %@ ms"), ifname, res[@"rtt_ms"]]
+            : [NSString stringWithFormat:AGL(@"经 %@ 直连 223.5.5.5:443 失败\n原因: %@",
+                                             @"Direct probe via %@ failed\nReason: %@"), ifname, res[@"error"] ?: @"unknown"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"接口连通性测试", @"Connectivity Probe")
+                                                                        message:msg
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:ac animated:YES completion:nil];
+        });
+    });
+}
+
+- (void)presentMtuPicker:(NSString *)ifname {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ (%@)", AGL(@"调整 MTU", @"Set MTU"), ifname]
+                                                                message:AGL(@"共享 VPN 或跨网中继遇部分网页加载卡顿时，可尝试将 MTU 调低至 1420 或 1280。",
+                                                                            @"Lower MTU to 1420 or 1280 if tunneled hotspot traffic stalls on some sites.")
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSNumber *mtu in @[@1500, @1450, @1420, @1400, @1280]) {
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ bytes", mtu]
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                AGRpcCall(@"network.set_mtu", @{ @"interface": ifname, @"mtu": mtu }, nil);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_onModified) self->_onModified();
+                    [self.navigationController popViewControllerAnimated:YES];
+                });
+            });
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end
@@ -192,7 +281,10 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 #pragma mark - AGAllAdaptersController
 
 @implementation AGAllAdaptersController {
-    NSArray<NSDictionary *> *_interfaces;
+    NSArray<NSDictionary *> *_activeIfaces;
+    NSArray<NSDictionary *> *_systemIfaces;
+    NSArray<NSDictionary *> *_idleIfaces;
+    BOOL _showIdle;
     NSString *_resolvedUplink;
     BOOL _hotspotActive;
     void (^_onModified)(void);
@@ -204,24 +296,63 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
                         onModified:(void (^)(void))onModified {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
-        _interfaces = interfaces ?: @[];
         _resolvedUplink = resolvedUplink ?: @"";
         _hotspotActive = hotspotActive;
         _onModified = [onModified copy];
+        _showIdle = NO;
+
+        NSMutableArray *active = [NSMutableArray array];
+        NSMutableArray *system = [NSMutableArray array];
+        NSMutableArray *idle = [NSMutableArray array];
+        for (NSDictionary *iface in interfaces ?: @[]) {
+            NSInteger bucket = AGAdapterGroupBucket(iface, _resolvedUplink);
+            if (bucket == 0) [active addObject:iface];
+            else if (bucket == 1) [system addObject:iface];
+            else [idle addObject:iface];
+        }
+        _activeIfaces = active;
+        _systemIfaces = system;
+        _idleIfaces = idle;
         self.title = AGL(@"全部系统网络接口", @"All System Interfaces");
     }
     return self;
 }
 
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"活跃接口", @"Active"), (unsigned long)_activeIfaces.count];
+    if (section == 1) return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"系统与后台通道", @"System & Background"), (unsigned long)_systemIfaces.count];
+    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"空闲 / 未配置接口", @"Idle / Unconfigured"), (unsigned long)_idleIfaces.count];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return _interfaces.count;
+    if (section == 0) return _activeIfaces.count;
+    if (section == 1) return _systemIfaces.count;
+    if (_idleIfaces.count == 0) return 0;
+    return _showIdle ? (_idleIfaces.count + 1) : 1;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        UITableViewCell *toggleCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        toggleCell.textLabel.text = _showIdle
+            ? AGL(@"收起空闲接口", @"Hide Idle Interfaces")
+            : [NSString stringWithFormat:AGL(@"展开 %lu 个空闲 / 未配置接口", @"Show %lu Idle Interfaces"), (unsigned long)_idleIfaces.count];
+        toggleCell.textLabel.textColor = [UIColor systemBlueColor];
+        return toggleCell;
+    }
+
+    NSDictionary *iface = nil;
+    if (indexPath.section == 0) iface = _activeIfaces[indexPath.row];
+    else if (indexPath.section == 1) iface = _systemIfaces[indexPath.row];
+    else iface = _idleIfaces[indexPath.row - 1];
+
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    NSDictionary *iface = _interfaces[indexPath.row];
-    cell.textLabel.text = AGAdapterDisplayName(iface);
-    cell.detailTextLabel.text = AGAdapterSubtitle(iface, _resolvedUplink, _hotspotActive);
+    cell.textLabel.text = [NSString stringWithFormat:@"%@ (%@)", AGAdapterDisplayName(iface), iface[@"name"] ?: @""];
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGAdapterPurpose(iface), AGAdapterSubtitle(iface, _resolvedUplink, _hotspotActive)];
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
@@ -229,7 +360,18 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    AGAdapterDetailController *vc = [[AGAdapterDetailController alloc] initWithAdapter:_interfaces[indexPath.row]
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        _showIdle = !_showIdle;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationAutomatic];
+        return;
+    }
+
+    NSDictionary *iface = nil;
+    if (indexPath.section == 0) iface = _activeIfaces[indexPath.row];
+    else if (indexPath.section == 1) iface = _systemIfaces[indexPath.row];
+    else iface = _idleIfaces[indexPath.row - 1];
+
+    AGAdapterDetailController *vc = [[AGAdapterDetailController alloc] initWithAdapter:iface
                                                                         resolvedUplink:_resolvedUplink
                                                                          hotspotActive:_hotspotActive
                                                                             onModified:_onModified];

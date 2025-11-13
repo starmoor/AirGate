@@ -77,6 +77,46 @@ NSString *AGUplinkModeTitle(NSString *mode) {
     return mode ?: @"auto";
 }
 
+NSString *AGAdapterPurpose(NSDictionary *iface) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *kind = iface[@"kind"] ?: @"other";
+    NSString *v4 = iface[@"ipv4"] ?: @"";
+
+    if ([name isEqualToString:@"en0"]) return AGL(@"Wi-Fi 无线物理网卡", @"Wi-Fi physical NIC");
+    if ([name isEqualToString:@"bridge100"]) return AGL(@"个人热点二层共享网桥", @"Personal Hotspot L2 bridge");
+    if ([kind isEqualToString:@"ap"]) return AGL(@"个人热点无线射频接口", @"Hotspot SoftAP radio");
+    if ([name isEqualToString:@"pdp_ip0"]) return AGL(@"主蜂窝数据通道", @"Primary cellular data");
+    if ([kind isEqualToString:@"cellular"]) return AGL(@"VoLTE / IMS 运营商辅助通道", @"VoLTE / IMS signaling channel");
+    if ([name hasPrefix:@"utun"]) {
+        if ([v4 hasPrefix:@"198.18."]) return AGL(@"代理软件 TUN 虚拟网卡 (Fake-IP)", @"Proxy TUN virtual NIC (Fake-IP)");
+        if (v4.length > 0) return AGL(@"用户态 VPN / 隧道接口", @"Active VPN / tunnel interface");
+        return AGL(@"系统后台隧道 (iCloud / 推送)", @"System background tunnel");
+    }
+    if ([name hasPrefix:@"ipsec"]) return AGL(@"IPSec 加密隧道 (Wi-Fi 通话 / VoLTE)", @"IPSec tunnel (Wi-Fi Calling / VoLTE)");
+    if ([name hasPrefix:@"awdl"] || [name hasPrefix:@"llw"]) return AGL(@"Apple 无线直连 (AirDrop / AirPlay)", @"Apple Wireless Direct Link");
+    if ([name hasPrefix:@"anpi"]) return AGL(@"USB 内部控制总线", @"Apple USB internal control");
+    if ([kind isEqualToString:@"usb"]) return AGL(@"外接 USB 网卡或有线共享", @"USB Ethernet / wired tethering");
+    if ([kind isEqualToString:@"loopback"]) return AGL(@"本机内部回环", @"Local loopback");
+    return AGL(@"系统网络接口", @"System interface");
+}
+
+NSInteger AGAdapterGroupBucket(NSDictionary *iface, NSString *resolvedUplink) {
+    NSString *name = iface[@"name"] ?: @"";
+    NSString *v4 = iface[@"ipv4"] ?: @"";
+    NSString *v6 = iface[@"ipv6"] ?: @"";
+    BOOL up = [iface[@"up"] boolValue] && [iface[@"running"] boolValue];
+
+    // Bucket 0: Active primary / user-facing interfaces
+    if (AGIsPrimaryAdapter(iface, resolvedUplink) && up) return 0;
+    if ([name isEqualToString:@"ap1"] && up) return 0;
+
+    // Bucket 2: Idle / completely unconfigured (down OR no IPv4 & no IPv6)
+    if (!up || (v4.length == 0 && v6.length == 0)) return 2;
+
+    // Bucket 1: System & background active channels (awdl0, pdp_ip2/3, ipsec*, system utun*, lo0)
+    return 1;
+}
+
 BOOL AGIsPrimaryAdapter(NSDictionary *iface, NSString *resolvedUplink) {
     NSString *name = iface[@"name"] ?: @"";
     NSString *kind = iface[@"kind"] ?: @"other";

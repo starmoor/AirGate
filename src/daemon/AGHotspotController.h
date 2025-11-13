@@ -10,7 +10,9 @@
 - (void)applyConfig:(NSDictionary *)config;
 - (void)stop;
 
-/// Programmatically disable iOS Personal Hotspot via Netrb.framework.
+/// Programmatically enable or disable iOS Personal Hotspot via Netrb.framework.
+- (BOOL)setHotspotEnabled:(BOOL)enabled error:(NSError **)error;
 - (BOOL)disableHotspot:(NSError **)error;
+- (BOOL)hotspotServiceEnabled;
 
 @end

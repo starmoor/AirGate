@@ -2,10 +2,15 @@
 #import "AGConfig.h"
 #import "AGRouteCompat.h"
 #import <arpa/inet.h>
+#import <fcntl.h>
 #import <net/if.h>
 #import <net/if_dl.h>
 #import <netinet/in.h>
+#import <poll.h>
+#import <sys/ioctl.h>
+#import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <unistd.h>
 
 #ifndef ROUNDUP
 #define ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
@@ -99,4 +104,99 @@ NSDictionary *AGBuildGatewayStatus(NSDictionary *config) {
         @"redirect_enabled": config[@"redirect"][@"enabled"] ?: @NO,
         @"capture_active": @NO
     };
+}
+
+NSDictionary *AGProbeInterface(NSString *ifname, NSString *host, uint16_t port) {
+    NSString *targetHost = (host.length > 0) ? host : @"223.5.5.5";
+    uint16_t targetPort = (port > 0) ? port : 443;
+    unsigned int ifIdx = ifname.length ? if_nametoindex(ifname.UTF8String) : 0;
+    if (ifIdx == 0) {
+        return @{ @"ok": @NO, @"interface": ifname ?: @"", @"host": targetHost, @"port": @(targetPort), @"error": @"Interface not found" };
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return @{ @"ok": @NO, @"interface": ifname, @"host": targetHost, @"port": @(targetPort), @"error": @(strerror(errno)) };
+    }
+
+    if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, sizeof(ifIdx)) != 0) {
+        int e = errno;
+        close(fd);
+        return @{ @"ok": @NO, @"interface": ifname, @"host": targetHost, @"port": @(targetPort), @"error": @(strerror(e)) };
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(targetPort);
+    if (inet_pton(AF_INET, targetHost.UTF8String, &sin.sin_addr) != 1) {
+        close(fd);
+        return @{ @"ok": @NO, @"interface": ifname, @"host": targetHost, @"port": @(targetPort), @"error": @"Invalid IPv4 host" };
+    }
+
+    double t0 = CFAbsoluteTimeGetCurrent();
+    int rc = connect(fd, (struct sockaddr *)&sin, sizeof(sin));
+    BOOL ok = NO;
+    NSString *errMsg = @"";
+
+    if (rc == 0) {
+        ok = YES;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1, 2500);
+        if (pr > 0) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                ok = YES;
+            } else {
+                errMsg = [NSString stringWithUTF8String:strerror(soErr ?: ECONNREFUSED)];
+            }
+        } else if (pr == 0) {
+            errMsg = @"Timeout (2500ms)";
+        } else {
+            errMsg = [NSString stringWithUTF8String:strerror(errno)];
+        }
+    } else {
+        errMsg = [NSString stringWithUTF8String:strerror(errno)];
+    }
+
+    double rttMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    close(fd);
+
+    return @{
+        @"ok": @(ok),
+        @"interface": ifname,
+        @"host": targetHost,
+        @"port": @(targetPort),
+        @"rtt_ms": ok ? @((NSInteger)llround(rttMs)) : @(-1),
+        @"error": errMsg
+    };
+}
+
+BOOL AGSetInterfaceMTU(NSString *ifname, NSUInteger mtu, NSError **error) {
+    if (ifname.length == 0 || mtu < 576 || mtu > 9000) {
+        if (error) *error = [NSError errorWithDomain:@"AirGateNet" code:-32602 userInfo:@{ NSLocalizedDescriptionKey: @"Invalid interface or MTU (576-9000)" }];
+        return NO;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        return NO;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strlcpy(ifr.ifr_name, ifname.UTF8String, sizeof(ifr.ifr_name));
+    ifr.ifr_mtu = (int)mtu;
+    int rc = ioctl(fd, SIOCSIFMTU, &ifr);
+    int e = errno;
+    close(fd);
+    if (rc != 0) {
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:@{ NSLocalizedDescriptionKey: @(strerror(e)) }];
+        return NO;
+    }
+    return YES;
 }

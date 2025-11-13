@@ -16,6 +16,12 @@ NSString *AGAdapterShortLabel(NSString *ifname, NSArray<NSDictionary *> * _Nulla
 /// Human-readable uplink mode title.
 NSString *AGUplinkModeTitle(NSString *mode);
 
+/// Concise purpose/description of what this kernel interface does.
+NSString *AGAdapterPurpose(NSDictionary *iface);
+
+/// Grouping bucket for All Interfaces view: 0=Active, 1=System/Background, 2=Idle/Unconfigured.
+NSInteger AGAdapterGroupBucket(NSDictionary *iface, NSString * _Nullable resolvedUplink);
+
 /// Whether this adapter belongs in the primary Windows-style adapter list (hides lo0/awdl0/idle system utuns).
 BOOL AGIsPrimaryAdapter(NSDictionary *iface, NSString * _Nullable resolvedUplink);
 

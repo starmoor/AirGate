@@ -7,11 +7,13 @@ static void AGPrintUsage(void) {
            "  ping                                        Check airgated health\n"
            "  status                                      Show gateway status and traffic\n"
            "  interfaces                                  List active network interfaces\n"
+           "  probe <iface> [host] [port]                 Measure interface-bound TCP RTT (IP_BOUND_IF)\n"
+           "  mtu <iface> <value>                         Set interface MTU (576-9000)\n"
            "  clients                                     List bridge clients (IP/MAC/hostname)\n"
            "  block <ip> | unblock <ip>                   Block/unblock client IP via PF\n"
            "  enable | disable                            Enable or disable AirGate\n"
            "  uplink <mode> [ifname]                      Set uplink: native|wifi|vpn|usb|auto|interface\n"
-           "  hotspot off | hotspot auto-off <sec>        Disable hotspot or set idle auto-off seconds\n"
+           "  hotspot <on|off|auto-off <sec>>             Toggle Personal Hotspot or idle auto-off\n"
            "  telemetry <on|off|status>                   Toggle opt-in throughput sampler\n"
            "  redirect set <host> <port> [ports] [ip]     Transparent PF redirect for dev proxy\n"
            "  redirect clear                              Clear transparent PF redirects\n"
@@ -54,6 +56,16 @@ int main(int argc, const char *argv[]) {
             method = @"gateway.status";
         } else if ([cmd isEqualToString:@"interfaces"]) {
             method = @"network.interfaces";
+        } else if ([cmd isEqualToString:@"probe"] && args.count >= 2) {
+            method = @"network.probe";
+            params = @{
+                @"interface": args[1],
+                @"host": (args.count >= 3 ? args[2] : @"223.5.5.5"),
+                @"port": (args.count >= 4 ? @(args[3].integerValue) : @443)
+            };
+        } else if ([cmd isEqualToString:@"mtu"] && args.count >= 3) {
+            method = @"network.set_mtu";
+            params = @{ @"interface": args[1], @"mtu": @(args[2].integerValue) };
         } else if ([cmd isEqualToString:@"clients"]) {
             method = @"clients.list";
         } else if ([cmd isEqualToString:@"block"] && args.count >= 2) {
@@ -72,8 +84,12 @@ int main(int argc, const char *argv[]) {
             method = @"config.set";
             params = @{ @"uplink": @{ @"mode": args[1], @"interface": (args.count >= 3 ? args[2] : @"") } };
         } else if ([cmd isEqualToString:@"hotspot"] && args.count >= 2) {
-            if ([args[1] isEqualToString:@"off"]) {
-                method = @"hotspot.disable";
+            if ([args[1] isEqualToString:@"on"]) {
+                method = @"hotspot.set";
+                params = @{ @"enabled": @YES };
+            } else if ([args[1] isEqualToString:@"off"]) {
+                method = @"hotspot.set";
+                params = @{ @"enabled": @NO };
             } else if ([args[1] isEqualToString:@"auto-off"] && args.count >= 3) {
                 method = @"config.set";
                 params = @{ @"hotspot": @{ @"auto_off_idle_sec": @(args[2].integerValue) } };
