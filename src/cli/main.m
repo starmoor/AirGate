@@ -11,6 +11,7 @@ static void AGPrintUsage(void) {
            "  block <ip> | unblock <ip>                   Block/unblock client IP via PF\n"
            "  enable | disable                            Enable or disable AirGate\n"
            "  uplink <mode> [ifname]                      Set uplink: native|wifi|vpn|usb|auto|interface\n"
+           "  hotspot off | hotspot auto-off <sec>        Disable hotspot or set idle auto-off seconds\n"
            "  telemetry <on|off|status>                   Toggle opt-in throughput sampler\n"
            "  redirect set <host> <port> [ports] [ip]     Transparent PF redirect for dev proxy\n"
            "  redirect clear                              Clear transparent PF redirects\n"
@@ -70,6 +71,13 @@ int main(int argc, const char *argv[]) {
         } else if ([cmd isEqualToString:@"uplink"] && args.count >= 2) {
             method = @"config.set";
             params = @{ @"uplink": @{ @"mode": args[1], @"interface": (args.count >= 3 ? args[2] : @"") } };
+        } else if ([cmd isEqualToString:@"hotspot"] && args.count >= 2) {
+            if ([args[1] isEqualToString:@"off"]) {
+                method = @"hotspot.disable";
+            } else if ([args[1] isEqualToString:@"auto-off"] && args.count >= 3) {
+                method = @"config.set";
+                params = @{ @"hotspot": @{ @"auto_off_idle_sec": @(args[2].integerValue) } };
+            }
         } else if ([cmd isEqualToString:@"telemetry"] && args.count >= 2) {
             if ([args[1] isEqualToString:@"status"]) {
                 method = @"telemetry.status";
@@ -176,11 +184,11 @@ int main(int argc, const char *argv[]) {
             printf("capture_active:   %s\n", [res[@"capture_active"] boolValue] ? "true" : "false");
             NSDictionary *t = res[@"traffic"];
             if ([t[@"enabled"] boolValue]) {
-                printf("throughput:       RX %s/s  TX %s/s  (session %s / %s)\n",
-                       [AGFormatBytes([t[@"bridge_rx_bps"] unsignedLongLongValue]) UTF8String],
-                       [AGFormatBytes([t[@"bridge_tx_bps"] unsignedLongLongValue]) UTF8String],
-                       [AGFormatBytes([t[@"session_rx_bytes"] unsignedLongLongValue]) UTF8String],
-                       [AGFormatBytes([t[@"session_tx_bytes"] unsignedLongLongValue]) UTF8String]);
+                printf("hotspot_speed:    ↓ %s/s  ↑ %s/s  (session ↓ %s  ↑ %s)\n",
+                       [AGFormatBytes([t[@"client_down_bps"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"client_up_bps"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"session_down_bytes"] unsignedLongLongValue]) UTF8String],
+                       [AGFormatBytes([t[@"session_up_bytes"] unsignedLongLongValue]) UTF8String]);
             }
         } else if ([cmd isEqualToString:@"interfaces"]) {
             printf("%-10s %-9s %-5s %-16s %s\n", "NAME", "KIND", "STATE", "IPV4", "IPV6");
@@ -198,13 +206,21 @@ int main(int argc, const char *argv[]) {
             if (clients.count == 0) {
                 printf("No active clients on bridge100\n");
             } else {
-                printf("%-16s %-18s %-20s %s\n", "IP", "MAC", "HOSTNAME", "STATE");
+                printf("%-15s %-18s %-16s %-8s %-20s %s\n", "IP", "MAC", "HOSTNAME", "STATE", "SPEED (↓/↑)", "TOTAL (↓/↑)");
                 for (NSDictionary *c in clients) {
-                    printf("%-16s %-18s %-20s %s\n",
+                    NSString *spd = [NSString stringWithFormat:@"%@/s / %@/s",
+                                     AGFormatBytes([c[@"rx_bps"] unsignedLongLongValue]),
+                                     AGFormatBytes([c[@"tx_bps"] unsignedLongLongValue])];
+                    NSString *tot = [NSString stringWithFormat:@"%@ / %@",
+                                     AGFormatBytes([c[@"rx_bytes"] unsignedLongLongValue]),
+                                     AGFormatBytes([c[@"tx_bytes"] unsignedLongLongValue])];
+                    printf("%-15s %-18s %-16s %-8s %-20s %s\n",
                            [c[@"ip"] UTF8String],
                            [c[@"mac"] UTF8String],
                            [c[@"hostname"] length] ? [c[@"hostname"] UTF8String] : "-",
-                           [c[@"blocked"] boolValue] ? "BLOCKED" : "OK");
+                           [c[@"blocked"] boolValue] ? "BLOCKED" : "OK",
+                           spd.UTF8String,
+                           tot.UTF8String);
                 }
             }
         } else {

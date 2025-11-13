@@ -2,6 +2,7 @@
 #import <signal.h>
 #import "AGCapture.h"
 #import "AGConfig.h"
+#import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
@@ -29,10 +30,14 @@ int main(int argc, const char *argv[]) {
 
         AGCapture *capture = [[AGCapture alloc] init];
 
+        AGHotspotController *hotspotController = [[AGHotspotController alloc] init];
+        [hotspotController applyConfig:cfg];
+
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
         gServer.pfEngine = pfEngine;
         gServer.capture = capture;
+        gServer.hotspotController = hotspotController;
 
         NSError *err = nil;
         if (![gServer startAtPath:AGSocketPath() error:&err]) {
@@ -46,6 +51,7 @@ int main(int argc, const char *argv[]) {
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
             [capture stop];
+            [hotspotController stop];
             [telemetry stop];
             [pfEngine clearAll];
             [gServer stop];

@@ -31,7 +31,7 @@ AirGateMIS_LDFLAGS = $(COMMON_LDFLAGS)
 
 TOOL_NAME = airgated airgatectl
 
-airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/shared/AGConfig.m src/shared/AGLog.m
+airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/daemon/AGHotspotController.m src/shared/AGConfig.m src/shared/AGLog.m
 airgated_CFLAGS = $(COMMON_CFLAGS)
 airgated_LDFLAGS = $(COMMON_LDFLAGS)
 airgated_CODESIGN_FLAGS = -Sentitlements.plist

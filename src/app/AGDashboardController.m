@@ -50,7 +50,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *st = AGRpcCall(@"gateway.status", @{}, nil)[@"result"];
         NSDictionary *cfg = AGRpcCall(@"config.get", @{}, nil)[@"result"];
-        NSArray *ifs = AGRpcCall(@"interfaces.list", @{}, nil)[@"result"][@"interfaces"];
+        NSArray *ifs = AGRpcCall(@"network.interfaces", @{}, nil)[@"result"][@"interfaces"];
         NSArray *cls = AGRpcCall(@"clients.list", @{}, nil)[@"result"][@"clients"];
         NSDictionary *cap = AGRpcCall(@"capture.status", @{}, nil)[@"result"];
 
@@ -121,6 +121,13 @@ typedef NS_ENUM(NSInteger, AGSection) {
         return AGL(@"点击任意适配器可查看详情、流量统计或直接指定为热点出口。",
                    @"Tap any adapter to inspect addresses, counters, or pin it as hotspot uplink.");
     }
+    if (section == AGSectionClients) {
+        if (_clients.count > 0 && ![_config[@"telemetry"][@"enabled"] boolValue]) {
+            return AGL(@"开启下方「流量与网速统计」后，可显示每台设备的实时网速与累计流量。",
+                       @"Enable \"Traffic & Speed Stats\" below to view per-client live speed and total usage.");
+        }
+        return nil;
+    }
     if (section == AGSectionOptions) {
         return AGL(@"「无蜂窝时允许开启热点」用于在关闭蜂窝数据或无 SIM 卡时开启个人热点。流量统计默认关闭以节省电量。",
                    @"\"Allow Hotspot Without Cellular\" permits starting Personal Hotspot when cellular data is off or no SIM is present.");
@@ -130,12 +137,18 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 4 : 3;
+        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 5 : 3;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
-        case AGSectionOptions:  return 5;
+        case AGSectionOptions:  return 6;
         default: return 0;
     }
+}
+
+static NSString *AGFormatIdlePolicy(NSUInteger sec) {
+    if (sec == 0) return AGL(@"关闭（永不自动关闭）", @"Off");
+    if (sec < 3600) return [NSString stringWithFormat:AGL(@"无设备 %lu 分钟后", @"After %lu min idle"), (unsigned long)(sec / 60)];
+    return [NSString stringWithFormat:AGL(@"无设备 %lu 小时后", @"After %lu hr idle"), (unsigned long)(sec / 3600)];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -169,12 +182,20 @@ typedef NS_ENUM(NSInteger, AGSection) {
             cell.detailTextLabel.text = [mode isEqualToString:@"interface"]
                 ? [NSString stringWithFormat:@"%@ (%@)", AGUplinkModeTitle(mode), _config[@"uplink"][@"interface"] ?: @""]
                 : AGUplinkModeTitle(mode);
-        } else {
-            cell.textLabel.text = AGL(@"实时吞吐", @"Throughput");
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = AGL(@"热点共享网速", @"Hotspot Speed");
             NSDictionary *t = _status[@"traffic"];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@/s ↑%@/s",
-                                         AGFormatBytes([t[@"bridge_rx_bps"] unsignedLongLongValue]),
-                                         AGFormatBytes([t[@"bridge_tx_bps"] unsignedLongLongValue])];
+            uint64_t downBps = [t[@"client_down_bps"] unsignedLongLongValue];
+            uint64_t upBps = [t[@"client_up_bps"] unsignedLongLongValue];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@/s  ↑%@/s",
+                                         AGFormatBytes(downBps), AGFormatBytes(upBps)];
+        } else {
+            cell.textLabel.text = AGL(@"本次热点总流量", @"Hotspot Session Total");
+            NSDictionary *t = _status[@"traffic"];
+            uint64_t downTot = [t[@"session_down_bytes"] unsignedLongLongValue];
+            uint64_t upTot = [t[@"session_up_bytes"] unsignedLongLongValue];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@  ↑%@",
+                                         AGFormatBytes(downTot), AGFormatBytes(upTot)];
         }
         return cell;
     }
@@ -205,8 +226,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
     }
 
     if (indexPath.section == AGSectionClients) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         if (_clients.count == 0) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
             cell.textLabel.text = AGL(@"暂无接入设备", @"No connected clients");
             cell.textLabel.textColor = [UIColor secondaryLabelColor];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -214,8 +235,28 @@ typedef NS_ENUM(NSInteger, AGSection) {
         }
         NSDictionary *c = _clients[indexPath.row];
         NSString *host = [c[@"hostname"] length] ? c[@"hostname"] : c[@"ip"];
+        BOOL blocked = [c[@"blocked"] boolValue];
+        BOOL telOn = [_config[@"telemetry"][@"enabled"] boolValue];
+
+        if (telOn) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+            cell.textLabel.text = blocked ? [NSString stringWithFormat:@"%@ · %@", host, AGL(@"已封禁", @"Blocked")] : host;
+            if (blocked) cell.textLabel.textColor = [UIColor systemRedColor];
+            NSString *speed = [NSString stringWithFormat:@"↓%@/s ↑%@/s",
+                               AGFormatBytes([c[@"rx_bps"] unsignedLongLongValue]),
+                               AGFormatBytes([c[@"tx_bps"] unsignedLongLongValue])];
+            NSString *total = [NSString stringWithFormat:@"↓%@ ↑%@",
+                               AGFormatBytes([c[@"rx_bytes"] unsignedLongLongValue]),
+                               AGFormatBytes([c[@"tx_bytes"] unsignedLongLongValue])];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@ %@", c[@"ip"], speed, AGL(@"总计", @"Total"), total];
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
         cell.textLabel.text = host;
-        cell.detailTextLabel.text = [c[@"blocked"] boolValue]
+        cell.detailTextLabel.text = blocked
             ? [NSString stringWithFormat:@"%@ · %@", c[@"ip"], AGL(@"已封禁", @"Blocked")]
             : c[@"ip"];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -226,24 +267,30 @@ typedef NS_ENUM(NSInteger, AGSection) {
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (indexPath.row == 0) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = AGL(@"无设备自动关闭热点", @"Auto-Off When Idle");
+        NSUInteger idleSec = [_config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue];
+        cell.detailTextLabel.text = AGFormatIdlePolicy(idleSec);
+    } else if (indexPath.row == 1) {
         cell.textLabel.text = AGL(@"无蜂窝时允许开启热点", @"Allow Hotspot Without Cellular");
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = [_config[@"uplink"][@"allow_offline_cellular"] boolValue];
         [sw addTarget:self action:@selector(toggleOffline:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-    } else if (indexPath.row == 1) {
+    } else if (indexPath.row == 2) {
         cell.textLabel.text = AGL(@"流量与网速统计", @"Traffic & Speed Stats");
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = [_config[@"telemetry"][@"enabled"] boolValue];
         [sw addTarget:self action:@selector(toggleTelemetry:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-    } else if (indexPath.row == 2) {
+    } else if (indexPath.row == 3) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = AGL(@"透明代理重定向 (PF)", @"Transparent Redirect (PF)");
         NSInteger cnt = [_status[@"redirect_count"] integerValue];
         cell.detailTextLabel.text = cnt > 0 ? [NSString stringWithFormat:@"%ld %@", (long)cnt, AGL(@"条规则", @"rules")] : AGL(@"关闭", @"Off");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else if (indexPath.row == 3) {
+    } else if (indexPath.row == 4) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         BOOL capOn = [_capture[@"active"] boolValue];
         cell.textLabel.text = capOn ? AGL(@"停止抓包 (BPF)", @"Stop Capture (BPF)") : AGL(@"开始抓包 (bridge100 / 60s)", @"Start Capture (bridge100 / 60s)");
@@ -299,9 +346,11 @@ typedef NS_ENUM(NSInteger, AGSection) {
         }
     } else if (indexPath.section == AGSectionClients && _clients.count > 0) {
         [self presentClientDetail:_clients[indexPath.row]];
-    } else if (indexPath.section == AGSectionOptions && indexPath.row == 2) {
-        [self presentRedirectPromptForClient:nil];
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 0) {
+        [self presentAutoOffPicker];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 3) {
+        [self presentRedirectPromptForClient:nil];
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 4) {
         BOOL capOn = [_capture[@"active"] boolValue];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             if (capOn) AGRpcCall(@"capture.stop", @{}, nil);
@@ -309,6 +358,24 @@ typedef NS_ENUM(NSInteger, AGSection) {
             [self refreshData];
         });
     }
+}
+
+- (void)presentAutoOffPicker {
+    NSString *msg = AGL(@"开启热点后若持续无任何设备连接，超过设定时长将自动关闭个人热点以省电。",
+                        @"Automatically disable Personal Hotspot if no clients remain connected for the selected duration.");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"无设备自动关闭热点", @"Auto-Off When Idle")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *presets = @[@0, @300, @600, @900, @1800, @3600];
+    for (NSNumber *sec in presets) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGFormatIdlePolicy(sec.unsignedIntegerValue)
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+            [self rpcSetConfig:@{ @"hotspot": @{ @"auto_off_idle_sec": sec } }];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)presentClientDetail:(NSDictionary *)client {
@@ -323,6 +390,15 @@ typedef NS_ENUM(NSInteger, AGSection) {
                       ip, mac,
                       AGL(@"网卡", @"Interface"), iface,
                       AGL(@"状态", @"Status"), blocked ? AGL(@"已封禁", @"Blocked") : AGL(@"正常", @"Active")];
+    if ([_config[@"telemetry"][@"enabled"] boolValue]) {
+        info = [info stringByAppendingFormat:@"\n%@: ↓%@/s ↑%@/s\n%@: ↓%@ ↑%@",
+                AGL(@"实时网速", @"Live Speed"),
+                AGFormatBytes([client[@"rx_bps"] unsignedLongLongValue]),
+                AGFormatBytes([client[@"tx_bps"] unsignedLongLongValue]),
+                AGL(@"累计流量", @"Total Usage"),
+                AGFormatBytes([client[@"rx_bytes"] unsignedLongLongValue]),
+                AGFormatBytes([client[@"tx_bytes"] unsignedLongLongValue])];
+    }
 
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:([host isEqualToString:@"-"] ? ip : host)
                                                                 message:info

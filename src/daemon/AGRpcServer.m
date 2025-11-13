@@ -1,6 +1,7 @@
 #import "AGRpcServer.h"
 #import "AGCapture.h"
 #import "AGConfig.h"
+#import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGNetworkMonitor.h"
 #import "AGPaths.h"
@@ -141,6 +142,7 @@
 - (void)applyRuntimeConfig:(NSDictionary *)cfg {
     [self.telemetry applyConfig:cfg];
     [self.pfEngine applyConfig:cfg error:nil];
+    [self.hotspotController applyConfig:cfg];
 }
 
 - (NSDictionary *)handleRequestData:(NSData *)data {
@@ -178,8 +180,18 @@
         st[@"pf_available"] = @(self.pfEngine.available);
         st[@"blocked_count"] = @(self.pfEngine.activeBlockCount);
         st[@"redirect_count"] = @(self.pfEngine.activeRedirectCount);
+        st[@"auto_off_idle_sec"] = @(self.hotspotController.autoOffIdleSec);
+        st[@"hotspot_idle_sec"] = @(self.hotspotController.currentIdleSec);
         st[@"traffic"] = [self.telemetry trafficSnapshot];
         return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"hotspot.disable"]) {
+        NSError *hsErr = nil;
+        if (![self.hotspotController disableHotspot:&hsErr]) {
+            return [self errorResponse:reqId code:-32004 message:hsErr.localizedDescription ?: @"Failed to disable hotspot"];
+        }
+        return [self okResponse:reqId result:@{ @"disabled": @YES }];
     }
 
     if ([method isEqualToString:@"clients.list"]) {

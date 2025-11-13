@@ -121,6 +121,25 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [keepSpec setProperty:@"hotspot.keep_wifi_connected" forKey:@"key"];
         [specs addObject:keepSpec];
 
+        PSSpecifier *autoOffSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无设备自动关闭热点", @"Auto-Off When Idle")
+                                                                  target:self
+                                                                     set:@selector(setValue:forSpecifier:)
+                                                                     get:@selector(readValueForSpecifier:)
+                                                                  detail:NSClassFromString(@"PSListItemsController")
+                                                                    cell:PSLinkListCell
+                                                                    edit:Nil];
+        [autoOffSpec setProperty:@"hotspot.auto_off_idle_sec" forKey:@"key"];
+        [autoOffSpec setValues:@[@0, @300, @600, @900, @1800, @3600]
+                        titles:@[
+                            AGStr(@"关闭（永不自动关闭）", @"Off"),
+                            AGStr(@"无设备 5 分钟后", @"After 5 min idle"),
+                            AGStr(@"无设备 10 分钟后", @"After 10 min idle"),
+                            AGStr(@"无设备 15 分钟后", @"After 15 min idle"),
+                            AGStr(@"无设备 30 分钟后", @"After 30 min idle"),
+                            AGStr(@"无设备 1 小时后", @"After 1 hr idle")
+                        ]];
+        [specs addObject:autoOffSpec];
+
         // Optional modules group
         PSSpecifier *g3 = [PSSpecifier groupSpecifierWithName:AGStr(@"可选模块", @"Optional Modules")];
         [specs addObject:g3];
@@ -155,6 +174,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     if ([key isEqualToString:@"uplink.mode"]) return self.config[@"uplink"][@"mode"] ?: @"wifi";
     if ([key isEqualToString:@"uplink.allow_offline_cellular"]) return self.config[@"uplink"][@"allow_offline_cellular"] ?: @NO;
     if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) return self.config[@"hotspot"][@"keep_wifi_connected"] ?: @YES;
+    if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) return self.config[@"hotspot"][@"auto_off_idle_sec"] ?: @0;
     if ([key isEqualToString:@"telemetry.enabled"]) return self.config[@"telemetry"][@"enabled"] ?: @NO;
     return nil;
 }
@@ -166,6 +186,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     else if ([key isEqualToString:@"uplink.mode"]) patch = @{ @"uplink": @{ @"mode": value } };
     else if ([key isEqualToString:@"uplink.allow_offline_cellular"]) patch = @{ @"uplink": @{ @"allow_offline_cellular": value } };
     else if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) patch = @{ @"hotspot": @{ @"keep_wifi_connected": value } };
+    else if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) patch = @{ @"hotspot": @{ @"auto_off_idle_sec": value } };
     else if ([key isEqualToString:@"telemetry.enabled"]) patch = @{ @"telemetry": @{ @"enabled": value } };
 
     if (patch) {

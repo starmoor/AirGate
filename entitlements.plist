@@ -12,5 +12,9 @@
 	<true/>
 	<key>com.apple.pf.allow</key>
 	<true/>
+	<key>com.apple.private.mis.tethering</key>
+	<true/>
+	<key>com.apple.private.netrb</key>
+	<true/>
 </dict>
 </plist>
