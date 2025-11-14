@@ -62,7 +62,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionAddressing: return 3;
         case AGAdapterDetailSectionTraffic:    return 3;
-        case AGAdapterDetailSectionActions:    return AGCanBeUplinkAdapter(_adapter) ? 5 : 4;
+        case AGAdapterDetailSectionActions:    return AGCanBeUplinkAdapter(_adapter) ? 6 : 5;
         default: return 0;
     }
 }
@@ -170,6 +170,9 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     } else if (actionIdx == 2) {
         cell.textLabel.text = [NSString stringWithFormat:AGL(@"在此接口抓包 (%@ / 60s)", @"Capture on %@ (60s)"), name];
         cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if (actionIdx == 3) {
+        cell.textLabel.text = up ? AGL(@"停用此网卡 (link down)", @"Disable Interface (link down)") : AGL(@"启用此网卡 (link up)", @"Enable Interface (link up)");
+        cell.textLabel.textColor = up ? [UIColor systemRedColor] : [UIColor systemGreenColor];
     } else {
         cell.textLabel.text = AGL(@"复制完整诊断信息", @"Copy Diagnostics");
         cell.textLabel.textColor = [UIColor systemBlueColor];
@@ -223,6 +226,28 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
                 [self.navigationController popViewControllerAnimated:YES];
             });
         });
+    } else if (actionIdx == 3) {
+        BOOL currentlyUp = [_adapter[@"up"] boolValue] && [_adapter[@"running"] boolValue];
+        BOOL targetUp = !currentlyUp;
+        NSString *msg = targetUp
+            ? [NSString stringWithFormat:AGL(@"确认启用网卡 %@？", @"Enable interface %@?"), name]
+            : [NSString stringWithFormat:AGL(@"确认停用网卡 %@？若停用 en0 可能断开当前 Wi-Fi 连接。", @"Disable interface %@? Disabling en0 may drop Wi-Fi."), name];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"网卡状态切换", @"Toggle Interface")
+                                                                    message:msg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:(targetUp ? AGL(@"启用", @"Enable") : AGL(@"停用", @"Disable"))
+                                               style:(targetUp ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
+                                             handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                AGRpcCall(@"network.link_set", @{ @"interface": name, @"up": @(targetUp) }, nil);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (self->_onModified) self->_onModified();
+                    [self.navigationController popViewControllerAnimated:YES];
+                });
+            });
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
     } else {
         NSString *summary = [NSString stringWithFormat:@"%@ (%@) %@ MTU=%@ IPv4=%@/%@ IPv6=%@ MAC=%@ RX=%@ TX=%@",
                              AGAdapterDisplayName(_adapter), name, AGAdapterPurpose(_adapter),

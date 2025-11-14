@@ -3,6 +3,7 @@
 #import "AGConfig.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
+#import "AGNetTools.h"
 #import "AGNetworkMonitor.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
@@ -188,6 +189,48 @@
             return [self errorResponse:reqId code:-32003 message:mtuErr.localizedDescription ?: @"Failed to set MTU"];
         }
         return [self okResponse:reqId result:@{ @"interface": iface, @"mtu": @(mtu) }];
+    }
+
+    if ([method isEqualToString:@"network.link_set"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        BOOL up = [params[@"up"] boolValue];
+        NSError *linkErr = nil;
+        if (!AGSetLinkUp(iface, up, &linkErr)) {
+            return [self errorResponse:reqId code:-32003 message:linkErr.localizedDescription ?: @"Failed to change link state"];
+        }
+        return [self okResponse:reqId result:@{ @"interface": iface, @"up": @(up) }];
+    }
+
+    if ([method isEqualToString:@"network.probe_all"]) {
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"223.5.5.5";
+        uint16_t port = (uint16_t)[params[@"port"] unsignedIntegerValue];
+        return [self okResponse:reqId result:@{ @"results": AGProbeAllUplinks(host, port) }];
+    }
+
+    if ([method isEqualToString:@"network.routes"]) {
+        return [self okResponse:reqId result:@{ @"routes": AGListRoutes() }];
+    }
+
+    if ([method isEqualToString:@"network.route_get"]) {
+        NSString *dst = [params[@"dst"] isKindOfClass:[NSString class]] ? params[@"dst"] : @"";
+        return [self okResponse:reqId result:AGRouteGet(dst)];
+    }
+
+    if ([method isEqualToString:@"network.dns"]) {
+        return [self okResponse:reqId result:AGGetDnsInfo()];
+    }
+
+    if ([method isEqualToString:@"network.dns_flush"]) {
+        NSError *dnsErr = nil;
+        if (!AGFlushDnsCache(&dnsErr)) {
+            return [self errorResponse:reqId code:-32004 message:dnsErr.localizedDescription ?: @"DNS flush failed"];
+        }
+        return [self okResponse:reqId result:@{ @"flushed": @YES }];
+    }
+
+    if ([method isEqualToString:@"network.neighbors"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        return [self okResponse:reqId result:@{ @"neighbors": AGListNeighbors(iface) }];
     }
 
     if ([method isEqualToString:@"gateway.status"]) {

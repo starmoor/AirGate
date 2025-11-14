@@ -31,9 +31,9 @@ AirGateMIS_LDFLAGS = $(COMMON_LDFLAGS)
 
 TOOL_NAME = airgated airgatectl
 
-airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/daemon/AGHotspotController.m src/shared/AGConfig.m src/shared/AGLog.m
+airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGNetTools.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/daemon/AGHotspotController.m src/shared/AGConfig.m src/shared/AGLog.m
 airgated_CFLAGS = $(COMMON_CFLAGS)
-airgated_LDFLAGS = $(COMMON_LDFLAGS)
+airgated_LDFLAGS = $(COMMON_LDFLAGS) -lresolv
 airgated_CODESIGN_FLAGS = -Sentitlements.plist
 airgated_INSTALL_PATH = /usr/libexec
 
@@ -52,7 +52,7 @@ AirGatePrefs_PRIVATE_FRAMEWORKS = Preferences
 AirGatePrefs_RESOURCE_DIRS = src/prefs/Resources
 
 APPLICATION_NAME = AirGate
-AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/app/AGAdapterHelper.m src/app/AGAdapterDetailController.m src/shared/AGRpcClient.m
+AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/app/AGAdapterHelper.m src/app/AGAdapterDetailController.m src/app/AGNetToolsController.m src/shared/AGRpcClient.m
 AirGate_CFLAGS = $(COMMON_CFLAGS)
 AirGate_LDFLAGS = $(COMMON_LDFLAGS)
 AirGate_FRAMEWORKS = UIKit Foundation

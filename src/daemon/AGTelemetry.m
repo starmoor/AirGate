@@ -351,6 +351,11 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
         NSString *ip = c[@"ip"] ?: @"";
         NSDictionary *lease = leases[ip];
         NSString *hostname = lease[@"name"] ?: @"";
+        NSString *leaseHex = lease[@"lease"] ?: @"";
+        unsigned long long leaseEpoch = 0;
+        if ([leaseHex hasPrefix:@"0x"]) {
+            sscanf(leaseHex.UTF8String, "0x%llx", &leaseEpoch);
+        }
         NSDictionary *st = statsCopy[ip];
         [out addObject:@{
             @"ip": ip,
@@ -358,6 +363,7 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
             @"hostname": hostname,
             @"interface": c[@"interface"] ?: @"bridge100",
             @"blocked": @([blockedSet containsObject:ip]),
+            @"lease_expiry": @(leaseEpoch),
             @"rx_bps": st[@"rx_bps"] ?: @0,
             @"tx_bps": st[@"tx_bps"] ?: @0,
             @"rx_bytes": st[@"rx_bytes"] ?: @0,

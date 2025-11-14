@@ -1,6 +1,7 @@
 #import "AGDashboardController.h"
 #import "AGAdapterDetailController.h"
 #import "AGAdapterHelper.h"
+#import "AGNetToolsController.h"
 #import "AGRpcClient.h"
 
 typedef NS_ENUM(NSInteger, AGSection) {
@@ -140,7 +141,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
         case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
-        case AGSectionOptions:  return 6;
+        case AGSectionOptions:  return 7;
         default: return 0;
     }
 }
@@ -311,10 +312,15 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
                                          _capture[@"packets"],
                                          AGFormatBytes([_capture[@"bytes"] unsignedLongLongValue])];
         }
-    } else {
+    } else if (indexPath.row == 5) {
         cell.textLabel.text = AGL(@"最近抓包文件", @"Last Capture File");
         NSString *path = _capture[@"output_path"] ?: @"";
         cell.detailTextLabel.text = path.length ? path.lastPathComponent : @"-";
+    } else {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = AGL(@"网络诊断工具箱 (路由 / DNS / 测速)", @"Network Diagnostics (Route / DNS / Probe)");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
     }
     return cell;
 }
@@ -376,6 +382,9 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             else AGRpcCall(@"capture.start", @{ @"interface": @"bridge100", @"timeout_sec": @60 }, nil);
             [self refreshData];
         });
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 6) {
+        AGNetToolsController *vc = [[AGNetToolsController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
     }
 }
 
@@ -409,6 +418,13 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
                       ip, mac,
                       AGL(@"网卡", @"Interface"), iface,
                       AGL(@"状态", @"Status"), blocked ? AGL(@"已封禁", @"Blocked") : AGL(@"正常", @"Active")];
+    unsigned long long leaseExp = [client[@"lease_expiry"] unsignedLongLongValue];
+    if (leaseExp > 0) {
+        NSDate *expDate = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)leaseExp];
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"MM-dd HH:mm";
+        info = [info stringByAppendingFormat:@"\n%@: %@", AGL(@"DHCP 租约到期", @"DHCP Lease Until"), [df stringFromDate:expDate]];
+    }
     if ([_config[@"telemetry"][@"enabled"] boolValue]) {
         info = [info stringByAppendingFormat:@"\n%@: ↓%@/s ↑%@/s\n%@: ↓%@ ↑%@",
                 AGL(@"实时网速", @"Live Speed"),

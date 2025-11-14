@@ -3,12 +3,36 @@
 #import <netinet/in.h>
 #import <sys/types.h>
 
+#ifndef NET_RT_DUMP
+#define NET_RT_DUMP  1
+#endif
+
 #ifndef NET_RT_FLAGS
 #define NET_RT_FLAGS 2
 #endif
 
+#ifndef RTF_UP
+#define RTF_UP       0x1
+#define RTF_GATEWAY  0x2
+#define RTF_HOST     0x4
+#define RTF_STATIC   0x800
+#endif
+
 #ifndef RTF_LLINFO
 #define RTF_LLINFO 0x400
+#endif
+
+#ifndef RTA_DST
+#define RTA_DST      0x1
+#define RTA_GATEWAY  0x2
+#define RTA_NETMASK  0x4
+#endif
+
+#ifndef RTAX_DST
+#define RTAX_DST     0
+#define RTAX_GATEWAY 1
+#define RTAX_NETMASK 2
+#define RTAX_MAX     8
 #endif
 
 struct ag_rt_metrics {
