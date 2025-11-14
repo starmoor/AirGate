@@ -16,5 +16,7 @@
 	<true/>
 	<key>com.apple.private.netrb</key>
 	<true/>
+	<key>com.apple.wifi.manager-access</key>
+	<true/>
 </dict>
 </plist>

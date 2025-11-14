@@ -9,6 +9,11 @@ typedef BOOL (*ag_netrb_set_state_fn)(void *client, uint32_t state);
 typedef BOOL (*ag_netrb_get_state_fn)(void *client, uint32_t *state, uint32_t *reason);
 typedef void (*ag_netrb_destroy_fn)(void *client);
 
+typedef CFTypeRef (*ag_wifi_mgr_create_fn)(CFAllocatorRef allocator, int flags);
+typedef BOOL (*ag_wifi_get_mis_fn)(CFTypeRef manager);
+typedef void (*ag_wifi_set_mis_fn)(CFTypeRef manager, BOOL enabled);
+typedef void (*ag_wifi_set_mis_disc_fn)(CFTypeRef manager, BOOL enabled, int reason);
+
 static const uint32_t kAGNetrbStateDisabled = 1022;
 static const uint32_t kAGNetrbStateEnabled  = 1023;
 
@@ -23,13 +28,20 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
     ag_netrb_set_state_fn _fnSetState;
     ag_netrb_get_state_fn _fnGetState;
     ag_netrb_destroy_fn _fnDestroy;
+
+    void *_wifiHandle;
+    ag_wifi_mgr_create_fn _fnWifiCreate;
+    ag_wifi_get_mis_fn _fnWifiGetMis;
+    ag_wifi_get_mis_fn _fnWifiGetMisDisc;
+    ag_wifi_set_mis_fn _fnWifiSetMis;
+    ag_wifi_set_mis_disc_fn _fnWifiSetMisDisc;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.hotspot", DISPATCH_QUEUE_SERIAL);
-        [self loadNetrb];
+        [self loadFrameworks];
     }
     return self;
 }
@@ -40,18 +52,33 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
         dlclose(_netrbHandle);
         _netrbHandle = NULL;
     }
+    if (_wifiHandle) {
+        dlclose(_wifiHandle);
+        _wifiHandle = NULL;
+    }
 }
 
-- (void)loadNetrb {
+- (void)loadFrameworks {
     _netrbHandle = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
-    if (!_netrbHandle) {
+    if (_netrbHandle) {
+        _fnCreate   = (ag_netrb_create_fn)dlsym(_netrbHandle, "_NETRBClientCreate");
+        _fnSetState = (ag_netrb_set_state_fn)dlsym(_netrbHandle, "_NETRBClientSetGlobalServiceState");
+        _fnGetState = (ag_netrb_get_state_fn)dlsym(_netrbHandle, "_NETRBClientGetGlobalServiceState");
+        _fnDestroy  = (ag_netrb_destroy_fn)dlsym(_netrbHandle, "_NETRBClientDestroy");
+    } else {
         AGLog(@"Netrb.framework dlopen failed: %s", dlerror());
-        return;
     }
-    _fnCreate   = (ag_netrb_create_fn)dlsym(_netrbHandle, "_NETRBClientCreate");
-    _fnSetState = (ag_netrb_set_state_fn)dlsym(_netrbHandle, "_NETRBClientSetGlobalServiceState");
-    _fnGetState = (ag_netrb_get_state_fn)dlsym(_netrbHandle, "_NETRBClientGetGlobalServiceState");
-    _fnDestroy  = (ag_netrb_destroy_fn)dlsym(_netrbHandle, "_NETRBClientDestroy");
+
+    _wifiHandle = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi", RTLD_LAZY);
+    if (_wifiHandle) {
+        _fnWifiCreate     = (ag_wifi_mgr_create_fn)dlsym(_wifiHandle, "WiFiManagerClientCreate");
+        _fnWifiGetMis     = (ag_wifi_get_mis_fn)dlsym(_wifiHandle, "WiFiManagerClientGetMISState");
+        _fnWifiGetMisDisc = (ag_wifi_get_mis_fn)dlsym(_wifiHandle, "WiFiManagerClientGetMISDiscoveryState");
+        _fnWifiSetMis     = (ag_wifi_set_mis_fn)dlsym(_wifiHandle, "WiFiManagerClientSetMISState");
+        _fnWifiSetMisDisc = (ag_wifi_set_mis_disc_fn)dlsym(_wifiHandle, "WiFiManagerClientSetMISDiscoveryState");
+    } else {
+        AGLog(@"MobileWiFi.framework dlopen failed: %s", dlerror());
+    }
 }
 
 - (NSUInteger)autoOffIdleSec {
@@ -148,7 +175,29 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
     }
 }
 
+- (void)setWifiMisEnabled:(BOOL)enabled {
+    if (!_fnWifiCreate) return;
+    CFTypeRef mgr = _fnWifiCreate(kCFAllocatorDefault, 0);
+    if (!mgr) {
+        AGLog(@"WiFiManagerClientCreate returned NULL");
+        return;
+    }
+    if (enabled) {
+        if (_fnWifiSetMis) _fnWifiSetMis(mgr, YES);
+        if (_fnWifiSetMisDisc) _fnWifiSetMisDisc(mgr, YES, 1);
+    } else {
+        if (_fnWifiSetMisDisc) _fnWifiSetMisDisc(mgr, NO, 1);
+        if (_fnWifiSetMis) _fnWifiSetMis(mgr, NO);
+    }
+    CFRelease(mgr);
+    AGLog(@"MobileWiFi MIS state set to %d", enabled);
+}
+
 - (BOOL)setHotspotEnabledLocked:(BOOL)enabled error:(NSError **)error {
+    if (!enabled) {
+        [self setWifiMisEnabled:NO];
+    }
+
     if (!_fnCreate || !_fnSetState || !_fnDestroy) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGateHotspot"
@@ -172,12 +221,16 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
     BOOL ok = _fnSetState(client, targetState);
     _fnDestroy(client);
 
+    if (ok && enabled) {
+        [self setWifiMisEnabled:YES];
+    }
+
     if (!ok && error) {
         *error = [NSError errorWithDomain:@"AirGateHotspot"
                                      code:-32004
                                  userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"_NETRBClientSetGlobalServiceState(%u) failed", targetState] }];
     } else if (ok) {
-        AGLog(@"Personal Hotspot %@ via Netrb", enabled ? @"enabled" : @"disabled");
+        AGLog(@"Personal Hotspot %@ via Netrb + MobileWiFi", enabled ? @"enabled" : @"disabled");
     }
     return ok;
 }
@@ -203,14 +256,27 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
 - (BOOL)hotspotServiceEnabled {
     __block BOOL enabled = NO;
     dispatch_sync(_queue, ^{
-        if (!self->_fnCreate || !self->_fnGetState || !self->_fnDestroy) return;
-        void *client = self->_fnCreate(NULL, nil, NULL);
-        if (!client) return;
-        uint32_t state = 0, reason = 0;
-        if (self->_fnGetState(client, &state, &reason)) {
-            enabled = (state == kAGNetrbStateEnabled);
+        BOOL netrbOn = NO;
+        if (self->_fnCreate && self->_fnGetState && self->_fnDestroy) {
+            void *client = self->_fnCreate(NULL, nil, NULL);
+            if (client) {
+                uint32_t state = 0, reason = 0;
+                if (self->_fnGetState(client, &state, &reason)) {
+                    netrbOn = (state == kAGNetrbStateEnabled);
+                }
+                self->_fnDestroy(client);
+            }
         }
-        self->_fnDestroy(client);
+        BOOL wifiMisOn = NO;
+        if (self->_fnWifiCreate && (self->_fnWifiGetMisDisc || self->_fnWifiGetMis)) {
+            CFTypeRef mgr = self->_fnWifiCreate(kCFAllocatorDefault, 0);
+            if (mgr) {
+                if (self->_fnWifiGetMisDisc) wifiMisOn = self->_fnWifiGetMisDisc(mgr);
+                else if (self->_fnWifiGetMis) wifiMisOn = self->_fnWifiGetMis(mgr);
+                CFRelease(mgr);
+            }
+        }
+        enabled = netrbOn && (wifiMisOn || if_nametoindex("bridge100") != 0 || if_nametoindex("ap1") != 0);
     });
     return enabled;
 }
