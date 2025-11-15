@@ -7,23 +7,28 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | Path | Role | Scope |
 |---|---|---|
 | `docs/PROTOCOL.md` | Unix socket JSON-RPC 2.0 specification, config schema, error codes | Platform-neutral |
-| `docs/IOS_DRIVER.md` | iOS driver internals (`wifid`, `misd`, `pf`, `bridge100`, USB) | iOS-specific |
+| `docs/IOS_DRIVER.md` | iOS driver internals & **Hook / Conflict Audit inventory** (`wifid`, `misd`, `pf`, `Netrb`, `MobileWiFi`) | iOS-specific |
 | `src/shared/AGPaths.h` | Roothide/rootless path resolution (`jbroot` wrapper) | Shared |
-| `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, uplink resolver | Shared |
+| `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, interface inventory, uplink resolver | Shared |
 | `src/shared/AGLog.h,.m` | Lightweight rolling file logger (256 KB cap) | Shared |
 | `src/shared/AGRpcClient.h,.m` | Shared Unix socket JSON-RPC 2.0 client & byte formatter | Shared |
 | `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) | iOS hook |
 | `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular bypass, max-hosts | iOS hook |
 | `src/daemon/main.m` | `airgated` entry point, signal handling, module lifecycle | Daemon |
 | `src/daemon/AGRpcServer.h,.m` | Event-driven Unix socket JSON-RPC 2.0 server | Daemon |
-| `src/daemon/AGNetworkMonitor.h,.m` | Kernel ARP & interface inventory (`wifi`, `cellular`, `vpn`, `usb`, `bridge`) | Daemon |
+| `src/daemon/AGNetworkMonitor.h,.m` | Bridge ARP clients, gateway status, `IP_BOUND_IF` probe, MTU ioctl | Daemon |
+| `src/daemon/AGNetTools.h,.m` | Classic net tools: IPv4 routes, `route get`, DNS show/flush, link up/down, ARP neighbors, multi-uplink probe | Daemon |
+| `src/daemon/AGHotspotController.h,.m` | Personal Hotspot toggle (`Netrb` + `MobileWiFi`) and idle auto-off watcher | Daemon |
 | `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
 | `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, transparent `rdr`) | Daemon |
-| `src/daemon/AGTelemetry.h,.m` | DHCP lease parser + opt-in interface throughput/session sampler | Daemon |
+| `src/daemon/AGTelemetry.h,.m` | DHCP lease parser + opt-in bridge & per-client BPF throughput/session sampler | Daemon |
 | `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap capture with timeout & size cap | Daemon |
-| `src/cli/main.m` | `airgatectl` CLI (human-readable & `--json`) | CLI |
+| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `--json` / `-br`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls, zh/en) | UI |
 | `src/app/AGDashboardController.m` | Optional standalone `AirGate.app` dashboard (RPC client, zh/en) | UI |
+| `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
+| `src/app/AGAdapterDetailController.h,.m` | Windows-style adapter properties, probe/MTU/link toggle, grouped All Interfaces view | UI |
+| `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, DNS/flush, `route get`, ARP, routing table) | UI |
 
 ## Layer Boundaries
 

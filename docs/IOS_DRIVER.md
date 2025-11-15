@@ -2,6 +2,30 @@
 
 Verified on iPhone 15 Pro, iOS 17.2, roothide Dopamine 3 (`arm64e`).
 
+## 0. Hook & System Touchpoint Inventory (Conflict Audit)
+
+Single source of truth for every process AirGate injects into and every kernel/system resource it modifies. Use this table to audit compatibility with other tweaks (e.g. TetherMe, network/VPN tweaks, Control Center tweaks).
+
+### Injected Processes & Hooked Symbols
+
+| Dylib | Filter Target | Symbol / Selector | Hook Type | Condition & Behavior | Conflict Surface |
+|---|---|---|---|---|---|
+| `AirGateWiFi.dylib` (`AirGateWiFi.plist`) | `wifid` | `WiFiDeviceManagerDisassociate(mgr, dev, reason)` (dynamic xref lookup) | `MSHookFunction` | Only suppresses when `enabled && hotspot.keep_wifi_connected && reason == 0x3ef` (`1007`). All other disconnect reasons pass straight through to `%orig`. | Other tweaks hooking `WiFiDeviceManagerDisassociate` or `wifid` SoftAP teardown. |
+| `AirGateMIS.dylib` (`AirGateMIS.plist`) | `misd` | `-[misCTClientSharedInstance getTetheringInterfaceName:]` | ObjC `%hook` | When `enabled` and resolved uplink interface exists, overwrites output `ifname` (e.g. `en0`, `utun13`, `en2`) and returns `0`. Otherwise passes through `%orig`. | Other tethering uplink overrides (e.g. TetherMe) targeting `misd`. |
+| `AirGateMIS.dylib` (`AirGateMIS.plist`) | `misd` | `-[misCTClientSharedInstance misPdpMaxHosts]` | ObjC `%hook` | Only overrides when `enabled && hotspot.max_hosts > 0`. Default `0` passes through `%orig`. | Tweaks modifying Personal Hotspot max client limit. |
+| `AirGateMIS.dylib` (`AirGateMIS.plist`) | `misd` | `-[misCTClientSharedInstance isDataPlanEnabled:]` | ObjC `%hook` | Only forces `*enabled = YES` when `enabled && uplink.allow_offline_cellular` and a non-cellular uplink is resolved. Default `false` passes through `%orig`. | Carrier/tethering entitlement bypass tweaks in `misd`. |
+| `AirGateMIS.dylib` (`AirGateMIS.plist`) | `misd` | `-[misCTClientSharedInstance activateTethering:]` | ObjC `%hook` | Pass-through logging only (`%orig` always called unmodified). | None (read-only observer). |
+
+### Non-Hook System Touchpoints (`airgated` Daemon)
+
+| Subsystem | API / Mechanism | When Invoked | Notes |
+|---|---|---|---|
+| XNU Packet Filter | `PacketFilter.framework` (`PFUserCreate` on `kPFInternetSharing`: `kPFHost_v4`, `kPFShared_v4`) | Only when `firewall.blocked_ips` or `redirect.rules` is non-empty, or on clear | Uses dedicated `PFUser` transactions; never touches `misd` NAT rules directly. |
+| Hotspot Control | `Netrb.framework` (`_NETRBClientSetGlobalServiceState`) + `MobileWiFi.framework` (`WiFiManagerClientSetMISState` / `SetMISDiscoveryState`) | Only on explicit user toggle (`hotspot.set`) or `auto_off_idle_sec` timeout | Same APIs used by iOS Control Center and Settings. |
+| Packet Tap | `/dev/bpf0..31` (`O_RDONLY`, non-blocking) | Opt-in only: when `telemetry.enabled == true` while `bridge100` is up, or during explicit `capture.start` | Closed immediately when telemetry is off or hotspot is inactive. |
+| Interface Controls | `ioctl(SIOCSIFMTU)`, `ioctl(SIOCSIFFLAGS)` | Explicit user/CLI action only (`network.set_mtu`, `network.link_set`) | Never called automatically. |
+| DNS Cache Flush | `kill(mDNSResponder, SIGHUP)` | Explicit user/CLI action only (`network.dns_flush`) | Standard Darwin DNS cache reload signal. |
+
 ## 1. Wi-Fi Concurrency (`wifid`)
 
 - Modern Apple Broadcom SoCs (RSDB) natively support `STA + SoftAP` and `STA + AWDL + SoftAP` concurrency (`en0` + `ap1` + `awdl0`).
