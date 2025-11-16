@@ -20,15 +20,18 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGNetTools.h,.m` | Classic net tools: IPv4 routes, `route get`, DNS show/flush, link up/down, ARP neighbors, multi-uplink probe | Daemon |
 | `src/daemon/AGHotspotController.h,.m` | Personal Hotspot toggle (`Netrb` + `MobileWiFi`) and idle auto-off watcher | Daemon |
 | `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
-| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, transparent `rdr`) | Daemon |
-| `src/daemon/AGTelemetry.h,.m` | DHCP lease parser + opt-in bridge & per-client BPF throughput/session sampler | Daemon |
-| `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap capture with timeout & size cap | Daemon |
-| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `--json` / `-br`) | CLI |
-| `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls, zh/en) | UI |
-| `src/app/AGDashboardController.m` | Optional standalone `AirGate.app` dashboard (RPC client, zh/en) | UI |
+| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, port forwarding) | Daemon |
+| `src/daemon/AGTelemetry.h,.m` | DHCP lease parser, OUI vendor lookup, client aliases, opt-in bridge & per-client BPF telemetry | Daemon |
+| `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap capture with timeout, size cap, file listing & cleanup | Daemon |
+| `src/daemon/AGFailoverWatcher.h,.m` | Opt-in uplink health watcher with debounced fallback to backup interface | Daemon |
+| `src/daemon/AGDnsSnooper.h,.m` | Opt-in lightweight BPF UDP/53 DNS query snooper (200-entry ring buffer, auto-timeout) | Daemon |
+| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `watch` event stream + `reset` + `--json`) | CLI |
+| `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
+| `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (hero metrics card, clients, options, reset) | UI |
 | `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
 | `src/app/AGAdapterDetailController.h,.m` | Windows-style adapter properties, probe/MTU/link toggle, grouped All Interfaces view | UI |
 | `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, DNS/flush, `route get`, ARP, routing table) | UI |
+| `src/app/AGDebugCenterController.h,.m` | Traffic & Capture Center UI (MITM redirect, DNS hijack, DNAT, live DNS stream, pcap share) | UI |
 
 ## Layer Boundaries
 

@@ -1,23 +1,82 @@
 #import <Foundation/Foundation.h>
+#import <sys/socket.h>
+#import <sys/un.h>
+#import <unistd.h>
+#import "AGPaths.h"
 #import "AGRpcClient.h"
 
 static void AGPrintUsage(void) {
     printf("Usage: airgatectl [--json] [-br|--brief] <object> <action> [args...]\n\n"
            "Objects (iproute2 style):\n"
-           "  link    list | show <if> | up <if> | down <if> | mtu <if> <val>\n"
-           "  route   list | get <dst_ip>\n"
-           "  dns     show | flush\n"
-           "  neigh   list [if]\n"
-           "  probe   <if> [host] [port] | --all [host] [port]\n"
-           "  hotspot on | off | auto-off <sec>\n"
-           "  client  list | block <ip> | unblock <ip>\n"
-           "  redirect set <host> <port> [ports] [ip] | clear\n"
-           "  capture start [if] [sec] | stop | status\n"
-           "  config  get | set <json>\n"
-           "  rpc     <method> [params_json]\n\n"
+           "  link       list | show <if> | up <if> | down <if> | mtu <if> <val>\n"
+           "  route      list | get <dst_ip>\n"
+           "  dns        show | flush\n"
+           "  dns-hijack set <server> [port] | clear\n"
+           "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
+           "  neigh      list [if]\n"
+           "  probe      <if> [host] [port] | --all [host] [port]\n"
+           "  hotspot    on | off | auto-off <sec>\n"
+           "  failover   on | off | status\n"
+           "  client     list | block <ip> | unblock <ip> | rename <mac> [alias]\n"
+           "  redirect   set <host> <port> [ports] [ip] | clear\n"
+           "  forward    set <in_if> <port> <target_ip> <target_port> [proto] | clear\n"
+           "  capture    start [if] [sec] | stop | status | files | delete <path>\n"
+           "  config     get | set <json>\n"
+           "  watch      subscribe to live JSON-RPC event stream\n"
+           "  reset      restore AirGate defaults & release system controls\n"
+           "  rpc        <method> [params_json]\n\n"
            "Shortcuts:\n"
            "  ping | status | enable | disable | uplink <mode> [if]\n"
            "  telemetry <on|off|status> | interfaces | clients | block <ip> | unblock <ip>\n");
+}
+
+static int AGWatchEvents(BOOL jsonOut) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, AGSocketPath().UTF8String, sizeof(addr.sun_path));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("connect");
+        close(fd);
+        return 1;
+    }
+    const char *req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\",\"params\":{}}\n";
+    if (write(fd, req, strlen(req)) <= 0) {
+        close(fd);
+        return 1;
+    }
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        return 1;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char line[8192];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        if (jsonOut) {
+            fputs(line, stdout);
+            continue;
+        }
+        NSData *d = [NSData dataWithBytes:line length:strlen(line)];
+        NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([obj[@"result"][@"subscribed"] boolValue]) {
+            printf("Subscribed to airgated events. Press Ctrl+C to stop.\n");
+            continue;
+        }
+        if ([obj[@"method"] isEqualToString:@"event"]) {
+            NSDictionary *p = obj[@"params"];
+            NSData *dd = [NSJSONSerialization dataWithJSONObject:(p[@"data"] ?: @{}) options:0 error:nil];
+            NSString *ds = dd ? [[NSString alloc] initWithData:dd encoding:NSUTF8StringEncoding] : @"{}";
+            printf("[%lld] %-20s %s\n", [p[@"ts"] longLongValue], [p[@"type"] UTF8String] ?: "event", ds.UTF8String);
+        }
+    }
+    fclose(fp);
+    return 0;
 }
 
 static void AGPrintJson(id obj) {
@@ -87,7 +146,11 @@ int main(int argc, const char *argv[]) {
         NSString *filterIf = nil;
         NSDictionary *params = @{};
 
-        if ([cmd isEqualToString:@"ping"]) {
+        if ([cmd isEqualToString:@"watch"]) {
+            return AGWatchEvents(jsonOut);
+        } else if ([cmd isEqualToString:@"reset"]) {
+            method = @"system.reset";
+        } else if ([cmd isEqualToString:@"ping"]) {
             method = @"system.ping";
         } else if ([cmd isEqualToString:@"status"]) {
             method = @"gateway.status";
@@ -134,6 +197,40 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"flush"]) {
                 method = @"network.dns_flush";
             }
+        } else if ([cmd isEqualToString:@"dns-hijack"] && args.count >= 2) {
+            if ([sub isEqualToString:@"clear"]) {
+                method = @"dns_override.clear";
+            } else if ([sub isEqualToString:@"set"] && args.count >= 3) {
+                method = @"dns_override.set";
+                params = @{
+                    @"server": args[2],
+                    @"port": (args.count >= 4 ? @(args[3].integerValue) : @53)
+                };
+            }
+        } else if ([cmd isEqualToString:@"dns-snoop"] && args.count >= 2) {
+            if ([sub isEqualToString:@"start"]) {
+                method = @"dns_snoop.start";
+                params = @{
+                    @"interface": (args.count >= 3 ? args[2] : @"bridge100"),
+                    @"timeout_sec": (args.count >= 4 ? @(args[3].integerValue) : @300)
+                };
+            } else if ([sub isEqualToString:@"stop"]) {
+                method = @"dns_snoop.stop";
+            } else if ([sub isEqualToString:@"status"]) {
+                method = @"dns_snoop.status";
+            } else if ([sub isEqualToString:@"logs"]) {
+                method = @"dns_snoop.logs";
+                viewMode = @"dns_snoop.logs";
+                params = @{ @"limit": (args.count >= 3 ? @(args[2].integerValue) : @50) };
+            }
+        } else if ([cmd isEqualToString:@"failover"] && args.count >= 2) {
+            if ([sub isEqualToString:@"status"]) {
+                method = @"failover.status";
+            } else {
+                BOOL on = ([sub isEqualToString:@"on"] || [sub isEqualToString:@"1"] || [sub isEqualToString:@"true"]);
+                method = @"config.set";
+                params = @{ @"uplink": @{ @"failover_enabled": @(on) } };
+            }
         } else if ([cmd isEqualToString:@"neigh"] || [cmd isEqualToString:@"arp"]) {
             method = @"network.neighbors";
             viewMode = @"neigh.list";
@@ -171,6 +268,9 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"unblock"] && args.count >= 3) {
                 method = @"clients.unblock";
                 params = @{ @"ip": args[2] };
+            } else if ([sub isEqualToString:@"rename"] && args.count >= 3) {
+                method = @"clients.rename";
+                params = @{ @"mac": args[2], @"alias": (args.count >= 4 ? args[3] : @"") };
             }
         } else if ([cmd isEqualToString:@"block"] && args.count >= 2) {
             method = @"clients.block";
@@ -222,6 +322,21 @@ int main(int argc, const char *argv[]) {
                 if (args.count >= 6) rule[@"client_ip"] = args[5];
                 params = @{ @"rules": @[rule] };
             }
+        } else if ([cmd isEqualToString:@"forward"] && args.count >= 2) {
+            if ([sub isEqualToString:@"clear"]) {
+                method = @"forward.clear";
+            } else if ([sub isEqualToString:@"set"] && args.count >= 6) {
+                method = @"forward.set";
+                NSDictionary *rule = @{
+                    @"in_iface": args[2],
+                    @"listen_port": @(args[3].integerValue),
+                    @"target_ip": args[4],
+                    @"target_port": @(args[5].integerValue),
+                    @"proto": (args.count >= 7 ? args[6] : @"tcp"),
+                    @"enabled": @YES
+                };
+                params = @{ @"rules": @[rule] };
+            }
         } else if ([cmd isEqualToString:@"capture"] && args.count >= 2) {
             if ([sub isEqualToString:@"start"]) {
                 method = @"capture.start";
@@ -233,6 +348,11 @@ int main(int argc, const char *argv[]) {
                 method = @"capture.stop";
             } else if ([sub isEqualToString:@"status"]) {
                 method = @"capture.status";
+            } else if ([sub isEqualToString:@"files"]) {
+                method = @"capture.files";
+            } else if ([sub isEqualToString:@"delete"] && args.count >= 3) {
+                method = @"capture.delete";
+                params = @{ @"path": args[2] };
             }
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([sub isEqualToString:@"get"]) {
@@ -292,11 +412,15 @@ int main(int argc, const char *argv[]) {
                    [res[@"uplink_mode"] UTF8String],
                    [res[@"resolved_uplink"] length] ? [res[@"resolved_uplink"] UTF8String] : "(native)");
             printf("clients_count:    %ld\n", (long)[res[@"clients_count"] integerValue]);
-            printf("pf_rules:         blocked=%ld redirect=%ld (available=%s)\n",
+            printf("pf_rules:         blocked=%ld redirect=%ld dns=%ld forward=%ld (available=%s)\n",
                    (long)[res[@"blocked_count"] integerValue],
                    (long)[res[@"redirect_count"] integerValue],
+                   (long)[res[@"dns_override_count"] integerValue],
+                   (long)[res[@"port_forward_count"] integerValue],
                    [res[@"pf_available"] boolValue] ? "true" : "false");
-            printf("capture_active:   %s\n", [res[@"capture_active"] boolValue] ? "true" : "false");
+            printf("capture_active:   %s (dns_snoop=%s)\n",
+                   [res[@"capture_active"] boolValue] ? "true" : "false",
+                   [res[@"dns_snoop_active"] boolValue] ? "true" : "false");
             NSDictionary *t = res[@"traffic"];
             if ([t[@"enabled"] boolValue]) {
                 printf("hotspot_speed:    ↓ %s/s  ↑ %s/s  (session ↓ %s  ↑ %s)\n",
@@ -357,23 +481,39 @@ int main(int argc, const char *argv[]) {
                        rtt.UTF8String,
                        ok ? [NSString stringWithFormat:@"%@:%@", p[@"host"], p[@"port"]].UTF8String : [p[@"error"] UTF8String]);
             }
+        } else if ([viewMode isEqualToString:@"dns_snoop.logs"]) {
+            NSArray *logs = res[@"logs"];
+            if (logs.count == 0) {
+                printf("No DNS queries captured\n");
+            } else {
+                printf("%-15s %-6s %s\n", "CLIENT", "TYPE", "DOMAIN");
+                for (NSDictionary *l in logs) {
+                    printf("%-15s %-6s %s\n",
+                           [l[@"client_ip"] UTF8String],
+                           [l[@"qtype"] UTF8String],
+                           [l[@"domain"] UTF8String]);
+                }
+            }
         } else if ([viewMode isEqualToString:@"clients"]) {
             NSArray *clients = res[@"clients"];
             if (clients.count == 0) {
                 printf("No active clients on bridge100\n");
             } else {
-                printf("%-15s %-18s %-16s %-8s %-20s %s\n", "IP", "MAC", "HOSTNAME", "STATE", "SPEED (↓/↑)", "TOTAL (↓/↑)");
+                printf("%-15s %-18s %-18s %-8s %-20s %s\n", "IP", "MAC", "NAME", "STATE", "SPEED (↓/↑)", "TOTAL (↓/↑)");
                 for (NSDictionary *c in clients) {
+                    NSString *name = [c[@"alias"] length] ? c[@"alias"]
+                                     : ([c[@"hostname"] length] ? c[@"hostname"]
+                                        : ([c[@"vendor"] length] ? c[@"vendor"] : @"-"));
                     NSString *spd = [NSString stringWithFormat:@"%@/s / %@/s",
                                      AGFormatBytes([c[@"rx_bps"] unsignedLongLongValue]),
                                      AGFormatBytes([c[@"tx_bps"] unsignedLongLongValue])];
                     NSString *tot = [NSString stringWithFormat:@"%@ / %@",
                                      AGFormatBytes([c[@"rx_bytes"] unsignedLongLongValue]),
                                      AGFormatBytes([c[@"tx_bytes"] unsignedLongLongValue])];
-                    printf("%-15s %-18s %-16s %-8s %-20s %s\n",
+                    printf("%-15s %-18s %-18s %-8s %-20s %s\n",
                            [c[@"ip"] UTF8String],
                            [c[@"mac"] UTF8String],
-                           [c[@"hostname"] length] ? [c[@"hostname"] UTF8String] : "-",
+                           name.UTF8String,
                            [c[@"blocked"] boolValue] ? "BLOCKED" : "OK",
                            spd.UTF8String,
                            tot.UTF8String);

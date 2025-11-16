@@ -1,6 +1,7 @@
 #import "AGDashboardController.h"
 #import "AGAdapterDetailController.h"
 #import "AGAdapterHelper.h"
+#import "AGDebugCenterController.h"
 #import "AGNetToolsController.h"
 #import "AGRpcClient.h"
 
@@ -9,6 +10,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
     AGSectionAdapters,
     AGSectionClients,
     AGSectionOptions,
+    AGSectionReset,
     AGSectionCount
 };
 
@@ -20,6 +22,16 @@ typedef NS_ENUM(NSInteger, AGSection) {
     NSArray<NSDictionary *> *_clients;
     NSDictionary *_capture;
     NSTimer *_refreshTimer;
+
+    // Surge-style header card views
+    UIView *_heroCard;
+    UIView *_statusDot;
+    UILabel *_heroStateLabel;
+    UILabel *_heroRouteLabel;
+    UILabel *_heroDownVal;
+    UILabel *_heroUpVal;
+    UILabel *_heroClientVal;
+    UILabel *_heroBadgeLabel;
 }
 
 - (void)viewDidLoad {
@@ -27,7 +39,146 @@ typedef NS_ENUM(NSInteger, AGSection) {
     self.title = @"AirGate";
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(refreshData) forControlEvents:UIControlEventValueChanged];
+    [self setupHeroHeader];
     [self refreshData];
+}
+
+- (void)setupHeroHeader {
+    UIView *wrapper = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 134)];
+    wrapper.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    _heroCard = [[UIView alloc] init];
+    _heroCard.translatesAutoresizingMaskIntoConstraints = NO;
+    _heroCard.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    _heroCard.layer.cornerRadius = 14;
+    [wrapper addSubview:_heroCard];
+
+    _statusDot = [[UIView alloc] init];
+    _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
+    _statusDot.layer.cornerRadius = 5;
+    _statusDot.backgroundColor = [UIColor systemGrayColor];
+
+    _heroStateLabel = [[UILabel alloc] init];
+    _heroStateLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _heroStateLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    _heroStateLabel.text = AGL(@"待机中", @"Idle");
+
+    _heroRouteLabel = [[UILabel alloc] init];
+    _heroRouteLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _heroRouteLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
+    _heroRouteLabel.textColor = [UIColor secondaryLabelColor];
+    _heroRouteLabel.textAlignment = NSTextAlignmentRight;
+
+    _heroDownVal = [[UILabel alloc] init];
+    _heroUpVal = [[UILabel alloc] init];
+    _heroClientVal = [[UILabel alloc] init];
+
+    UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self metricColumnWithTitle:AGL(@"下载", @"DOWN") valueLabel:_heroDownVal color:[UIColor systemGreenColor]],
+        [self metricColumnWithTitle:AGL(@"上传", @"UP") valueLabel:_heroUpVal color:[UIColor systemBlueColor]],
+        [self metricColumnWithTitle:AGL(@"设备", @"CLIENTS") valueLabel:_heroClientVal color:[UIColor labelColor]]
+    ]];
+    metrics.translatesAutoresizingMaskIntoConstraints = NO;
+    metrics.axis = UILayoutConstraintAxisHorizontal;
+    metrics.distribution = UIStackViewDistributionFillEqually;
+
+    _heroBadgeLabel = [[UILabel alloc] init];
+    _heroBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _heroBadgeLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    _heroBadgeLabel.textColor = [UIColor systemOrangeColor];
+
+    [_heroCard addSubview:_statusDot];
+    [_heroCard addSubview:_heroStateLabel];
+    [_heroCard addSubview:_heroRouteLabel];
+    [_heroCard addSubview:metrics];
+    [_heroCard addSubview:_heroBadgeLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_heroCard.topAnchor constraintEqualToAnchor:wrapper.topAnchor constant:12],
+        [_heroCard.leadingAnchor constraintEqualToAnchor:wrapper.leadingAnchor constant:20],
+        [_heroCard.trailingAnchor constraintEqualToAnchor:wrapper.trailingAnchor constant:-20],
+        [_heroCard.bottomAnchor constraintEqualToAnchor:wrapper.bottomAnchor constant:-4],
+
+        [_statusDot.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:14],
+        [_statusDot.topAnchor constraintEqualToAnchor:_heroCard.topAnchor constant:17],
+        [_statusDot.widthAnchor constraintEqualToConstant:10],
+        [_statusDot.heightAnchor constraintEqualToConstant:10],
+
+        [_heroStateLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:8],
+        [_heroStateLabel.centerYAnchor constraintEqualToAnchor:_statusDot.centerYAnchor],
+
+        [_heroRouteLabel.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-14],
+        [_heroRouteLabel.centerYAnchor constraintEqualToAnchor:_statusDot.centerYAnchor],
+        [_heroRouteLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_heroStateLabel.trailingAnchor constant:8],
+
+        [metrics.topAnchor constraintEqualToAnchor:_heroStateLabel.bottomAnchor constant:12],
+        [metrics.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:10],
+        [metrics.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-10],
+
+        [_heroBadgeLabel.topAnchor constraintEqualToAnchor:metrics.bottomAnchor constant:8],
+        [_heroBadgeLabel.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:14],
+        [_heroBadgeLabel.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-14]
+    ]];
+
+    self.tableView.tableHeaderView = wrapper;
+}
+
+- (UIView *)metricColumnWithTitle:(NSString *)title valueLabel:(UILabel *)valLabel color:(UIColor *)color {
+    UILabel *t = [[UILabel alloc] init];
+    t.text = title;
+    t.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    t.textColor = [UIColor secondaryLabelColor];
+    t.textAlignment = NSTextAlignmentCenter;
+
+    valLabel.text = @"—";
+    valLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
+    valLabel.textColor = color;
+    valLabel.textAlignment = NSTextAlignmentCenter;
+
+    UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[valLabel, t]];
+    sv.axis = UILayoutConstraintAxisVertical;
+    sv.spacing = 2;
+    return sv;
+}
+
+- (void)updateHeroHeader {
+    BOOL enabled = [_config[@"enabled"] boolValue];
+    BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
+    NSString *resolved = _status[@"resolved_uplink"] ?: @"";
+    NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
+
+    if (!enabled) {
+        _statusDot.backgroundColor = [UIColor systemGrayColor];
+        _heroStateLabel.text = AGL(@"已停用", @"Disabled");
+        _heroRouteLabel.text = AGL(@"系统原生模式", @"Native Mode");
+    } else if (hotspotActive) {
+        _statusDot.backgroundColor = [UIColor systemGreenColor];
+        _heroStateLabel.text = AGL(@"转发运行中", @"Active");
+        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ → %@", uplinkLabel, AGL(@"热点", @"AP")];
+    } else {
+        _statusDot.backgroundColor = [UIColor systemBlueColor];
+        _heroStateLabel.text = AGL(@"待机中", @"Standby");
+        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"出口", @"Uplink"), uplinkLabel];
+    }
+
+    NSDictionary *t = _status[@"traffic"];
+    if ([_config[@"telemetry"][@"enabled"] boolValue] && t) {
+        _heroDownVal.text = [NSString stringWithFormat:@"%@/s", AGFormatBytes([t[@"client_down_bps"] unsignedLongLongValue])];
+        _heroUpVal.text = [NSString stringWithFormat:@"%@/s", AGFormatBytes([t[@"client_up_bps"] unsignedLongLongValue])];
+    } else {
+        _heroDownVal.text = @"—";
+        _heroUpVal.text = @"—";
+    }
+    _heroClientVal.text = [NSString stringWithFormat:@"%lu", (unsigned long)_clients.count];
+
+    NSMutableArray<NSString *> *badges = [NSMutableArray array];
+    if ([_status[@"redirect_count"] integerValue] > 0) [badges addObject:@"MITM"];
+    if ([_status[@"dns_override_count"] integerValue] > 0) [badges addObject:AGL(@"DNS接管", @"DNS")];
+    if ([_status[@"port_forward_count"] integerValue] > 0) [badges addObject:AGL(@"端口转发", @"DNAT")];
+    if ([_status[@"capture_active"] boolValue]) [badges addObject:AGL(@"抓包中", @"PCAP")];
+    if ([_status[@"dns_snoop_active"] boolValue]) [badges addObject:AGL(@"DNS监听", @"SNOOP")];
+    if ([_status[@"failover"][@"triggered"] boolValue]) [badges addObject:AGL(@"已故障转移", @"FAILOVER")];
+    _heroBadgeLabel.text = badges.count ? [badges componentsJoinedByString:@"  ·  "] : @"";
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -80,6 +231,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
             self->_primaryAdapters = primary;
             self->_clients = cls ?: @[];
             self->_capture = cap ?: @{};
+            [self updateHeroHeader];
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
@@ -141,7 +293,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
         case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
-        case AGSectionOptions:  return 7;
+        case AGSectionOptions:  return 6;
+        case AGSectionReset:    return 1;
         default: return 0;
     }
 }
@@ -246,13 +399,16 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             return cell;
         }
         NSDictionary *c = _clients[indexPath.row];
-        NSString *host = [c[@"hostname"] length] ? c[@"hostname"] : c[@"ip"];
+        NSString *alias = c[@"alias"] ?: @"";
+        NSString *rawHost = c[@"hostname"] ?: @"";
+        NSString *vendor = c[@"vendor"] ?: @"";
+        NSString *displayName = alias.length ? alias : (rawHost.length ? rawHost : (vendor.length ? vendor : c[@"ip"]));
         BOOL blocked = [c[@"blocked"] boolValue];
         BOOL telOn = [_config[@"telemetry"][@"enabled"] boolValue];
 
         if (telOn) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-            cell.textLabel.text = blocked ? [NSString stringWithFormat:@"%@ · %@", host, AGL(@"已封禁", @"Blocked")] : host;
+            cell.textLabel.text = blocked ? [NSString stringWithFormat:@"%@ · %@", displayName, AGL(@"已封禁", @"Blocked")] : displayName;
             if (blocked) cell.textLabel.textColor = [UIColor systemRedColor];
             NSString *speed = [NSString stringWithFormat:@"↓%@/s ↑%@/s",
                                AGFormatBytes([c[@"rx_bps"] unsignedLongLongValue]),
@@ -267,11 +423,19 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         }
 
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
-        cell.textLabel.text = host;
+        cell.textLabel.text = displayName;
         cell.detailTextLabel.text = blocked
             ? [NSString stringWithFormat:@"%@ · %@", c[@"ip"], AGL(@"已封禁", @"Blocked")]
             : c[@"ip"];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+
+    if (indexPath.section == AGSectionReset) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = AGL(@"恢复默认设置", @"Reset to Defaults");
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
         return cell;
     }
 
@@ -285,41 +449,42 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         NSUInteger idleSec = [_config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue];
         cell.detailTextLabel.text = AGFormatIdlePolicy(idleSec);
     } else if (indexPath.row == 1) {
+        cell.textLabel.text = AGL(@"出口断网自动切换", @"Uplink Auto-Failover");
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = [_config[@"uplink"][@"failover_enabled"] boolValue];
+        [sw addTarget:self action:@selector(toggleFailover:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+    } else if (indexPath.row == 2) {
         cell.textLabel.text = AGL(@"无蜂窝时允许开启热点", @"Allow Hotspot Without Cellular");
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = [_config[@"uplink"][@"allow_offline_cellular"] boolValue];
         [sw addTarget:self action:@selector(toggleOffline:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-    } else if (indexPath.row == 2) {
+    } else if (indexPath.row == 3) {
         cell.textLabel.text = AGL(@"流量与网速统计", @"Traffic & Speed Stats");
         UISwitch *sw = [[UISwitch alloc] init];
         sw.on = [_config[@"telemetry"][@"enabled"] boolValue];
         [sw addTarget:self action:@selector(toggleTelemetry:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-    } else if (indexPath.row == 3) {
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.text = AGL(@"透明代理重定向 (PF)", @"Transparent Redirect (PF)");
-        NSInteger cnt = [_status[@"redirect_count"] integerValue];
-        cell.detailTextLabel.text = cnt > 0 ? [NSString stringWithFormat:@"%ld %@", (long)cnt, AGL(@"条规则", @"rules")] : AGL(@"关闭", @"Off");
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else if (indexPath.row == 4) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        BOOL capOn = [_capture[@"active"] boolValue];
-        cell.textLabel.text = capOn ? AGL(@"停止抓包 (BPF)", @"Stop Capture (BPF)") : AGL(@"开始抓包 (bridge100 / 60s)", @"Start Capture (bridge100 / 60s)");
-        cell.textLabel.textColor = capOn ? [UIColor systemRedColor] : [UIColor systemBlueColor];
-        if (capOn) {
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ pkts · %@",
-                                         _capture[@"packets"],
-                                         AGFormatBytes([_capture[@"bytes"] unsignedLongLongValue])];
-        }
-    } else if (indexPath.row == 5) {
-        cell.textLabel.text = AGL(@"最近抓包文件", @"Last Capture File");
-        NSString *path = _capture[@"output_path"] ?: @"";
-        cell.detailTextLabel.text = path.length ? path.lastPathComponent : @"-";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = AGL(@"流量调试与抓包", @"Traffic & Capture");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        NSInteger activeMods = ([_status[@"redirect_count"] integerValue] > 0 ? 1 : 0)
+                             + ([_status[@"dns_override_count"] integerValue] > 0 ? 1 : 0)
+                             + ([_status[@"port_forward_count"] integerValue] > 0 ? 1 : 0)
+                             + ([_status[@"capture_active"] boolValue] ? 1 : 0)
+                             + ([_status[@"dns_snoop_active"] boolValue] ? 1 : 0);
+        cell.detailTextLabel.text = activeMods > 0
+            ? [NSString stringWithFormat:AGL(@"%ld 项运行中", @"%ld active"), (long)activeMods]
+            : AGL(@"MITM / DNS / 抓包", @"MITM / DNS / PCAP");
+        if (activeMods > 0) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
     } else {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.textLabel.text = AGL(@"网络诊断工具箱 (路由 / DNS / 测速)", @"Network Diagnostics (Route / DNS / Probe)");
+        cell.textLabel.text = AGL(@"网络诊断工具箱", @"Network Diagnostics");
+        cell.detailTextLabel.text = AGL(@"路由 / DNS / 测速", @"Route / DNS / Probe");
         cell.textLabel.textColor = [UIColor systemBlueColor];
     }
     return cell;
@@ -337,6 +502,10 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         AGRpcCall(@"hotspot.set", @{ @"enabled": @(target) }, nil);
         [self refreshData];
     });
+}
+
+- (void)toggleFailover:(UISwitch *)sw {
+    [self rpcSetConfig:@{ @"uplink": @{ @"failover_enabled": @(sw.on) } }];
 }
 
 - (void)toggleOffline:(UISwitch *)sw {
@@ -373,19 +542,31 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         [self presentClientDetail:_clients[indexPath.row]];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 0) {
         [self presentAutoOffPicker];
-    } else if (indexPath.section == AGSectionOptions && indexPath.row == 3) {
-        [self presentRedirectPromptForClient:nil];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 4) {
-        BOOL capOn = [_capture[@"active"] boolValue];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            if (capOn) AGRpcCall(@"capture.stop", @{}, nil);
-            else AGRpcCall(@"capture.start", @{ @"interface": @"bridge100", @"timeout_sec": @60 }, nil);
-            [self refreshData];
-        });
-    } else if (indexPath.section == AGSectionOptions && indexPath.row == 6) {
+        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 5) {
         AGNetToolsController *vc = [[AGNetToolsController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
+    } else if (indexPath.section == AGSectionReset) {
+        [self confirmSystemReset];
     }
+}
+
+- (void)confirmSystemReset {
+    NSString *msg = AGL(@"将重置所有 AirGate 设置为默认值，清除透明重定向、DNS 接管、端口转发与设备封禁规则，并停止抓包和监听。个人热点及系统网络将恢复由 iOS 系统默认控制。",
+                        @"Reset all AirGate settings to defaults, clear PF rules, stop capture/snooping, and hand Personal Hotspot and networking back to iOS default control.");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"恢复默认设置", @"Reset to Defaults")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"确认重置", @"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AGRpcCall(@"system.reset", @{}, nil);
+            [self refreshData];
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)presentAutoOffPicker {
@@ -408,14 +589,17 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
 
 - (void)presentClientDetail:(NSDictionary *)client {
     NSString *ip = client[@"ip"] ?: @"";
-    NSString *mac = client[@"mac"] ?: @"-";
+    NSString *mac = client[@"mac"] ?: @"";
+    NSString *alias = client[@"alias"] ?: @"";
     NSString *host = [client[@"hostname"] length] ? client[@"hostname"] : @"-";
+    NSString *vendor = [client[@"vendor"] length] ? client[@"vendor"] : @"-";
     NSString *iface = client[@"interface"] ?: @"bridge100";
     BOOL blocked = [client[@"blocked"] boolValue];
 
-    NSString *info = [NSString stringWithFormat:@"%@: %@\nIP: %@\nMAC: %@\n%@: %@\n%@: %@",
+    NSString *info = [NSString stringWithFormat:@"%@: %@\n%@: %@\nIP: %@\nMAC: %@\n%@: %@\n%@: %@",
                       AGL(@"主机名", @"Hostname"), host,
-                      ip, mac,
+                      AGL(@"厂商", @"Vendor"), vendor,
+                      ip, mac.length ? mac : @"-",
                       AGL(@"网卡", @"Interface"), iface,
                       AGL(@"状态", @"Status"), blocked ? AGL(@"已封禁", @"Blocked") : AGL(@"正常", @"Active")];
     unsigned long long leaseExp = [client[@"lease_expiry"] unsignedLongLongValue];
@@ -435,9 +619,17 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
                 AGFormatBytes([client[@"tx_bytes"] unsignedLongLongValue])];
     }
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:([host isEqualToString:@"-"] ? ip : host)
+    NSString *title = alias.length ? alias : ([host isEqualToString:@"-"] ? ip : host);
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
                                                                 message:info
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+    if (mac.length > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"修改设备备注", @"Rename Client")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+            [self promptRenameClientMac:mac currentAlias:alias];
+        }]];
+    }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP", @"Copy IP")
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *action) {
@@ -454,6 +646,25 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         NSString *method = blocked ? @"clients.unblock" : @"clients.block";
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             AGRpcCall(method, @{ @"ip": ip }, nil);
+            [self refreshData];
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptRenameClientMac:(NSString *)mac currentAlias:(NSString *)currentAlias {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"设备备注", @"Client Alias")
+                                                                message:[NSString stringWithFormat:@"MAC: %@", mac]
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"留空则清除备注", @"Leave empty to clear");
+        tf.text = currentAlias;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *val = ac.textFields[0].text ?: @"";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            AGRpcCall(@"clients.rename", @{ @"mac": mac, @"alias": val }, nil);
             [self refreshData];
         });
     }]];

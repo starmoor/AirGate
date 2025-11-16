@@ -6,6 +6,8 @@
 @class AGPfEngine;
 @class AGCapture;
 @class AGHotspotController;
+@class AGFailoverWatcher;
+@class AGDnsSnooper;
 
 @interface AGRpcServer : NSObject
 
@@ -13,8 +15,11 @@
 @property (nonatomic, strong) AGPfEngine *pfEngine;
 @property (nonatomic, strong) AGCapture *capture;
 @property (nonatomic, strong) AGHotspotController *hotspotController;
+@property (nonatomic, strong) AGFailoverWatcher *failoverWatcher;
+@property (nonatomic, strong) AGDnsSnooper *dnsSnooper;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
+- (void)publishEvent:(NSString *)type data:(NSDictionary *)data;
 - (void)stop;
 
 @end

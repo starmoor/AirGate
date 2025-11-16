@@ -38,6 +38,15 @@ NSDictionary *AGConfigDefault(void) {
             @"enabled": @NO,
             @"rules": @[]
         },
+        @"dns_override": @{
+            @"enabled": @NO,
+            @"server": @"",
+            @"port": @53
+        },
+        @"port_forwards": @[],
+        @"clients": @{
+            @"aliases": @{}
+        },
         @"capture": @{
             @"enabled": @NO
         }

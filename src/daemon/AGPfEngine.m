@@ -143,6 +143,12 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     BOOL redirectEnabled = enabled && [config[@"redirect"][@"enabled"] boolValue];
     NSArray<NSDictionary *> *redirectRules = redirectEnabled ? (config[@"redirect"][@"rules"] ?: @[]) : @[];
 
+    NSDictionary *dnsOv = config[@"dns_override"];
+    BOOL dnsOvEnabled = enabled && [dnsOv isKindOfClass:[NSDictionary class]] && [dnsOv[@"enabled"] boolValue]
+                        && [dnsOv[@"server"] isKindOfClass:[NSString class]] && [dnsOv[@"server"] length] > 0;
+    NSArray<NSDictionary *> *portForwards = (enabled && [config[@"port_forwards"] isKindOfClass:[NSArray class]])
+                                            ? config[@"port_forwards"] : @[];
+
     // 1. Apply client block rules on bridge100
     NSUInteger blockApplied = 0;
     if (_filterUser) {
@@ -170,11 +176,15 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     }
     _activeBlockCount = blockApplied;
 
-    // 2. Apply transparent redirect rules (for dev MITM / custom DNS)
+    // 2. Apply NAT/RDR rules: transparent redirect, DNS override, and port forwarding
     NSUInteger rdrApplied = 0;
+    NSUInteger dnsApplied = 0;
+    NSUInteger fwdApplied = 0;
+    BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || portForwards.count > 0);
     if (_mapUser) {
         _PFUserClearRules(_mapUser);
-        if (redirectRules.count > 0 && _PFUserBeginRules(_mapUser)) {
+        if (hasAnyMapRules && _PFUserBeginRules(_mapUser)) {
+            // 2a. Transparent MITM redirect rules on bridge100
             for (NSDictionary *r in redirectRules) {
                 NSString *targetHost = r[@"target_host"];
                 NSUInteger targetPort = [r[@"target_port"] unsignedIntegerValue];
@@ -221,12 +231,87 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
                     rdrApplied++;
                 }
             }
+
+            // 2b. Transparent DNS hijack on bridge100 (UDP + TCP 53 -> custom DNS)
+            if (dnsOvEnabled) {
+                NSString *dnsServer = dnsOv[@"server"];
+                uint16_t dnsPort = (uint16_t)[dnsOv[@"port"] unsignedShortValue];
+                if (dnsPort == 0) dnsPort = 53;
+                uint64_t protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
+                for (int i = 0; i < 2; i++) {
+                    ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_uint64(rule, _kPFAction, AG_PF_RDR);
+                    xpc_dictionary_set_uint64(rule, _kPFDirection, AG_PF_IN);
+                    xpc_dictionary_set_string(rule, _kPFInterface, "bridge100");
+                    xpc_dictionary_set_uint64(rule, _kPFFamily, AF_INET);
+                    xpc_dictionary_set_uint64(rule, _kPFProtocol, protos[i]);
+
+                    ag_xpc_object_t to = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_uint64(to, _kPFSubLowPort, 53);
+                    xpc_dictionary_set_uint64(to, _kPFSubPortOperator, AG_PF_OP_EQ);
+                    xpc_dictionary_set_value(rule, _kPFTo, to);
+                    xpc_release(to);
+
+                    ag_xpc_object_t nat = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_string(nat, _kPFSubAddress, dnsServer.UTF8String);
+                    xpc_dictionary_set_uint64(nat, _kPFSubLowPort, dnsPort);
+                    xpc_dictionary_set_value(rule, _kPFNATRDRAddress, nat);
+                    xpc_release(nat);
+
+                    _PFUserAddRule(_mapUser, rule, NULL);
+                    xpc_release(rule);
+                    dnsApplied++;
+                }
+            }
+
+            // 2c. Port forwarding (DNAT from uplink/specified interface -> LAN client)
+            for (NSDictionary *f in portForwards) {
+                if (![f isKindOfClass:[NSDictionary class]]) continue;
+                if (f[@"enabled"] && ![f[@"enabled"] boolValue]) continue;
+                NSString *inIf = [f[@"in_iface"] isKindOfClass:[NSString class]] && [f[@"in_iface"] length] > 0
+                                 ? f[@"in_iface"] : @"en0";
+                uint16_t listenPort = (uint16_t)[f[@"listen_port"] unsignedShortValue];
+                NSString *targetIp = [f[@"target_ip"] isKindOfClass:[NSString class]] ? f[@"target_ip"] : @"";
+                uint16_t targetPort = (uint16_t)[f[@"target_port"] unsignedShortValue];
+                if (listenPort == 0 || targetIp.length == 0 || targetPort == 0) continue;
+
+                NSString *proto = [f[@"proto"] isKindOfClass:[NSString class]] ? f[@"proto"] : @"tcp";
+                uint64_t ipProto = [proto isEqualToString:@"udp"] ? IPPROTO_UDP : IPPROTO_TCP;
+
+                ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_uint64(rule, _kPFAction, AG_PF_RDR);
+                xpc_dictionary_set_uint64(rule, _kPFDirection, AG_PF_IN);
+                xpc_dictionary_set_string(rule, _kPFInterface, inIf.UTF8String);
+                xpc_dictionary_set_uint64(rule, _kPFFamily, AF_INET);
+                xpc_dictionary_set_uint64(rule, _kPFProtocol, ipProto);
+
+                ag_xpc_object_t to = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_uint64(to, _kPFSubLowPort, listenPort);
+                xpc_dictionary_set_uint64(to, _kPFSubPortOperator, AG_PF_OP_EQ);
+                xpc_dictionary_set_value(rule, _kPFTo, to);
+                xpc_release(to);
+
+                ag_xpc_object_t nat = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_string(nat, _kPFSubAddress, targetIp.UTF8String);
+                xpc_dictionary_set_uint64(nat, _kPFSubLowPort, targetPort);
+                xpc_dictionary_set_value(rule, _kPFNATRDRAddress, nat);
+                xpc_release(nat);
+
+                _PFUserAddRule(_mapUser, rule, NULL);
+                xpc_release(rule);
+                fwdApplied++;
+            }
+
             _PFUserCommitRules(_mapUser);
         }
     }
     _activeRedirectCount = rdrApplied;
+    _activeDnsOverrideCount = dnsApplied;
+    _activePortForwardCount = fwdApplied;
 
-    AGLog(@"PFEngine applied: blocked=%lu redirects=%lu", (unsigned long)_activeBlockCount, (unsigned long)_activeRedirectCount);
+    AGLog(@"PFEngine applied: blocked=%lu redirects=%lu dns=%lu forwards=%lu",
+          (unsigned long)_activeBlockCount, (unsigned long)_activeRedirectCount,
+          (unsigned long)_activeDnsOverrideCount, (unsigned long)_activePortForwardCount);
     return YES;
 }
 
@@ -235,6 +320,8 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     if (_mapUser && _PFUserClearRules) _PFUserClearRules(_mapUser);
     _activeBlockCount = 0;
     _activeRedirectCount = 0;
+    _activeDnsOverrideCount = 0;
+    _activePortForwardCount = 0;
 }
 
 @end

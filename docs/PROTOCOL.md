@@ -27,15 +27,28 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
   "hotspot": {
     "max_hosts": 0,
     "keep_wifi_connected": true,
-    "carplay_yield": true
+    "carplay_yield": true,
+    "auto_off_idle_sec": 0
   },
   "telemetry": {
     "enabled": false,
     "interval_ms": 2000
   },
+  "firewall": {
+    "blocked_ips": []
+  },
   "redirect": {
     "enabled": false,
     "rules": []
+  },
+  "dns_override": {
+    "enabled": false,
+    "server": "",
+    "port": 53
+  },
+  "port_forwards": [],
+  "clients": {
+    "aliases": {}
   },
   "capture": {
     "enabled": false
@@ -118,6 +131,48 @@ List downstream clients attached to the hotspot bridge (ARP + DHCP hostnames + b
 
 ### `clients.block` / `clients.unblock`
 Block or unblock a downstream client IP on `bridge100` via PF (`AGPfEngine`).
+
+### `clients.rename`
+Persist or clear a human-readable alias for a client MAC address.
+- **Params**: `{ "mac": "aa:bb:cc:dd:ee:ff", "alias": "Work iPad" }` (empty `alias` clears).
+
+### `system.reset`
+Reset all AirGate-owned settings to factory defaults, clear PF anchors, stop active capture/DNS snooping, and hand system-owned controls (Personal Hotspot, OS networking) back to iOS default control.
+
+### `hotspot.set` / `hotspot.disable`
+Toggle iOS Personal Hotspot service (`Netrb` + `MobileWiFi` MIS discovery state).
+- **Params**: `{ "enabled": true | false }`
+
+### `network.probe` / `network.probe_all`
+Interface-bound TCP reachability & RTT probe (`IP_BOUND_IF`).
+
+### `network.set_mtu` / `network.link_set`
+Adjust interface MTU (`SIOCSIFMTU`) or bring an interface up/down (`SIOCSIFFLAGS`).
+
+### `network.routes` / `network.route_get` / `network.dns` / `network.dns_flush` / `network.neighbors`
+Classic `iproute2` / `ipconfig` diagnostics: IPv4 routing table, longest-prefix route lookup, active system resolvers (`<resolv.h>`), `mDNSResponder` cache flush, and ARP neighbor table.
+
+### `dns_override.set` / `dns_override.clear`
+Transparently redirect UDP/TCP 53 on `bridge100` to a target DNS server (`{ "server": "223.5.5.5", "port": 53 }`).
+
+### `forward.set` / `forward.clear`
+Configure PF DNAT port forwarding from an uplink/specified interface to a LAN client (`in_iface`, `listen_port`, `target_ip`, `target_port`, `proto`).
+
+### `dns_snoop.start` / `dns_snoop.stop` / `dns_snoop.status` / `dns_snoop.logs`
+Opt-in lightweight BPF UDP/53 query snooper on `bridge100` (or specified interface) with 200-entry ring buffer and automatic timeout.
+
+### `capture.files` / `capture.delete`
+List or delete `/var/tmp/airgate-*.pcap` files managed by `AGCapture`.
+
+### `failover.status`
+Inspect uplink auto-failover watcher state (`watching`, `triggered`, `fallback_interface`, `reason`).
+
+### `events.subscribe` (Long-Lived Notification Stream)
+Keep the Unix socket open after subscribing. `airgated` pushes NDJSON JSON-RPC notifications:
+```json
+{"jsonrpc":"2.0","method":"event","params":{"type":"config.changed","ts":1764499200,"data":{"resolved_uplink":"en0"}}}
+```
+Event types: `config.changed`, `hotspot.changed`, `clients.renamed`, `clients.block`, `clients.unblock`, `redirect.changed`, `dns_override.changed`, `forward.changed`, `capture.started`, `capture.stopped`, `dns_snoop.started`, `dns_snoop.stopped`, `dns_snoop.query`, `failover.triggered`, `system.reset`.
 - **Params**: `{ "ip": "172.20.10.4" }`
 - **Result**: `{ "blocked_ips": ["172.20.10.4"] }`
 

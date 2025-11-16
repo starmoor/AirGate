@@ -13,5 +13,7 @@
                 maxBytes:(uint64_t)maxBytes
                    error:(NSError **)error;
 - (NSDictionary *)stop;
+- (NSArray<NSDictionary *> *)listCaptureFiles;
+- (BOOL)deleteCaptureFile:(NSString *)path error:(NSError **)error;
 
 @end

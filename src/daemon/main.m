@@ -2,6 +2,8 @@
 #import <signal.h>
 #import "AGCapture.h"
 #import "AGConfig.h"
+#import "AGDnsSnooper.h"
+#import "AGFailoverWatcher.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGPaths.h"
@@ -33,11 +35,28 @@ int main(int argc, const char *argv[]) {
         AGHotspotController *hotspotController = [[AGHotspotController alloc] init];
         [hotspotController applyConfig:cfg];
 
+        AGFailoverWatcher *failoverWatcher = [[AGFailoverWatcher alloc] init];
+        [failoverWatcher applyConfig:cfg];
+
+        AGDnsSnooper *dnsSnooper = [[AGDnsSnooper alloc] init];
+
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
         gServer.pfEngine = pfEngine;
         gServer.capture = capture;
         gServer.hotspotController = hotspotController;
+        gServer.failoverWatcher = failoverWatcher;
+        gServer.dnsSnooper = dnsSnooper;
+
+        __weak AGRpcServer *weakServer = gServer;
+        failoverWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        dnsSnooper.onQuery = ^(NSDictionary *entry) {
+            [weakServer publishEvent:@"dns_snoop.query" data:entry];
+        };
+
+        signal(SIGPIPE, SIG_IGN);
 
         NSError *err = nil;
         if (![gServer startAtPath:AGSocketPath() error:&err]) {
@@ -50,6 +69,8 @@ int main(int argc, const char *argv[]) {
         dispatch_source_t termSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
+            [dnsSnooper stop];
+            [failoverWatcher stop];
             [capture stop];
             [hotspotController stop];
             [telemetry stop];

@@ -257,4 +257,41 @@ typedef struct {
     return st;
 }
 
+- (NSArray<NSDictionary *> *)listCaptureFiles {
+    NSString *dir = jbroot(@"/var/tmp");
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[];
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+
+    for (NSString *name in items) {
+        if (![name hasPrefix:@"airgate-"] || ![name hasSuffix:@".pcap"]) continue;
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attr = [fm attributesOfItemAtPath:full error:nil];
+        NSDate *mtime = attr[NSFileModificationDate];
+        [out addObject:@{
+            @"name": name,
+            @"path": full,
+            @"bytes": attr[NSFileSize] ?: @0,
+            @"mtime": @((long long)(mtime ? [mtime timeIntervalSince1970] : 0))
+        }];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    return out;
+}
+
+- (BOOL)deleteCaptureFile:(NSString *)path error:(NSError **)error {
+    NSString *dir = jbroot(@"/var/tmp");
+    NSString *name = [path lastPathComponent];
+    if (![path hasPrefix:dir] || ![name hasPrefix:@"airgate-"] || ![name hasSuffix:@".pcap"]) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateCapture" code:-32602
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Invalid capture file path" }];
+        }
+        return NO;
+    }
+    return [[NSFileManager defaultManager] removeItemAtPath:path error:error];
+}
+
 @end

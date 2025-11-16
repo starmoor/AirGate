@@ -154,6 +154,28 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [telSpec setProperty:@"telemetry.enabled" forKey:@"key"];
         [specs addObject:telSpec];
 
+        PSSpecifier *foSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"出口断网自动切换", @"Uplink Auto-Failover")
+                                                             target:self
+                                                                set:@selector(setValue:forSpecifier:)
+                                                                get:@selector(readValueForSpecifier:)
+                                                             detail:Nil
+                                                               cell:PSSwitchCell
+                                                               edit:Nil];
+        [foSpec setProperty:@"uplink.failover_enabled" forKey:@"key"];
+        [specs addObject:foSpec];
+
+        PSSpecifier *g4 = [PSSpecifier emptyGroupSpecifier];
+        [specs addObject:g4];
+        PSSpecifier *resetSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"恢复默认设置", @"Reset to Defaults")
+                                                                target:self
+                                                                   set:NULL
+                                                                   get:NULL
+                                                                detail:Nil
+                                                                  cell:PSButtonCell
+                                                                  edit:Nil];
+        resetSpec->action = @selector(confirmResetDefaults);
+        [specs addObject:resetSpec];
+
         _specifiers = specs;
     }
     return _specifiers;
@@ -176,6 +198,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) return self.config[@"hotspot"][@"keep_wifi_connected"] ?: @YES;
     if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) return self.config[@"hotspot"][@"auto_off_idle_sec"] ?: @0;
     if ([key isEqualToString:@"telemetry.enabled"]) return self.config[@"telemetry"][@"enabled"] ?: @NO;
+    if ([key isEqualToString:@"uplink.failover_enabled"]) return self.config[@"uplink"][@"failover_enabled"] ?: @NO;
     return nil;
 }
 
@@ -185,6 +208,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     if ([key isEqualToString:@"enabled"]) patch = @{ @"enabled": value };
     else if ([key isEqualToString:@"uplink.mode"]) patch = @{ @"uplink": @{ @"mode": value } };
     else if ([key isEqualToString:@"uplink.allow_offline_cellular"]) patch = @{ @"uplink": @{ @"allow_offline_cellular": value } };
+    else if ([key isEqualToString:@"uplink.failover_enabled"]) patch = @{ @"uplink": @{ @"failover_enabled": value } };
     else if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) patch = @{ @"hotspot": @{ @"keep_wifi_connected": value } };
     else if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) patch = @{ @"hotspot": @{ @"auto_off_idle_sec": value } };
     else if ([key isEqualToString:@"telemetry.enabled"]) patch = @{ @"telemetry": @{ @"enabled": value } };
@@ -193,6 +217,19 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         AGRpcCall(@"config.set", patch, nil);
         [self reloadRemoteState];
     }
+}
+
+- (void)confirmResetDefaults {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGStr(@"恢复默认设置", @"Reset to Defaults")
+                                                                message:AGStr(@"重置 AirGate 配置为默认值，清除 PF 规则并停止抓包/监听，将个人热点与网络恢复交由系统控制。",
+                                                                              @"Reset AirGate settings to defaults, clear PF rules, stop capture/snooping, and hand system networking back to iOS.")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:AGStr(@"确认重置", @"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        AGRpcCall(@"system.reset", @{}, nil);
+        [self reloadRemoteState];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGStr(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end

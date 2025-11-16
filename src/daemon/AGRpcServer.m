@@ -1,6 +1,8 @@
 #import "AGRpcServer.h"
 #import "AGCapture.h"
 #import "AGConfig.h"
+#import "AGDnsSnooper.h"
+#import "AGFailoverWatcher.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGNetTools.h"
@@ -8,6 +10,7 @@
 #import "AGPaths.h"
 #import "AGPfEngine.h"
 #import "AGTelemetry.h"
+#import <fcntl.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <sys/un.h>
@@ -19,6 +22,7 @@
     dispatch_queue_t _queue;
     NSString *_socketPath;
     time_t _startTime;
+    NSMutableArray<NSNumber *> *_subscribers;
 }
 
 - (instancetype)init {
@@ -27,6 +31,7 @@
         _listenFd = -1;
         _queue = dispatch_queue_create("com.starmoor.airgate.rpc", DISPATCH_QUEUE_SERIAL);
         _startTime = time(NULL);
+        _subscribers = [NSMutableArray array];
     }
     return self;
 }
@@ -85,6 +90,10 @@
         dispatch_source_cancel(_acceptSource);
         _acceptSource = nil;
     }
+    for (NSNumber *fdNum in _subscribers) {
+        close(fdNum.intValue);
+    }
+    [_subscribers removeAllObjects];
     if (_listenFd >= 0) {
         close(_listenFd);
         _listenFd = -1;
@@ -94,9 +103,44 @@
     }
 }
 
+- (void)publishEvent:(NSString *)type data:(NSDictionary *)data {
+    dispatch_async(_queue, ^{
+        if (self->_subscribers.count == 0) return;
+        NSDictionary *note = @{
+            @"jsonrpc": @"2.0",
+            @"method": @"event",
+            @"params": @{
+                @"type": type ?: @"unknown",
+                @"ts": @((long long)time(NULL)),
+                @"data": data ?: @{}
+            }
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:note options:0 error:nil];
+        if (!json) return;
+        NSMutableData *line = [json mutableCopy];
+        [line appendBytes:"\n" length:1];
+
+        NSMutableIndexSet *dead = [NSMutableIndexSet indexSet];
+        for (NSUInteger i = 0; i < self->_subscribers.count; i++) {
+            int fd = self->_subscribers[i].intValue;
+            ssize_t w = send(fd, line.bytes, line.length, MSG_DONTWAIT);
+            if (w <= 0) {
+                close(fd);
+                [dead addIndex:i];
+            }
+        }
+        if (dead.count > 0) {
+            [self->_subscribers removeObjectsAtIndexes:dead];
+        }
+    });
+}
+
 - (void)acceptClient {
     int clientFd = accept(_listenFd, NULL, NULL);
     if (clientFd < 0) return;
+
+    int nosig = 1;
+    setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 
     struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -112,8 +156,9 @@
         }
     }
 
+    BOOL keepOpen = NO;
     if (buf.length > 0) {
-        NSDictionary *resp = [self handleRequestData:buf];
+        NSDictionary *resp = [self handleRequestData:buf keepOpen:&keepOpen];
         NSData *outData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
         if (outData) {
             NSMutableData *line = [outData mutableCopy];
@@ -121,7 +166,17 @@
             (void)write(clientFd, line.bytes, line.length);
         }
     }
-    close(clientFd);
+    if (keepOpen) {
+        if (_subscribers.count >= 16) {
+            close(_subscribers[0].intValue);
+            [_subscribers removeObjectAtIndex:0];
+        }
+        int flags = fcntl(clientFd, F_GETFL, 0);
+        if (flags >= 0) fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+        [_subscribers addObject:@(clientFd)];
+    } else {
+        close(clientFd);
+    }
 }
 
 - (NSDictionary *)errorResponse:(id)reqId code:(NSInteger)code message:(NSString *)msg {
@@ -144,9 +199,11 @@
     [self.telemetry applyConfig:cfg];
     [self.pfEngine applyConfig:cfg error:nil];
     [self.hotspotController applyConfig:cfg];
+    [self.failoverWatcher applyConfig:cfg];
 }
 
-- (NSDictionary *)handleRequestData:(NSData *)data {
+- (NSDictionary *)handleRequestData:(NSData *)data keepOpen:(BOOL *)keepOpen {
+    if (keepOpen) *keepOpen = NO;
     NSError *err = nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
     if (![obj isKindOfClass:[NSDictionary class]]) {
@@ -160,13 +217,41 @@
         return [self errorResponse:reqId code:-32600 message:@"Missing method"];
     }
 
+    if ([method isEqualToString:@"events.subscribe"]) {
+        if (keepOpen) *keepOpen = YES;
+        return [self okResponse:reqId result:@{ @"subscribed": @YES }];
+    }
+
     if ([method isEqualToString:@"system.ping"]) {
         return [self okResponse:reqId result:@{
             @"pong": @YES,
             @"version": @AG_VERSION,
             @"platform": @"ios",
             @"pid": @(getpid()),
-            @"uptime_sec": @(time(NULL) - _startTime)
+            @"uptime_sec": @(time(NULL) - _startTime),
+            @"subscribers": @(_subscribers.count)
+        }];
+    }
+
+    if ([method isEqualToString:@"system.reset"]) {
+        // Reset AirGate-owned configuration to defaults and hand system-owned features back to iOS.
+        [self.capture stop];
+        [self.dnsSnooper stop];
+        [self.dnsSnooper clearLogs];
+        [self.failoverWatcher resetState];
+        [self.pfEngine clearAll];
+
+        NSDictionary *defaults = AGConfigDefault();
+        NSError *saveErr = nil;
+        if (!AGConfigSave(defaults, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to reset config"];
+        }
+        [self applyRuntimeConfig:defaults];
+        AGLog(@"System reset completed: AirGate defaults restored, PF/capture/snoop cleared");
+        [self publishEvent:@"system.reset" data:@{ @"config": defaults }];
+        return [self okResponse:reqId result:@{
+            @"reset": @YES,
+            @"config": defaults
         }];
     }
 
@@ -237,14 +322,22 @@
         NSDictionary *cfg = AGConfigLoad();
         NSMutableDictionary *st = [AGBuildGatewayStatus(cfg) mutableCopy];
         st[@"capture_active"] = @(self.capture.active);
+        st[@"dns_snoop_active"] = @(self.dnsSnooper.active);
         st[@"pf_available"] = @(self.pfEngine.available);
         st[@"blocked_count"] = @(self.pfEngine.activeBlockCount);
         st[@"redirect_count"] = @(self.pfEngine.activeRedirectCount);
+        st[@"dns_override_count"] = @(self.pfEngine.activeDnsOverrideCount);
+        st[@"port_forward_count"] = @(self.pfEngine.activePortForwardCount);
         st[@"hotspot_service_enabled"] = @([self.hotspotController hotspotServiceEnabled]);
         st[@"auto_off_idle_sec"] = @(self.hotspotController.autoOffIdleSec);
         st[@"hotspot_idle_sec"] = @(self.hotspotController.currentIdleSec);
+        st[@"failover"] = self.failoverWatcher ? [self.failoverWatcher status] : @{};
         st[@"traffic"] = [self.telemetry trafficSnapshot];
         return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"failover.status"]) {
+        return [self okResponse:reqId result:(self.failoverWatcher ? [self.failoverWatcher status] : @{})];
     }
 
     if ([method isEqualToString:@"hotspot.set"]) {
@@ -253,6 +346,7 @@
         if (![self.hotspotController setHotspotEnabled:en error:&hsErr]) {
             return [self errorResponse:reqId code:-32004 message:hsErr.localizedDescription ?: @"Failed to toggle hotspot"];
         }
+        [self publishEvent:@"hotspot.changed" data:@{ @"enabled": @(en) }];
         return [self okResponse:reqId result:@{ @"enabled": @(en) }];
     }
 
@@ -261,6 +355,7 @@
         if (![self.hotspotController disableHotspot:&hsErr]) {
             return [self errorResponse:reqId code:-32004 message:hsErr.localizedDescription ?: @"Failed to disable hotspot"];
         }
+        [self publishEvent:@"hotspot.changed" data:@{ @"enabled": @NO }];
         return [self okResponse:reqId result:@{ @"disabled": @YES }];
     }
 
@@ -271,6 +366,31 @@
             @"clients": clients,
             @"traffic": self.telemetry ? [self.telemetry trafficSnapshot] : @{}
         }];
+    }
+
+    if ([method isEqualToString:@"clients.rename"]) {
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? [params[@"mac"] lowercaseString] : @"";
+        NSString *alias = [params[@"alias"] isKindOfClass:[NSString class]]
+                          ? [params[@"alias"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                          : @"";
+        if (mac.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Missing client mac"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *aliases = [cur[@"clients"][@"aliases"] isKindOfClass:[NSDictionary class]]
+                                       ? [cur[@"clients"][@"aliases"] mutableCopy]
+                                       : [NSMutableDictionary dictionary];
+        if (alias.length > 0) aliases[mac] = alias;
+        else [aliases removeObjectForKey:mac];
+
+        NSMutableDictionary *updated = [cur mutableCopy];
+        updated[@"clients"] = @{ @"aliases": aliases };
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self publishEvent:@"clients.renamed" data:@{ @"mac": mac, @"alias": alias }];
+        return [self okResponse:reqId result:@{ @"mac": mac, @"alias": alias }];
     }
 
     if ([method isEqualToString:@"clients.block"] || [method isEqualToString:@"clients.unblock"]) {
@@ -289,6 +409,7 @@
             return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
         }
         [self.pfEngine applyConfig:updated error:nil];
+        [self publishEvent:method data:@{ @"ip": ip }];
         return [self okResponse:reqId result:@{ @"blocked_ips": set.array }];
     }
 
@@ -309,6 +430,7 @@
         if (!ok) {
             return [self errorResponse:reqId code:-32003 message:pfErr.localizedDescription ?: @"PF redirect failed"];
         }
+        [self publishEvent:@"redirect.changed" data:@{ @"enabled": @YES, @"active_rules": @(self.pfEngine.activeRedirectCount) }];
         return [self okResponse:reqId result:@{
             @"enabled": @YES,
             @"active_rules": @(self.pfEngine.activeRedirectCount),
@@ -321,11 +443,82 @@
         NSDictionary *updated = AGConfigMerge(cur, @{ @"redirect": @{ @"enabled": @NO, @"rules": @[] } });
         AGConfigSave(updated, nil);
         [self.pfEngine applyConfig:updated error:nil];
+        [self publishEvent:@"redirect.changed" data:@{ @"enabled": @NO, @"active_rules": @0 }];
         return [self okResponse:reqId result:@{ @"enabled": @NO, @"active_rules": @0 }];
+    }
+
+    if ([method isEqualToString:@"dns_override.set"]) {
+        NSString *server = [params[@"server"] isKindOfClass:[NSString class]] ? params[@"server"] : @"";
+        NSUInteger port = [params[@"port"] unsignedIntegerValue];
+        if (port == 0) port = 53;
+        if (server.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Missing DNS server IP"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"dns_override": @{ @"enabled": @YES, @"server": server, @"port": @(port) } });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:@"Failed to save config"];
+        }
+        NSError *pfErr = nil;
+        if (![self.pfEngine applyConfig:updated error:&pfErr]) {
+            return [self errorResponse:reqId code:-32003 message:pfErr.localizedDescription ?: @"PF DNS override failed"];
+        }
+        [self publishEvent:@"dns_override.changed" data:@{ @"enabled": @YES, @"server": server, @"port": @(port) }];
+        return [self okResponse:reqId result:@{ @"enabled": @YES, @"server": server, @"port": @(port), @"active_rules": @(self.pfEngine.activeDnsOverrideCount) }];
+    }
+
+    if ([method isEqualToString:@"dns_override.clear"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"dns_override": @{ @"enabled": @NO, @"server": @"", @"port": @53 } });
+        AGConfigSave(updated, nil);
+        [self.pfEngine applyConfig:updated error:nil];
+        [self publishEvent:@"dns_override.changed" data:@{ @"enabled": @NO }];
+        return [self okResponse:reqId result:@{ @"enabled": @NO, @"active_rules": @0 }];
+    }
+
+    if ([method isEqualToString:@"forward.set"]) {
+        NSArray *rules = [params[@"rules"] isKindOfClass:[NSArray class]] ? params[@"rules"] : @[params];
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *updated = [cur mutableCopy];
+        updated[@"port_forwards"] = rules;
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:@"Failed to save config"];
+        }
+        NSError *pfErr = nil;
+        if (![self.pfEngine applyConfig:updated error:&pfErr]) {
+            return [self errorResponse:reqId code:-32003 message:pfErr.localizedDescription ?: @"PF port forward failed"];
+        }
+        [self publishEvent:@"forward.changed" data:@{ @"active_rules": @(self.pfEngine.activePortForwardCount) }];
+        return [self okResponse:reqId result:@{ @"active_rules": @(self.pfEngine.activePortForwardCount), @"rules": rules }];
+    }
+
+    if ([method isEqualToString:@"forward.clear"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *updated = [cur mutableCopy];
+        updated[@"port_forwards"] = @[];
+        AGConfigSave(updated, nil);
+        [self.pfEngine applyConfig:updated error:nil];
+        [self publishEvent:@"forward.changed" data:@{ @"active_rules": @0 }];
+        return [self okResponse:reqId result:@{ @"active_rules": @0 }];
     }
 
     if ([method isEqualToString:@"capture.status"]) {
         return [self okResponse:reqId result:[self.capture status]];
+    }
+
+    if ([method isEqualToString:@"capture.files"]) {
+        return [self okResponse:reqId result:@{ @"files": [self.capture listCaptureFiles] }];
+    }
+
+    if ([method isEqualToString:@"capture.delete"]) {
+        NSString *path = [params[@"path"] isKindOfClass:[NSString class]] ? params[@"path"] : @"";
+        NSError *delErr = nil;
+        if (![self.capture deleteCaptureFile:path error:&delErr]) {
+            return [self errorResponse:reqId code:-32003 message:delErr.localizedDescription ?: @"Delete failed"];
+        }
+        return [self okResponse:reqId result:@{ @"deleted": path }];
     }
 
     if ([method isEqualToString:@"capture.start"]) {
@@ -337,11 +530,46 @@
         if (![self.capture startOnInterface:iface outputPath:outPath timeoutSec:timeoutSec maxBytes:maxBytes error:&capErr]) {
             return [self errorResponse:reqId code:-32003 message:capErr.localizedDescription ?: @"Capture failed"];
         }
-        return [self okResponse:reqId result:[self.capture status]];
+        NSDictionary *st = [self.capture status];
+        [self publishEvent:@"capture.started" data:st];
+        return [self okResponse:reqId result:st];
     }
 
     if ([method isEqualToString:@"capture.stop"]) {
-        return [self okResponse:reqId result:[self.capture stop]];
+        NSDictionary *st = [self.capture stop];
+        [self publishEvent:@"capture.stopped" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"dns_snoop.status"]) {
+        return [self okResponse:reqId result:[self.dnsSnooper status]];
+    }
+
+    if ([method isEqualToString:@"dns_snoop.start"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"bridge100";
+        NSUInteger timeoutSec = [params[@"timeout_sec"] unsignedIntegerValue];
+        NSError *sErr = nil;
+        if (![self.dnsSnooper startOnInterface:iface timeoutSec:timeoutSec error:&sErr]) {
+            return [self errorResponse:reqId code:-32003 message:sErr.localizedDescription ?: @"DNS snoop failed"];
+        }
+        NSDictionary *st = [self.dnsSnooper status];
+        [self publishEvent:@"dns_snoop.started" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"dns_snoop.stop"]) {
+        NSDictionary *st = [self.dnsSnooper stop];
+        [self publishEvent:@"dns_snoop.stopped" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"dns_snoop.logs"]) {
+        NSUInteger limit = [params[@"limit"] unsignedIntegerValue];
+        if (limit == 0) limit = 100;
+        return [self okResponse:reqId result:@{
+            @"status": [self.dnsSnooper status],
+            @"logs": [self.dnsSnooper recentLogs:limit]
+        }];
     }
 
     if ([method isEqualToString:@"config.get"]) {
@@ -358,6 +586,7 @@
         [self applyRuntimeConfig:updated];
         NSString *resolved = AGResolveUplinkInterface(updated) ?: @"";
         AGLog(@"Config updated via RPC (mode=%@, resolved=%@)", updated[@"uplink"][@"mode"], resolved);
+        [self publishEvent:@"config.changed" data:@{ @"resolved_uplink": resolved, @"mode": updated[@"uplink"][@"mode"] ?: @"" }];
         return [self okResponse:reqId result:@{
             @"config": updated,
             @"resolved_uplink": resolved

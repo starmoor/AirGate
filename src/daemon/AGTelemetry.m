@@ -325,11 +325,61 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
     return byIp;
 }
 
+static BOOL AGIsLocallyAdministeredMac(NSString *mac) {
+    if (mac.length < 2) return NO;
+    unsigned int firstByte = 0;
+    if (sscanf(mac.UTF8String, "%2x", &firstByte) != 1) return NO;
+    return (firstByte & 0x02) != 0;
+}
+
+static NSString *AGLookupMacVendor(NSString *mac) {
+    if (mac.length < 8) return @"";
+    if (AGIsLocallyAdministeredMac(mac)) return @"Private MAC";
+    NSString *oui = [[mac substringToIndex:8] lowercaseString];
+    static NSDictionary<NSString *, NSString *> *table = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        table = @{
+            // Apple
+            @"00:03:93": @"Apple", @"00:1c:b3": @"Apple", @"00:25:00": @"Apple",
+            @"04:0c:ce": @"Apple", @"10:dd:b1": @"Apple", @"14:10:9f": @"Apple",
+            @"28:cf:e9": @"Apple", @"3c:15:c2": @"Apple", @"40:a6:d9": @"Apple",
+            @"5c:f9:38": @"Apple", @"60:03:08": @"Apple", @"70:56:81": @"Apple",
+            @"78:31:c1": @"Apple", @"80:e6:50": @"Apple", @"8c:85:90": @"Apple",
+            @"98:01:a7": @"Apple", @"a4:83:e7": @"Apple", @"ac:bc:32": @"Apple",
+            @"b8:e8:56": @"Apple", @"c8:2a:14": @"Apple", @"d0:81:7a": @"Apple",
+            @"dc:a9:04": @"Apple", @"e0:ac:cb": @"Apple", @"f0:18:98": @"Apple",
+            // Xiaomi
+            @"0c:1d:af": @"Xiaomi", @"14:f6:5a": @"Xiaomi", @"28:6c:07": @"Xiaomi",
+            @"34:80:b3": @"Xiaomi", @"50:64:2b": @"Xiaomi", @"64:09:80": @"Xiaomi",
+            @"74:23:44": @"Xiaomi", @"78:11:dc": @"Xiaomi", @"8c:be:be": @"Xiaomi",
+            @"98:fa:e3": @"Xiaomi", @"c4:0b:cb": @"Xiaomi", @"f8:a4:5f": @"Xiaomi",
+            // Huawei
+            @"00:e0:fc": @"Huawei", @"24:09:95": @"Huawei", @"48:46:fb": @"Huawei",
+            @"70:8c:b6": @"Huawei", @"88:ce:fa": @"Huawei", @"c8:d1:5e": @"Huawei",
+            // Samsung
+            @"00:12:47": @"Samsung", @"34:23:ba": @"Samsung", @"50:01:bb": @"Samsung",
+            @"78:47:1d": @"Samsung", @"94:35:0a": @"Samsung", @"cc:07:ab": @"Samsung",
+            // Intel / PC
+            @"00:1b:21": @"Intel", @"3c:a9:f4": @"Intel", @"48:51:b7": @"Intel",
+            @"80:86:f2": @"Intel", @"a4:4c:c8": @"Dell", @"54:ee:75": @"Lenovo",
+            @"00:e0:4c": @"Realtek", @"52:54:00": @"QEMU/KVM",
+            // SBC / IoT / Console
+            @"b8:27:eb": @"Raspberry Pi", @"dc:a6:32": @"Raspberry Pi", @"e4:5f:01": @"Raspberry Pi",
+            @"24:0a:c4": @"Espressif", @"30:ae:a4": @"Espressif",
+            @"00:1d:bc": @"Nintendo", @"7c:bb:8a": @"Nintendo", @"00:24:8d": @"Sony"
+        };
+    });
+    return table[oui] ?: @"";
+}
+
 - (NSArray<NSDictionary *> *)clientsWithConfig:(NSDictionary *)config {
     NSArray<NSDictionary *> *arpClients = AGListBridgeClients();
     NSDictionary<NSString *, NSDictionary *> *leases = [AGTelemetry parseDhcpLeases];
     NSArray<NSString *> *blocked = config[@"firewall"][@"blocked_ips"] ?: @[];
     NSSet<NSString *> *blockedSet = [NSSet setWithArray:blocked];
+    NSDictionary *aliases = [config[@"clients"][@"aliases"] isKindOfClass:[NSDictionary class]]
+                            ? config[@"clients"][@"aliases"] : @{};
 
     __block NSDictionary<NSString *, NSDictionary *> *statsCopy = nil;
     dispatch_sync(_queue, ^{
@@ -349,8 +399,10 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
     NSMutableArray<NSDictionary *> *out = [NSMutableArray arrayWithCapacity:arpClients.count];
     for (NSDictionary *c in arpClients) {
         NSString *ip = c[@"ip"] ?: @"";
+        NSString *mac = [c[@"mac"] lowercaseString] ?: @"";
         NSDictionary *lease = leases[ip];
         NSString *hostname = lease[@"name"] ?: @"";
+        NSString *alias = [aliases[mac] isKindOfClass:[NSString class]] ? aliases[mac] : @"";
         NSString *leaseHex = lease[@"lease"] ?: @"";
         unsigned long long leaseEpoch = 0;
         if ([leaseHex hasPrefix:@"0x"]) {
@@ -359,8 +411,11 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
         NSDictionary *st = statsCopy[ip];
         [out addObject:@{
             @"ip": ip,
-            @"mac": c[@"mac"] ?: @"",
+            @"mac": mac,
             @"hostname": hostname,
+            @"alias": alias,
+            @"vendor": AGLookupMacVendor(mac),
+            @"locally_administered": @(AGIsLocallyAdministeredMac(mac)),
             @"interface": c[@"interface"] ?: @"bridge100",
             @"blocked": @([blockedSet containsObject:ip]),
             @"lease_expiry": @(leaseEpoch),
