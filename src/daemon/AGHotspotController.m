@@ -3,6 +3,22 @@
 #import "AGNetworkMonitor.h"
 #import <dlfcn.h>
 #import <net/if.h>
+#import <sys/ioctl.h>
+#import <sys/socket.h>
+#import <unistd.h>
+
+static BOOL AGIsInterfaceUpRunning(const char *ifname) {
+    if (!ifname || !ifname[0]) return NO;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return NO;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
+    BOOL ok = (ioctl(s, SIOCGIFFLAGS, &ifr) == 0)
+              && ((ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+    close(s);
+    return ok;
+}
 
 typedef void *(*ag_netrb_create_fn)(dispatch_queue_t queue, id options, void *callback);
 typedef BOOL (*ag_netrb_set_state_fn)(void *client, uint32_t state);
@@ -267,16 +283,8 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
                 self->_fnDestroy(client);
             }
         }
-        BOOL wifiMisOn = NO;
-        if (self->_fnWifiCreate && (self->_fnWifiGetMisDisc || self->_fnWifiGetMis)) {
-            CFTypeRef mgr = self->_fnWifiCreate(kCFAllocatorDefault, 0);
-            if (mgr) {
-                if (self->_fnWifiGetMisDisc) wifiMisOn = self->_fnWifiGetMisDisc(mgr);
-                else if (self->_fnWifiGetMis) wifiMisOn = self->_fnWifiGetMis(mgr);
-                CFRelease(mgr);
-            }
-        }
-        enabled = netrbOn && (wifiMisOn || if_nametoindex("bridge100") != 0 || if_nametoindex("ap1") != 0);
+        BOOL ifaceUp = AGIsInterfaceUpRunning("bridge100") || AGIsInterfaceUpRunning("ap1");
+        enabled = netrbOn && ifaceUp;
     });
     return enabled;
 }
