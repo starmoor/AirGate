@@ -22,6 +22,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
     NSArray<NSDictionary *> *_clients;
     NSDictionary *_capture;
     NSTimer *_refreshTimer;
+    NSNumber *_pendingHotspotTarget;
+    CFAbsoluteTime _pendingHotspotUntil;
 
     // Surge-style header card views
     UIView *_heroCard;
@@ -322,7 +324,17 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         } else if (indexPath.row == 1) {
             cell.textLabel.text = AGL(@"个人热点", @"Personal Hotspot");
             UISwitch *sw = [[UISwitch alloc] init];
-            sw.on = [_status[@"hotspot_service_enabled"] boolValue] || hotspotActive;
+            BOOL actualOn = [_status[@"hotspot_service_enabled"] boolValue] || hotspotActive;
+            if (_pendingHotspotTarget != nil) {
+                if (actualOn == _pendingHotspotTarget.boolValue || CFAbsoluteTimeGetCurrent() > _pendingHotspotUntil) {
+                    _pendingHotspotTarget = nil;
+                    sw.on = actualOn;
+                } else {
+                    sw.on = _pendingHotspotTarget.boolValue;
+                }
+            } else {
+                sw.on = actualOn;
+            }
             [sw addTarget:self action:@selector(toggleHotspot:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = sw;
         } else if (indexPath.row == 2) {
@@ -498,9 +510,13 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
 
 - (void)toggleHotspot:(UISwitch *)sw {
     BOOL target = sw.on;
+    _pendingHotspotTarget = @(target);
+    _pendingHotspotUntil = CFAbsoluteTimeGetCurrent() + 3.5;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         AGRpcCall(@"hotspot.set", @{ @"enabled": @(target) }, nil);
-        [self refreshData];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self refreshData];
+        });
     });
 }
 
