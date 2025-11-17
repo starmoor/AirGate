@@ -1,8 +1,10 @@
 #import "AGRpcServer.h"
+#import "AGBridgeManager.h"
 #import "AGCapture.h"
 #import "AGConfig.h"
 #import "AGDnsSnooper.h"
 #import "AGFailoverWatcher.h"
+#import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGNetTools.h"
@@ -200,6 +202,7 @@
     [self.pfEngine applyConfig:cfg error:nil];
     [self.hotspotController applyConfig:cfg];
     [self.failoverWatcher applyConfig:cfg];
+    [self.gatewayTuning applyConfig:cfg error:nil];
 }
 
 - (NSDictionary *)handleRequestData:(NSData *)data keepOpen:(BOOL *)keepOpen {
@@ -240,6 +243,8 @@
         [self.dnsSnooper stop];
         [self.dnsSnooper clearLogs];
         [self.failoverWatcher resetState];
+        [self.gatewayTuning restoreDefaults];
+        [self.bridgeManager detachTrackedMembers];
         [self.pfEngine clearAll];
         if ([prevCfg[@"hotspot"][@"band"] isEqualToString:@"2.4ghz"]) {
             [self.hotspotController setSoftAPBand:@"5ghz" error:nil];
@@ -320,6 +325,51 @@
     if ([method isEqualToString:@"network.neighbors"]) {
         NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
         return [self okResponse:reqId result:@{ @"neighbors": AGListNeighbors(iface) }];
+    }
+
+    if ([method isEqualToString:@"network.ndp"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSArray *list = self.bridgeManager ? [self.bridgeManager listIPv6NeighborsForInterface:iface] : @[];
+        return [self okResponse:reqId result:@{ @"neighbors": list }];
+    }
+
+    if ([method isEqualToString:@"bridge.info"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSDictionary *info = self.bridgeManager ? [self.bridgeManager bridgeInfoWithConfig:cfg] : @{ @"active": @NO };
+        return [self okResponse:reqId result:info];
+    }
+
+    if ([method isEqualToString:@"bridge.attach_usb"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        BOOL attach = params[@"attached"] ? [params[@"attached"] boolValue] : YES;
+        NSError *bErr = nil;
+        if (![self.bridgeManager setBridgeMember:iface attached:attach error:&bErr]) {
+            return [self errorResponse:reqId code:-32004 message:bErr.localizedDescription ?: @"Bridge member update failed"];
+        }
+        [self publishEvent:@"bridge.member_changed" data:@{ @"interface": iface, @"attached": @(attach) }];
+        return [self okResponse:reqId result:[self.bridgeManager bridgeInfoWithConfig:AGConfigLoad()]];
+    }
+
+    if ([method isEqualToString:@"gateway.tuning"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSDictionary *snap = self.gatewayTuning ? [self.gatewayTuning snapshotWithConfig:cfg] : @{};
+        return [self okResponse:reqId result:snap];
+    }
+
+    if ([method isEqualToString:@"gateway.set_tuning"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"gateway": params });
+        NSError *tuneErr = nil;
+        if (self.gatewayTuning && ![self.gatewayTuning applyConfig:updated error:&tuneErr]) {
+            return [self errorResponse:reqId code:-32004 message:tuneErr.localizedDescription ?: @"Failed to apply gateway tuning"];
+        }
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        NSDictionary *snap = self.gatewayTuning ? [self.gatewayTuning snapshotWithConfig:updated] : @{};
+        [self publishEvent:@"gateway.tuning_changed" data:snap[@"current"] ?: @{}];
+        return [self okResponse:reqId result:snap];
     }
 
     if ([method isEqualToString:@"gateway.status"]) {

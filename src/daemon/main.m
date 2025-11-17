@@ -1,9 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <signal.h>
+#import "AGBridgeManager.h"
 #import "AGCapture.h"
 #import "AGConfig.h"
 #import "AGDnsSnooper.h"
 #import "AGFailoverWatcher.h"
+#import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGPaths.h"
@@ -40,6 +42,11 @@ int main(int argc, const char *argv[]) {
 
         AGDnsSnooper *dnsSnooper = [[AGDnsSnooper alloc] init];
 
+        AGGatewayTuning *gatewayTuning = [[AGGatewayTuning alloc] init];
+        [gatewayTuning applyConfig:cfg error:nil];
+
+        AGBridgeManager *bridgeManager = [[AGBridgeManager alloc] init];
+
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
         gServer.pfEngine = pfEngine;
@@ -47,6 +54,8 @@ int main(int argc, const char *argv[]) {
         gServer.hotspotController = hotspotController;
         gServer.failoverWatcher = failoverWatcher;
         gServer.dnsSnooper = dnsSnooper;
+        gServer.gatewayTuning = gatewayTuning;
+        gServer.bridgeManager = bridgeManager;
 
         __weak AGRpcServer *weakServer = gServer;
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
@@ -77,6 +86,8 @@ int main(int argc, const char *argv[]) {
             [capture stop];
             [hotspotController stop];
             [telemetry stop];
+            [gatewayTuning restoreDefaults];
+            [bridgeManager detachTrackedMembers];
             [pfEngine clearAll];
             [gServer stop];
             exit(0);

@@ -3,6 +3,7 @@
 #import "AGAdapterDetailController.h"
 #import "AGAdapterHelper.h"
 #import "AGDebugCenterController.h"
+#import "AGGatewayTuningController.h"
 #import "AGHotspotWirelessController.h"
 #import "AGNetToolsController.h"
 #import "AGRpcClient.h"
@@ -297,7 +298,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
         case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
-        case AGSectionOptions:  return 7;
+        case AGSectionOptions:  return 8;
         case AGSectionReset:    return 1;
         default: return 0;
     }
@@ -486,6 +487,12 @@ typedef NS_ENUM(NSInteger, AGSection) {
     } else if (indexPath.row == 5) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = AGL(@"内核网关调优", @"Kernel Gateway Tuning");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.detailTextLabel.text = @"TTL / MSS / ECN / TFO";
+    } else if (indexPath.row == 6) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.textLabel.text = AGL(@"流量调试与抓包", @"Traffic & Capture");
         cell.textLabel.textColor = [UIColor systemBlueColor];
         NSInteger activeMods = ([_status[@"redirect_count"] integerValue] > 0 ? 1 : 0)
@@ -571,9 +578,12 @@ typedef NS_ENUM(NSInteger, AGSection) {
         AGActiveConnectionsController *vc = [[AGActiveConnectionsController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 5) {
-        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        AGGatewayTuningController *vc = [[AGGatewayTuningController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 6) {
+        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 7) {
         AGNetToolsController *vc = [[AGNetToolsController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionReset) {

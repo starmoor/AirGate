@@ -50,6 +50,15 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
   "clients": {
     "aliases": {}
   },
+  "gateway": {
+    "ip_ttl": 0,
+    "bridge_mss_reduce": -1,
+    "tcp_ecn_out": -1,
+    "tcp_ecn_in": -1,
+    "tcp_fastopen": -1,
+    "tcp_autorcvbufmax": 0,
+    "tcp_autosndbufmax": 0
+  },
   "capture": {
     "enabled": false
   }
@@ -160,8 +169,14 @@ Interface-bound TCP reachability & RTT probe (`IP_BOUND_IF`).
 ### `network.set_mtu` / `network.link_set`
 Adjust interface MTU (`SIOCSIFMTU`) or bring an interface up/down (`SIOCSIFFLAGS`).
 
-### `network.routes` / `network.route_get` / `network.dns` / `network.dns_flush` / `network.neighbors`
-Classic `iproute2` / `ipconfig` diagnostics: IPv4 routing table, longest-prefix route lookup, active system resolvers (`<resolv.h>`), `mDNSResponder` cache flush, and ARP neighbor table.
+### `network.routes` / `network.route_get` / `network.dns` / `network.dns_flush` / `network.neighbors` / `network.ndp`
+Classic `iproute2` / `ipconfig` diagnostics: IPv4 routing table, longest-prefix route lookup, active system resolvers (`<resolv.h>`), `mDNSResponder` cache flush, ARP neighbor table, and IPv6 NDP neighbor cache (`network.ndp`).
+
+### `bridge.info` / `bridge.attach_usb`
+Inspect `bridge100` L2 configuration, member ports, L2 MAC learning table (cross-referenced with ARP/NDP/aliases), and IPv6 neighbors; attach or detach a secondary USB Ethernet interface as an L2 passthrough member (`{ "interface": "en2", "attached": true }`).
+
+### `gateway.tuning` / `gateway.set_tuning`
+Read and tune XNU kernel TCP/IP & bridge parameters (`ip_ttl`, `bridge_mss_reduce`, `tcp_ecn_out`, `tcp_ecn_in`, `tcp_fastopen`, `tcp_autorcvbufmax`, `tcp_autosndbufmax`) plus live read-only XNU stack telemetry (`ip_forwarding`, `ip6_forwarding`, CUBIC/NewReno socket counts, LEDBAT++/rLEDBAT, `maxsockbuf`). Initial system values are captured at daemon startup and restored on `system.reset`.
 
 ### `dns_override.set` / `dns_override.clear`
 Transparently redirect UDP/TCP 53 on `bridge100` to a target DNS server (`{ "server": "223.5.5.5", "port": 53 }`).

@@ -14,6 +14,9 @@ static void AGPrintUsage(void) {
            "  dns-hijack set <server> [port] | clear\n"
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
            "  neigh      list [if]\n"
+           "  ndp        list [if]\n"
+           "  bridge     show | add <if> | del <if>\n"
+           "  tuning     show | set <key> <val> | reset\n"
            "  probe      <if> [host] [port] | --all [host] [port]\n"
            "  states     [--iface <if>] [--proto <tcp|udp>] [--ip <ip>] [--nat] [--limit N]\n"
            "  hotspot    on | off | info | password [new] | band <2.4ghz|5ghz> | max-hosts <N> | auto-off <sec>\n"
@@ -239,6 +242,48 @@ int main(int argc, const char *argv[]) {
                 if (args.count >= 3) params = @{ @"interface": args[2] };
             } else if (sub.length > 0) {
                 params = @{ @"interface": sub };
+            }
+        } else if ([cmd isEqualToString:@"ndp"]) {
+            method = @"network.ndp";
+            viewMode = @"ndp.list";
+            if ([sub isEqualToString:@"list"]) {
+                if (args.count >= 3) params = @{ @"interface": args[2] };
+            } else if (sub.length > 0) {
+                params = @{ @"interface": sub };
+            }
+        } else if ([cmd isEqualToString:@"bridge"]) {
+            if (args.count == 1 || [sub isEqualToString:@"show"]) {
+                method = @"bridge.info";
+                viewMode = @"bridge.info";
+            } else if (([sub isEqualToString:@"add"] || [sub isEqualToString:@"attach"]) && args.count >= 3) {
+                method = @"bridge.attach_usb";
+                viewMode = @"bridge.info";
+                params = @{ @"interface": args[2], @"attached": @YES };
+            } else if (([sub isEqualToString:@"del"] || [sub isEqualToString:@"detach"]) && args.count >= 3) {
+                method = @"bridge.attach_usb";
+                viewMode = @"bridge.info";
+                params = @{ @"interface": args[2], @"attached": @NO };
+            }
+        } else if ([cmd isEqualToString:@"tuning"] || [cmd isEqualToString:@"gateway"]) {
+            if (args.count == 1 || [sub isEqualToString:@"show"]) {
+                method = @"gateway.tuning";
+                viewMode = @"gateway.tuning";
+            } else if ([sub isEqualToString:@"set"] && args.count >= 4) {
+                method = @"gateway.set_tuning";
+                viewMode = @"gateway.tuning";
+                params = @{ args[2]: @(args[3].integerValue) };
+            } else if ([sub isEqualToString:@"reset"]) {
+                method = @"gateway.set_tuning";
+                viewMode = @"gateway.tuning";
+                params = @{
+                    @"ip_ttl": @0,
+                    @"bridge_mss_reduce": @(-1),
+                    @"tcp_ecn_out": @(-1),
+                    @"tcp_ecn_in": @(-1),
+                    @"tcp_fastopen": @(-1),
+                    @"tcp_autorcvbufmax": @0,
+                    @"tcp_autosndbufmax": @0
+                };
             }
         } else if ([cmd isEqualToString:@"probe"] && args.count >= 2) {
             if ([sub isEqualToString:@"--all"] || [sub isEqualToString:@"all"]) {
@@ -507,6 +552,84 @@ int main(int argc, const char *argv[]) {
                            [n[@"permanent"] boolValue] ? "PERM" : "DYNAMIC");
                 }
             }
+        } else if ([viewMode isEqualToString:@"ndp.list"]) {
+            NSArray *nb = res[@"neighbors"];
+            if (nb.count == 0) {
+                printf("No IPv6 neighbor entries\n");
+            } else {
+                printf("%-40s %-18s %-10s %-10s %s\n", "IPV6", "MAC", "IFACE", "EXPIRE", "STATE");
+                for (NSDictionary *n in nb) {
+                    printf("%-40s %-18s %-10s %-10s %s\n",
+                           [n[@"ipv6"] UTF8String],
+                           [n[@"mac"] length] ? [n[@"mac"] UTF8String] : "(incomplete)",
+                           [n[@"interface"] UTF8String],
+                           [n[@"expire"] UTF8String],
+                           [n[@"state"] UTF8String]);
+                }
+            }
+        } else if ([viewMode isEqualToString:@"bridge.info"]) {
+            if (![res[@"active"] boolValue]) {
+                printf("bridge100: inactive\n");
+            } else {
+                printf("bridge100: UP  mtu=%ld  mac=%s  ipv4=%s\n",
+                       (long)[res[@"mtu"] integerValue],
+                       [res[@"mac"] UTF8String],
+                       [res[@"ipv4"] UTF8String]);
+                if ([res[@"ipv6"] length]) {
+                    printf("           ipv6=%s\n", [res[@"ipv6"] UTF8String]);
+                }
+                printf("           maxaddr=%ld  timeout=%lds  routermode4=%s  routermode6=%s\n",
+                       (long)[res[@"maxaddr"] integerValue],
+                       (long)[res[@"timeout"] integerValue],
+                       [res[@"routermode4"] boolValue] ? "on" : "off",
+                       [res[@"routermode6"] boolValue] ? "on" : "off");
+                NSArray *members = res[@"members"];
+                printf("Members (%lu):", (unsigned long)members.count);
+                for (NSDictionary *m in members) {
+                    printf(" %s%s", [m[@"name"] UTF8String], [m[@"managed"] boolValue] ? "(usb)" : "");
+                }
+                printf("\n");
+                NSArray *macs = res[@"mac_table"];
+                if (macs.count > 0) {
+                    printf("\nL2 MAC Table (%lu):\n", (unsigned long)macs.count);
+                    printf("%-18s %-6s %-6s %-16s %s\n", "MAC", "PORT", "AGE", "IPV4", "IPV6 / ALIAS");
+                    for (NSDictionary *m in macs) {
+                        NSString *extra = [m[@"alias"] length] ? m[@"alias"] : ([m[@"ipv6"] length] ? m[@"ipv6"] : @"-");
+                        printf("%-18s %-6s %-6ld %-16s %s\n",
+                               [m[@"mac"] UTF8String],
+                               [m[@"port"] UTF8String],
+                               (long)[m[@"age"] integerValue],
+                               [m[@"ipv4"] length] ? [m[@"ipv4"] UTF8String] : "-",
+                               extra.UTF8String);
+                    }
+                }
+            }
+        } else if ([viewMode isEqualToString:@"gateway.tuning"]) {
+            NSDictionary *cur = res[@"current"];
+            NSDictionary *def = res[@"defaults"];
+            NSDictionary *st = res[@"stack_stats"];
+            printf("XNU Kernel Gateway Tuning:\n");
+            printf("  ip_ttl:             %ld  (default %ld)\n", (long)[cur[@"ip_ttl"] integerValue], (long)[def[@"ip_ttl"] integerValue]);
+            printf("  bridge_mss_reduce:  %ld  (default %ld)\n", (long)[cur[@"bridge_mss_reduce"] integerValue], (long)[def[@"bridge_mss_reduce"] integerValue]);
+            printf("  tcp_ecn_out:        %ld  (default %ld)\n", (long)[cur[@"tcp_ecn_out"] integerValue], (long)[def[@"tcp_ecn_out"] integerValue]);
+            printf("  tcp_ecn_in:         %ld  (default %ld)\n", (long)[cur[@"tcp_ecn_in"] integerValue], (long)[def[@"tcp_ecn_in"] integerValue]);
+            printf("  tcp_fastopen:       %ld  (default %ld)\n", (long)[cur[@"tcp_fastopen"] integerValue], (long)[def[@"tcp_fastopen"] integerValue]);
+            printf("  tcp_autorcvbufmax:  %s  (default %s)\n",
+                   [AGFormatBytes([cur[@"tcp_autorcvbufmax"] unsignedLongLongValue]) UTF8String],
+                   [AGFormatBytes([def[@"tcp_autorcvbufmax"] unsignedLongLongValue]) UTF8String]);
+            printf("  tcp_autosndbufmax:  %s  (default %s)\n",
+                   [AGFormatBytes([cur[@"tcp_autosndbufmax"] unsignedLongLongValue]) UTF8String],
+                   [AGFormatBytes([def[@"tcp_autosndbufmax"] unsignedLongLongValue]) UTF8String]);
+            printf("XNU Stack Stats:\n");
+            printf("  forwarding:         ipv4=%s  ipv6=%s\n",
+                   [st[@"ip_forwarding"] boolValue] ? "on" : "off",
+                   [st[@"ip6_forwarding"] boolValue] ? "on" : "off");
+            printf("  tcp_sockets:        cubic=%ld  newreno=%ld  ledbat++=%s  rledbat=%s\n",
+                   (long)[st[@"tcp_cubic_sockets"] integerValue],
+                   (long)[st[@"tcp_newreno_sockets"] integerValue],
+                   [st[@"tcp_ledbat_plus_plus"] boolValue] ? "on" : "off",
+                   [st[@"tcp_rledbat"] boolValue] ? "on" : "off");
+            printf("  maxsockbuf:         %s\n", [AGFormatBytes([st[@"maxsockbuf"] unsignedLongLongValue]) UTF8String]);
         } else if ([viewMode isEqualToString:@"probe.all"]) {
             printf("%-10s %-8s %-10s %s\n", "IFACE", "STATUS", "RTT", "DETAIL");
             for (NSDictionary *p in res[@"results"]) {

@@ -8,6 +8,8 @@
 @class AGHotspotController;
 @class AGFailoverWatcher;
 @class AGDnsSnooper;
+@class AGGatewayTuning;
+@class AGBridgeManager;
 
 @interface AGRpcServer : NSObject
 
@@ -17,6 +19,8 @@
 @property (nonatomic, strong) AGHotspotController *hotspotController;
 @property (nonatomic, strong) AGFailoverWatcher *failoverWatcher;
 @property (nonatomic, strong) AGDnsSnooper *dnsSnooper;
+@property (nonatomic, strong) AGGatewayTuning *gatewayTuning;
+@property (nonatomic, strong) AGBridgeManager *bridgeManager;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
 - (void)publishEvent:(NSString *)type data:(NSDictionary *)data;

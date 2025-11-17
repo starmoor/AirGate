@@ -6,6 +6,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     AGAdapterDetailSectionInfo = 0,
     AGAdapterDetailSectionAddressing,
     AGAdapterDetailSectionTraffic,
+    AGAdapterDetailSectionBridge,
+    AGAdapterDetailSectionNDP,
     AGAdapterDetailSectionActions,
     AGAdapterDetailSectionCount
 };
@@ -15,6 +17,9 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     NSString *_resolvedUplink;
     BOOL _hotspotActive;
     void (^_onModified)(void);
+    NSDictionary *_bridgeInfo;
+    NSArray<NSDictionary *> *_ndpNeighbors;
+    BOOL _isBridgeMember;
 }
 
 - (instancetype)initWithAdapter:(NSDictionary *)adapter
@@ -32,6 +37,57 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     return self;
 }
 
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self loadExtraInfo];
+}
+
+- (void)loadExtraInfo {
+    NSString *name = _adapter[@"name"] ?: @"";
+    NSString *kind = _adapter[@"kind"] ?: @"";
+    BOOL isBridge = [name isEqualToString:@"bridge100"];
+    BOOL isUsb = [kind isEqualToString:@"usb"];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *bInfo = nil;
+        NSArray *ndp = nil;
+        BOOL member = NO;
+
+        if (isBridge || isUsb) {
+            bInfo = AGRpcCall(@"bridge.info", @{}, nil)[@"result"];
+            if (isUsb) {
+                for (NSDictionary *m in bInfo[@"members"]) {
+                    if ([m[@"name"] isEqualToString:name]) {
+                        member = YES;
+                        break;
+                    }
+                }
+            }
+            if (isBridge) {
+                ndp = bInfo[@"ipv6_neighbors"];
+            }
+        }
+        if (!isBridge && name.length > 0) {
+            ndp = AGRpcCall(@"network.ndp", @{ @"interface": name }, nil)[@"result"][@"neighbors"];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_bridgeInfo = bInfo;
+            self->_ndpNeighbors = [ndp isKindOfClass:[NSArray class]] ? ndp : @[];
+            self->_isBridgeMember = member;
+            [self.tableView reloadData];
+        });
+    });
+}
+
+- (BOOL)isBridgeInterface {
+    return [_adapter[@"name"] isEqualToString:@"bridge100"];
+}
+
+- (BOOL)isUsbInterface {
+    return [_adapter[@"kind"] isEqualToString:@"usb"];
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return AGAdapterDetailSectionCount;
 }
@@ -41,6 +97,15 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionInfo:       return AGL(@"适配器状态", @"Adapter Status");
         case AGAdapterDetailSectionAddressing: return AGL(@"网络地址", @"Addressing");
         case AGAdapterDetailSectionTraffic:    return AGL(@"流量与包统计", @"Interface Counters");
+        case AGAdapterDetailSectionBridge: {
+            if (![self isBridgeInterface]) return nil;
+            NSArray *macs = _bridgeInfo[@"mac_table"];
+            return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"L2 网桥与 MAC 表", @"L2 Bridge & MAC Table"), (unsigned long)macs.count];
+        }
+        case AGAdapterDetailSectionNDP: {
+            if (_ndpNeighbors.count == 0) return nil;
+            return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"IPv6 邻居 (NDP)", @"IPv6 Neighbors (NDP)"), (unsigned long)_ndpNeighbors.count];
+        }
         case AGAdapterDetailSectionActions:    return AGL(@"操作与诊断", @"Actions & Diagnostics");
         default: return nil;
     }
@@ -62,7 +127,18 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionAddressing: return 3;
         case AGAdapterDetailSectionTraffic:    return 3;
-        case AGAdapterDetailSectionActions:    return AGCanBeUplinkAdapter(_adapter) ? 6 : 5;
+        case AGAdapterDetailSectionBridge: {
+            if (![self isBridgeInterface] || ![_bridgeInfo[@"active"] boolValue]) return 0;
+            NSArray *macs = _bridgeInfo[@"mac_table"];
+            return 2 + (NSInteger)macs.count;
+        }
+        case AGAdapterDetailSectionNDP:
+            return (NSInteger)MIN(_ndpNeighbors.count, (NSUInteger)20);
+        case AGAdapterDetailSectionActions: {
+            NSInteger base = AGCanBeUplinkAdapter(_adapter) ? 6 : 5;
+            if ([self isUsbInterface]) base += 1;
+            return base;
+        }
         default: return 0;
     }
 }
@@ -147,6 +223,51 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         return cell;
     }
 
+    if (indexPath.section == AGAdapterDetailSectionBridge) {
+        if (indexPath.row == 0) {
+            cell.textLabel.text = AGL(@"成员端口", @"Member Ports");
+            NSMutableArray *names = [NSMutableArray array];
+            for (NSDictionary *m in _bridgeInfo[@"members"]) {
+                [names addObject:m[@"name"] ?: @""];
+            }
+            cell.detailTextLabel.text = names.count ? [names componentsJoinedByString:@", "] : @"-";
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"路由模式 / 缓存上限", @"Router Mode / MaxAddr");
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"v4:%@ v6:%@ · %@",
+                                         [_bridgeInfo[@"routermode4"] boolValue] ? @"ON" : @"OFF",
+                                         [_bridgeInfo[@"routermode6"] boolValue] ? @"ON" : @"OFF",
+                                         _bridgeInfo[@"maxaddr"] ?: @0];
+            return cell;
+        }
+        NSArray *macs = _bridgeInfo[@"mac_table"];
+        NSDictionary *entry = macs[indexPath.row - 2];
+        UITableViewCell *subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        subCell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        NSString *label = [entry[@"alias"] length] ? entry[@"alias"]
+                        : ([entry[@"ipv4"] length] ? entry[@"ipv4"] : entry[@"mac"]);
+        subCell.textLabel.text = [NSString stringWithFormat:@"%@  (%@)", label, entry[@"port"] ?: @""];
+        NSString *v6 = [entry[@"ipv6"] length] ? [NSString stringWithFormat:@" · %@", entry[@"ipv6"]] : @"";
+        subCell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · age %@s%@",
+                                        entry[@"mac"] ?: @"", entry[@"age"] ?: @0, v6];
+        subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        return subCell;
+    }
+
+    if (indexPath.section == AGAdapterDetailSectionNDP) {
+        NSDictionary *n = _ndpNeighbors[indexPath.row];
+        UITableViewCell *subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        subCell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        subCell.textLabel.text = n[@"ipv6"] ?: @"";
+        subCell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        NSString *m = [n[@"mac"] length] ? n[@"mac"] : @"(incomplete)";
+        subCell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ %@",
+                                        m, n[@"expire"] ?: @"", n[@"state"] ?: @""];
+        subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        return subCell;
+    }
+
     // Actions
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     BOOL canUplink = AGCanBeUplinkAdapter(_adapter);
@@ -173,6 +294,11 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     } else if (actionIdx == 3) {
         cell.textLabel.text = up ? AGL(@"停用此网卡 (link down)", @"Disable Interface (link down)") : AGL(@"启用此网卡 (link up)", @"Enable Interface (link up)");
         cell.textLabel.textColor = up ? [UIColor systemRedColor] : [UIColor systemGreenColor];
+    } else if ([self isUsbInterface] && actionIdx == 4) {
+        cell.textLabel.text = _isBridgeMember
+            ? AGL(@"移出 bridge100 网桥 (停止 L2 透传)", @"Detach from bridge100 (Stop L2 Bridge)")
+            : AGL(@"加入 bridge100 网桥 (L2 透传)", @"Attach to bridge100 (L2 Bridge)");
+        cell.textLabel.textColor = _isBridgeMember ? [UIColor systemOrangeColor] : [UIColor systemBlueColor];
     } else {
         cell.textLabel.text = AGL(@"复制完整诊断信息", @"Copy Diagnostics");
         cell.textLabel.textColor = [UIColor systemBlueColor];
@@ -192,6 +318,19 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         if (val.length > 0) {
             [UIPasteboard generalPasteboard].string = val;
         }
+        return;
+    }
+
+    if (indexPath.section == AGAdapterDetailSectionBridge && indexPath.row >= 2) {
+        NSArray *macs = _bridgeInfo[@"mac_table"];
+        NSDictionary *entry = macs[indexPath.row - 2];
+        if ([entry[@"mac"] length]) [UIPasteboard generalPasteboard].string = entry[@"mac"];
+        return;
+    }
+
+    if (indexPath.section == AGAdapterDetailSectionNDP) {
+        NSDictionary *n = _ndpNeighbors[indexPath.row];
+        if ([n[@"ipv6"] length]) [UIPasteboard generalPasteboard].string = n[@"ipv6"];
         return;
     }
 
@@ -248,6 +387,24 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }]];
         [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
         [self presentViewController:ac animated:YES completion:nil];
+    } else if ([self isUsbInterface] && actionIdx == 4) {
+        BOOL targetAttach = !_isBridgeMember;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *resp = AGRpcCall(@"bridge.attach_usb", @{ @"interface": name, @"attached": @(targetAttach) }, nil);
+            NSString *errMsg = resp[@"error"][@"message"];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg.length > 0) {
+                    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"网桥操作失败", @"Bridge Action Failed")
+                                                                                message:errMsg
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+                    [self presentViewController:ac animated:YES completion:nil];
+                } else {
+                    if (self->_onModified) self->_onModified();
+                    [self loadExtraInfo];
+                }
+            });
+        });
     } else {
         NSString *summary = [NSString stringWithFormat:@"%@ (%@) %@ MTU=%@ IPv4=%@/%@ IPv6=%@ MAC=%@ RX=%@ TX=%@",
                              AGAdapterDisplayName(_adapter), name, AGAdapterPurpose(_adapter),

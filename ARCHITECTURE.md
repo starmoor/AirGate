@@ -25,15 +25,18 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap capture with timeout, size cap, file listing & cleanup | Daemon |
 | `src/daemon/AGFailoverWatcher.h,.m` | Opt-in uplink health watcher with debounced fallback to backup interface | Daemon |
 | `src/daemon/AGDnsSnooper.h,.m` | Opt-in lightweight BPF UDP/53 DNS query snooper (200-entry ring buffer, auto-timeout) | Daemon |
+| `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
+| `src/daemon/AGBridgeManager.h,.m` | `bridge100` L2 MAC learning table, IPv6 NDP neighbors, and USB L2 bridge member attach/detach | Daemon |
 | `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
 | `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (hero metrics card, clients, options, reset) | UI |
 | `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
-| `src/app/AGAdapterDetailController.h,.m` | Windows-style adapter properties, probe/MTU/link toggle, grouped All Interfaces view | UI |
+| `src/app/AGAdapterDetailController.h,.m` | Adapter properties, probe/MTU/link toggle, `bridge100` L2 MAC table, IPv6 NDP, USB L2 bridge, grouped All Interfaces | UI |
 | `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, DNS/flush, `route get`, ARP, routing table) | UI |
 | `src/app/AGDebugCenterController.h,.m` | Traffic & Capture Center UI (MITM redirect, DNS hijack, DNAT, live DNS stream, pcap share) | UI |
 | `src/app/AGActiveConnectionsController.h,.m` | Kernel PF active connection / NAT session table UI | UI |
 | `src/app/AGHotspotWirelessController.h,.m` | Hotspot wireless radio & security UI (password, 2.4/5 GHz band, max clients, CarPlay yield, auto-off) | UI |
+| `src/app/AGGatewayTuningController.h,.m` | XNU kernel gateway tuning & stack telemetry UI (TTL, bridge MSS, ECN, TFO, TCP buffers) | UI |
 
 ## Layer Boundaries
 

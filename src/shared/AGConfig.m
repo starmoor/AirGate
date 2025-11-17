@@ -48,6 +48,15 @@ NSDictionary *AGConfigDefault(void) {
         @"clients": @{
             @"aliases": @{}
         },
+        @"gateway": @{
+            @"ip_ttl": @0,
+            @"bridge_mss_reduce": @(-1),
+            @"tcp_ecn_out": @(-1),
+            @"tcp_ecn_in": @(-1),
+            @"tcp_fastopen": @(-1),
+            @"tcp_autorcvbufmax": @0,
+            @"tcp_autosndbufmax": @0
+        },
         @"capture": @{
             @"enabled": @NO
         }
