@@ -3,6 +3,50 @@
 #import "AGConfig.h"
 #import "AGLog.h"
 
+// Exact ABI verified from iOS 17.2 /usr/libexec/misd ObjC type encoding:
+// i24@0:8^{mis_ctinterface_tethering_status=BBBI{mis_ctinterface_ct_conn_status=ii[16c]}}16
+typedef struct {
+    int state;
+    int pdp_idx;
+    char ifname[16];
+} ag_mis_ct_conn_status_t;
+
+typedef struct {
+    bool carrier_enabled;
+    bool user_auth;
+    bool conn_avail;
+    uint32_t max_hosts;
+    ag_mis_ct_conn_status_t conn_status;
+} ag_mis_tethering_status_t;
+
+static NSString *AGResolveOfflineNonCellularUplink(NSDictionary *cfg) {
+    if (![cfg[@"enabled"] boolValue] || ![cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
+        return nil;
+    }
+    NSString *resolved = AGResolveUplinkInterface(cfg);
+    if (resolved.length == 0 || [resolved hasPrefix:@"pdp_ip"]) {
+        return nil;
+    }
+    if (if_nametoindex(resolved.UTF8String) == 0) {
+        return nil;
+    }
+    return resolved;
+}
+
+static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictionary *cfg, NSString *resolved) {
+    if (!status || resolved.length == 0) return;
+    status->carrier_enabled = true;
+    status->user_auth = true;
+    status->conn_avail = true;
+    NSUInteger maxHosts = [cfg[@"hotspot"][@"max_hosts"] unsignedIntegerValue];
+    if (maxHosts > 0) {
+        status->max_hosts = (uint32_t)maxHosts;
+    } else if (status->max_hosts == 0) {
+        status->max_hosts = 5;
+    }
+    strlcpy(status->conn_status.ifname, resolved.UTF8String, sizeof(status->conn_status.ifname));
+}
+
 %hook misCTClientSharedInstance
 
 - (int)getTetheringInterfaceName:(char *)ifname {
@@ -40,11 +84,50 @@
 - (int)isDataPlanEnabled:(BOOL *)enabled {
     int ret = %orig;
     NSDictionary *cfg = AGConfigLoad();
-    if ([cfg[@"enabled"] boolValue] && [cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
-        NSString *resolved = AGResolveUplinkInterface(cfg);
-        if (resolved.length > 0 && enabled) {
-            *enabled = YES;
-            AGLog(@"Offline-cellular bypass: isDataPlanEnabled -> YES (uplink=%@)", resolved);
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved && enabled) {
+        *enabled = YES;
+        AGLog(@"Offline-cellular bypass: isDataPlanEnabled -> YES (uplink=%@)", resolved);
+        return 0;
+    }
+    return ret;
+}
+
+- (int)getTetheringStatusSync:(ag_mis_tethering_status_t *)status {
+    int ret = %orig;
+    NSDictionary *cfg = AGConfigLoad();
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved && status) {
+        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.ifname[0] == '\0') {
+            AGPatchTetheringStatus(status, cfg, resolved);
+            AGLog(@"Offline-cellular bypass: getTetheringStatusSync patched (uplink=%@, origRet=%d)", resolved, ret);
+            return 0;
+        }
+    }
+    return ret;
+}
+
+- (int)getTetheringStatus:(ag_mis_tethering_status_t *)status {
+    int ret = %orig;
+    NSDictionary *cfg = AGConfigLoad();
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved && status) {
+        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.ifname[0] == '\0') {
+            AGPatchTetheringStatus(status, cfg, resolved);
+            AGLog(@"Offline-cellular bypass: getTetheringStatus patched (uplink=%@, origRet=%d)", resolved, ret);
+            return 0;
+        }
+    }
+    return ret;
+}
+
+- (int)setTetheringActive:(BOOL)active {
+    int ret = %orig;
+    if (ret != 0) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+        if (resolved) {
+            AGLog(@"Offline-cellular bypass: setTetheringActive:%d suppressed CT error %d (uplink=%@)", active, ret, resolved);
             return 0;
         }
     }

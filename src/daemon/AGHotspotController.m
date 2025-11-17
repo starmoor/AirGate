@@ -3,6 +3,9 @@
 #import "AGNetworkMonitor.h"
 #import <dlfcn.h>
 #import <net/if.h>
+#import <notify.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <unistd.h>
@@ -29,15 +32,24 @@ typedef CFTypeRef (*ag_wifi_mgr_create_fn)(CFAllocatorRef allocator, int flags);
 typedef BOOL (*ag_wifi_get_mis_fn)(CFTypeRef manager);
 typedef void (*ag_wifi_set_mis_fn)(CFTypeRef manager, BOOL enabled);
 typedef void (*ag_wifi_set_mis_disc_fn)(CFTypeRef manager, BOOL enabled, int reason);
+typedef CFStringRef (*ag_wifi_copy_mis_pw_fn)(CFTypeRef manager);
+typedef void (*ag_wifi_set_mis_pw_fn)(CFTypeRef manager, CFStringRef password);
 
 static const uint32_t kAGNetrbStateDisabled = 1022;
 static const uint32_t kAGNetrbStateEnabled  = 1023;
+
+// CoreWiFi CWFChannelBand values verified on iOS 17.2 wifid
+static const NSInteger kAGCWFChannelBand2GHz = 1;
+static const NSInteger kAGCWFChannelBand5GHz = 2;
 
 @implementation AGHotspotController {
     dispatch_queue_t _queue;
     dispatch_source_t _timer;
     NSUInteger _autoOffIdleSec;
     time_t _idleSince;
+    BOOL _carPlayYieldEnabled;
+    BOOL _carPlayActive;
+    NSString *_lastAppliedBand;
 
     void *_netrbHandle;
     ag_netrb_create_fn _fnCreate;
@@ -51,27 +63,37 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
     ag_wifi_get_mis_fn _fnWifiGetMisDisc;
     ag_wifi_set_mis_fn _fnWifiSetMis;
     ag_wifi_set_mis_disc_fn _fnWifiSetMisDisc;
+    ag_wifi_copy_mis_pw_fn _fnWifiCopyMisPw;
+    ag_wifi_set_mis_pw_fn _fnWifiSetMisPw;
+
+    void *_coreWifiHandle;
+    void *_carKitHandle;
+    id _carSessionStatus;
+    int _carPlayNotifyToken;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.hotspot", DISPATCH_QUEUE_SERIAL);
+        _carPlayNotifyToken = -1;
         [self loadFrameworks];
+        [self setupCarPlayObserver];
     }
     return self;
 }
 
 - (void)dealloc {
     [self stop];
-    if (_netrbHandle) {
-        dlclose(_netrbHandle);
-        _netrbHandle = NULL;
+    if (_carPlayNotifyToken != -1) {
+        notify_cancel(_carPlayNotifyToken);
+        _carPlayNotifyToken = -1;
     }
-    if (_wifiHandle) {
-        dlclose(_wifiHandle);
-        _wifiHandle = NULL;
-    }
+    _carSessionStatus = nil;
+    if (_netrbHandle) { dlclose(_netrbHandle); _netrbHandle = NULL; }
+    if (_wifiHandle) { dlclose(_wifiHandle); _wifiHandle = NULL; }
+    if (_coreWifiHandle) { dlclose(_coreWifiHandle); _coreWifiHandle = NULL; }
+    if (_carKitHandle) { dlclose(_carKitHandle); _carKitHandle = NULL; }
 }
 
 - (void)loadFrameworks {
@@ -92,10 +114,95 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
         _fnWifiGetMisDisc = (ag_wifi_get_mis_fn)dlsym(_wifiHandle, "WiFiManagerClientGetMISDiscoveryState");
         _fnWifiSetMis     = (ag_wifi_set_mis_fn)dlsym(_wifiHandle, "WiFiManagerClientSetMISState");
         _fnWifiSetMisDisc = (ag_wifi_set_mis_disc_fn)dlsym(_wifiHandle, "WiFiManagerClientSetMISDiscoveryState");
+        _fnWifiCopyMisPw  = (ag_wifi_copy_mis_pw_fn)dlsym(_wifiHandle, "WiFiManagerClientCopyMisPassword");
+        _fnWifiSetMisPw   = (ag_wifi_set_mis_pw_fn)dlsym(_wifiHandle, "WiFiManagerClientSetMisPassword");
     } else {
         AGLog(@"MobileWiFi.framework dlopen failed: %s", dlerror());
     }
+
+    _coreWifiHandle = dlopen("/System/Library/PrivateFrameworks/CoreWiFi.framework/CoreWiFi", RTLD_LAZY);
+    _carKitHandle = dlopen("/System/Library/PrivateFrameworks/CarKit.framework/CarKit", RTLD_LAZY);
 }
+
+#pragma mark - Wireless CarPlay Observer (Event-Driven, Zero Polling)
+
+- (void)setupCarPlayObserver {
+    Class carCls = NSClassFromString(@"CARSessionStatus");
+    if (carCls) {
+        _carSessionStatus = [[carCls alloc] init];
+        if ([_carSessionStatus respondsToSelector:@selector(addSessionObserver:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(_carSessionStatus, @selector(addSessionObserver:), self);
+        }
+        _carPlayActive = [self queryCarPlayActiveLocked];
+    }
+
+    // Fallback Darwin notification for CarPlay connection state changes
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.carkit.connectionchanged", &_carPlayNotifyToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf handleCarPlayStateChangedLocked];
+    });
+}
+
+- (BOOL)queryCarPlayActiveLocked {
+    if (_carSessionStatus && [_carSessionStatus respondsToSelector:@selector(currentSession)]) {
+        id session = ((id (*)(id, SEL))objc_msgSend)(_carSessionStatus, @selector(currentSession));
+        return (session != nil);
+    }
+    return NO;
+}
+
+// CARSessionObserving callbacks
+- (void)sessionDidConnect:(id)session {
+    (void)session;
+    dispatch_async(_queue, ^{
+        [self handleCarPlayStateChangedLocked];
+    });
+}
+
+- (void)sessionDidDisconnect:(id)session {
+    (void)session;
+    dispatch_async(_queue, ^{
+        [self handleCarPlayStateChangedLocked];
+    });
+}
+
+- (void)handleCarPlayStateChangedLocked {
+    BOOL nowActive = [self queryCarPlayActiveLocked];
+    BOOL changed = (nowActive != _carPlayActive);
+    _carPlayActive = nowActive;
+    if (!changed) return;
+
+    AGLog(@"CarPlay session state changed: active=%d (yield=%d)", nowActive, _carPlayYieldEnabled);
+    if (nowActive && _carPlayYieldEnabled && [self hotspotServiceEnabledLocked]) {
+        AGLog(@"CarPlay active: yielding Personal Hotspot");
+        NSError *err = nil;
+        BOOL ok = [self disableHotspotLocked:&err];
+        if (self.onEvent) {
+            self.onEvent(@"hotspot.carplay_yielded", @{
+                @"carplay_active": @YES,
+                @"hotspot_disabled": @(ok)
+            });
+        }
+    }
+}
+
+- (BOOL)carPlayActive {
+    __block BOOL v = NO;
+    dispatch_sync(_queue, ^{
+        self->_carPlayActive = [self queryCarPlayActiveLocked];
+        v = self->_carPlayActive;
+    });
+    return v;
+}
+
+- (BOOL)carPlayYieldEnabled {
+    __block BOOL v = NO;
+    dispatch_sync(_queue, ^{ v = self->_carPlayYieldEnabled; });
+    return v;
+}
+
+#pragma mark - Auto-Off & Config
 
 - (NSUInteger)autoOffIdleSec {
     __block NSUInteger v = 0;
@@ -120,12 +227,21 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
         NSUInteger idleSec = enabled ? [config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue] : 0;
         self->_autoOffIdleSec = idleSec;
         self->_idleSince = 0;
+        self->_carPlayYieldEnabled = enabled && [config[@"hotspot"][@"carplay_yield"] boolValue];
 
         if (idleSec == 0) {
             [self stopTimerLocked];
-            return;
+        } else {
+            [self startTimerLocked];
         }
-        [self startTimerLocked];
+
+        // Sync SoftAP band if explicitly changed in config
+        NSString *band = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
+        if (enabled && ![band isEqualToString:@"auto"] && ![band isEqualToString:self->_lastAppliedBand]) {
+            if ([self setSoftAPBandLocked:band error:nil]) {
+                self->_lastAppliedBand = [band copy];
+            }
+        }
     });
 }
 
@@ -162,7 +278,6 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
 - (void)checkIdleLocked {
     if (_autoOffIdleSec == 0) return;
 
-    // If hotspot bridge is not up, reset idle timer
     if (if_nametoindex("bridge100") == 0) {
         _idleSince = 0;
         return;
@@ -190,6 +305,8 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
         _idleSince = 0;
     }
 }
+
+#pragma mark - Hotspot Service Toggle
 
 - (void)setWifiMisEnabled:(BOOL)enabled {
     if (!_fnWifiCreate) return;
@@ -269,24 +386,162 @@ static const uint32_t kAGNetrbStateEnabled  = 1023;
     return [self setHotspotEnabled:NO error:error];
 }
 
+- (BOOL)hotspotServiceEnabledLocked {
+    BOOL netrbOn = NO;
+    if (_fnCreate && _fnGetState && _fnDestroy) {
+        void *client = _fnCreate(NULL, nil, NULL);
+        if (client) {
+            uint32_t state = 0, reason = 0;
+            if (_fnGetState(client, &state, &reason)) {
+                netrbOn = (state == kAGNetrbStateEnabled);
+            }
+            _fnDestroy(client);
+        }
+    }
+    BOOL ifaceUp = AGIsInterfaceUpRunning("bridge100") || AGIsInterfaceUpRunning("ap1");
+    return netrbOn && ifaceUp;
+}
+
 - (BOOL)hotspotServiceEnabled {
     __block BOOL enabled = NO;
     dispatch_sync(_queue, ^{
-        BOOL netrbOn = NO;
-        if (self->_fnCreate && self->_fnGetState && self->_fnDestroy) {
-            void *client = self->_fnCreate(NULL, nil, NULL);
-            if (client) {
-                uint32_t state = 0, reason = 0;
-                if (self->_fnGetState(client, &state, &reason)) {
-                    netrbOn = (state == kAGNetrbStateEnabled);
-                }
-                self->_fnDestroy(client);
-            }
-        }
-        BOOL ifaceUp = AGIsInterfaceUpRunning("bridge100") || AGIsInterfaceUpRunning("ap1");
-        enabled = netrbOn && ifaceUp;
+        enabled = [self hotspotServiceEnabledLocked];
     });
     return enabled;
+}
+
+#pragma mark - Hotspot Wireless Parameters (Password & Band)
+
+- (NSString *)copyHotspotPassword {
+    __block NSString *result = nil;
+    dispatch_sync(_queue, ^{
+        if (!self->_fnWifiCreate || !self->_fnWifiCopyMisPw) return;
+        CFTypeRef mgr = self->_fnWifiCreate(kCFAllocatorDefault, 0);
+        if (!mgr) return;
+        CFStringRef pw = self->_fnWifiCopyMisPw(mgr);
+        if (pw) {
+            result = [(__bridge NSString *)pw copy];
+            CFRelease(pw);
+        }
+        CFRelease(mgr);
+    });
+    return result;
+}
+
+- (BOOL)setHotspotPassword:(NSString *)password error:(NSError **)error {
+    if (![password isKindOfClass:[NSString class]] || password.length < 8 || password.length > 63) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateHotspot"
+                                         code:-32602
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Password must be 8-63 characters (WPA2/WPA3)" }];
+        }
+        return NO;
+    }
+
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+    dispatch_sync(_queue, ^{
+        if (!self->_fnWifiCreate || !self->_fnWifiSetMisPw) {
+            localErr = [NSError errorWithDomain:@"AirGateHotspot"
+                                           code:-32004
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"MobileWiFi password API unavailable" }];
+            return;
+        }
+        CFTypeRef mgr = self->_fnWifiCreate(kCFAllocatorDefault, 0);
+        if (!mgr) {
+            localErr = [NSError errorWithDomain:@"AirGateHotspot"
+                                           code:-32004
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"WiFiManagerClientCreate failed" }];
+            return;
+        }
+        self->_fnWifiSetMisPw(mgr, (__bridge CFStringRef)password);
+        CFRelease(mgr);
+        AGLog(@"Hotspot password updated via MobileWiFi (len=%lu)", (unsigned long)password.length);
+        ok = YES;
+    });
+    if (!ok && error) *error = localErr;
+    return ok;
+}
+
+- (BOOL)setSoftAPBandLocked:(NSString *)band error:(NSError **)error {
+    NSInteger cwfBand = kAGCWFChannelBand5GHz;
+    if ([band isEqualToString:@"2.4ghz"] || [band isEqualToString:@"2.4g"] || [band isEqualToString:@"compat"]) {
+        cwfBand = kAGCWFChannelBand2GHz;
+    } else if ([band isEqualToString:@"5ghz"] || [band isEqualToString:@"5g"] || [band isEqualToString:@"auto"]) {
+        cwfBand = kAGCWFChannelBand5GHz;
+    } else {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateHotspot"
+                                         code:-32602
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Band must be 2.4ghz or 5ghz" }];
+        }
+        return NO;
+    }
+
+    Class cwfCls = NSClassFromString(@"CWFInterface");
+    if (!cwfCls) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateHotspot"
+                                         code:-32004
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"CoreWiFi CWFInterface unavailable" }];
+        }
+        return NO;
+    }
+
+    id cwf = [[cwfCls alloc] init];
+    if (!cwf || ![cwf respondsToSelector:@selector(updateSoftAPBand:)]) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateHotspot"
+                                         code:-32004
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"updateSoftAPBand: unavailable" }];
+        }
+        return NO;
+    }
+
+    if ([cwf respondsToSelector:@selector(activate)]) {
+        ((void (*)(id, SEL))objc_msgSend)(cwf, @selector(activate));
+    }
+    BOOL ok = ((BOOL (*)(id, SEL, NSInteger))objc_msgSend)(cwf, @selector(updateSoftAPBand:), cwfBand);
+    if ([cwf respondsToSelector:@selector(invalidate)]) {
+        ((void (*)(id, SEL))objc_msgSend)(cwf, @selector(invalidate));
+    }
+
+    AGLog(@"CoreWiFi updateSoftAPBand(%ld -> %@) = %d", (long)cwfBand, band, ok);
+    if (!ok && error) {
+        *error = [NSError errorWithDomain:@"AirGateHotspot"
+                                     code:-32004
+                                 userInfo:@{ NSLocalizedDescriptionKey: @"CoreWiFi updateSoftAPBand failed" }];
+    }
+    return ok;
+}
+
+- (BOOL)setSoftAPBand:(NSString *)band error:(NSError **)error {
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+    dispatch_sync(_queue, ^{
+        ok = [self setSoftAPBandLocked:band error:&localErr];
+        if (ok) self->_lastAppliedBand = [band copy];
+    });
+    if (!ok && error) *error = localErr;
+    return ok;
+}
+
+- (NSDictionary *)wirelessInfoWithConfig:(NSDictionary *)config {
+    NSString *pw = [self copyHotspotPassword] ?: @"";
+    NSString *band = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
+    NSUInteger maxHosts = [config[@"hotspot"][@"max_hosts"] unsignedIntegerValue];
+    return @{
+        @"password": pw,
+        @"password_len": @(pw.length),
+        @"band": band,
+        @"maximize_compatibility": @([band isEqualToString:@"2.4ghz"]),
+        @"security": [band isEqualToString:@"2.4ghz"] ? @"WPA2" : @"WPA2/WPA3",
+        @"max_hosts": @(maxHosts),
+        @"keep_wifi_connected": @([config[@"hotspot"][@"keep_wifi_connected"] boolValue]),
+        @"carplay_yield": @([config[@"hotspot"][@"carplay_yield"] boolValue]),
+        @"carplay_active": @([self carPlayActive]),
+        @"auto_off_idle_sec": @([config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue])
+    };
 }
 
 @end

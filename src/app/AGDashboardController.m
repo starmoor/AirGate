@@ -1,7 +1,9 @@
 #import "AGDashboardController.h"
+#import "AGActiveConnectionsController.h"
 #import "AGAdapterDetailController.h"
 #import "AGAdapterHelper.h"
 #import "AGDebugCenterController.h"
+#import "AGHotspotWirelessController.h"
 #import "AGNetToolsController.h"
 #import "AGRpcClient.h"
 
@@ -295,16 +297,10 @@ typedef NS_ENUM(NSInteger, AGSection) {
         case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
-        case AGSectionOptions:  return 6;
+        case AGSectionOptions:  return 7;
         case AGSectionReset:    return 1;
         default: return 0;
     }
-}
-
-static NSString *AGFormatIdlePolicy(NSUInteger sec) {
-    if (sec == 0) return AGL(@"永不", @"Never");
-    if (sec < 3600) return [NSString stringWithFormat:AGL(@"无设备 %lu 分钟后", @"After %lu min idle"), (unsigned long)(sec / 60)];
-    return [NSString stringWithFormat:AGL(@"无设备 %lu 小时后", @"After %lu hr idle"), (unsigned long)(sec / 3600)];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -457,9 +453,12 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
     if (indexPath.row == 0) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.textLabel.text = AGL(@"无设备自动关闭热点", @"Auto-Off When Idle");
-        NSUInteger idleSec = [_config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue];
-        cell.detailTextLabel.text = AGFormatIdlePolicy(idleSec);
+        cell.textLabel.text = AGL(@"热点无线设置", @"Hotspot Wireless");
+        NSString *band = [_config[@"hotspot"][@"band"] isEqualToString:@"2.4ghz"] ? @"2.4 GHz" : @"5 GHz";
+        NSInteger mh = [_config[@"hotspot"][@"max_hosts"] integerValue];
+        cell.detailTextLabel.text = mh > 0
+            ? [NSString stringWithFormat:@"%@ · %@ %ld", band, AGL(@"上限", @"Max"), (long)mh]
+            : [NSString stringWithFormat:@"%@ · %@", band, AGL(@"密码 / 频段", @"Pass / Band")];
     } else if (indexPath.row == 1) {
         cell.textLabel.text = AGL(@"出口断网自动切换", @"Uplink Auto-Failover");
         UISwitch *sw = [[UISwitch alloc] init];
@@ -479,6 +478,12 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
         [sw addTarget:self action:@selector(toggleTelemetry:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
     } else if (indexPath.row == 4) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.text = AGL(@"活跃连接表", @"Active Connections");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.detailTextLabel.text = AGL(@"内核 PF / NAT 会话", @"Kernel PF / NAT");
+    } else if (indexPath.row == 5) {
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.textLabel.text = AGL(@"流量调试与抓包", @"Traffic & Capture");
@@ -557,11 +562,18 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
     } else if (indexPath.section == AGSectionClients && _clients.count > 0) {
         [self presentClientDetail:_clients[indexPath.row]];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 0) {
-        [self presentAutoOffPicker];
+        __weak typeof(self) weakSelf = self;
+        AGHotspotWirelessController *vc = [[AGHotspotWirelessController alloc] initWithOnModified:^{
+            [weakSelf refreshData];
+        }];
+        [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 4) {
-        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        AGActiveConnectionsController *vc = [[AGActiveConnectionsController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 5) {
+        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if (indexPath.section == AGSectionOptions && indexPath.row == 6) {
         AGNetToolsController *vc = [[AGNetToolsController alloc] init];
         [self.navigationController pushViewController:vc animated:YES];
     } else if (indexPath.section == AGSectionReset) {
@@ -581,24 +593,6 @@ static NSString *AGFormatIdlePolicy(NSUInteger sec) {
             [self refreshData];
         });
     }]];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)presentAutoOffPicker {
-    NSString *msg = AGL(@"开启热点后若持续无任何设备连接，超过设定时长将自动关闭个人热点以省电。",
-                        @"Automatically disable Personal Hotspot if no clients remain connected for the selected duration.");
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"无设备自动关闭热点", @"Auto-Off When Idle")
-                                                                message:msg
-                                                         preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray<NSNumber *> *presets = @[@0, @300, @600, @900, @1800, @3600];
-    for (NSNumber *sec in presets) {
-        [ac addAction:[UIAlertAction actionWithTitle:AGFormatIdlePolicy(sec.unsignedIntegerValue)
-                                               style:UIAlertActionStyleDefault
-                                             handler:^(UIAlertAction *action) {
-            [self rpcSetConfig:@{ @"hotspot": @{ @"auto_off_idle_sec": sec } }];
-        }]];
-    }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }

@@ -143,6 +143,17 @@ Reset all AirGate-owned settings to factory defaults, clear PF anchors, stop act
 Toggle iOS Personal Hotspot service (`Netrb` + `MobileWiFi` MIS discovery state).
 - **Params**: `{ "enabled": true | false }`
 
+### `hotspot.wireless` / `hotspot.set_password` / `hotspot.set_band`
+Inspect and configure hotspot radio & security parameters:
+- `hotspot.wireless`: returns `password`, `password_len`, `band`, `maximize_compatibility`, `security`, `max_hosts`, `keep_wifi_connected`, `carplay_yield`, `carplay_active`, `auto_off_idle_sec`.
+- `hotspot.set_password`: `{ "password": "..." }` (8–63 chars via `MobileWiFi`).
+- `hotspot.set_band`: `{ "band": "2.4ghz" | "5ghz" }` (`CoreWiFi` SoftAP band / Maximize Compatibility toggle).
+
+### `pf.states`
+On-demand snapshot of XNU `/dev/pf` active state table (`DIOCGETSTATES`).
+- **Params** (optional): `{ "iface": "bridge100", "proto": "tcp", "ip": "172.20.10.2", "nat_only": true, "limit": 200 }`
+- **Result**: `{ "count": N, "states": [...] }`
+
 ### `network.probe` / `network.probe_all`
 Interface-bound TCP reachability & RTT probe (`IP_BOUND_IF`).
 

@@ -25,7 +25,8 @@ NSDictionary *AGConfigDefault(void) {
             @"max_hosts": @0,
             @"keep_wifi_connected": @YES,
             @"carplay_yield": @YES,
-            @"auto_off_idle_sec": @0
+            @"auto_off_idle_sec": @0,
+            @"band": @"auto"
         },
         @"telemetry": @{
             @"enabled": @NO,

@@ -32,6 +32,8 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/app/AGAdapterDetailController.h,.m` | Windows-style adapter properties, probe/MTU/link toggle, grouped All Interfaces view | UI |
 | `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, DNS/flush, `route get`, ARP, routing table) | UI |
 | `src/app/AGDebugCenterController.h,.m` | Traffic & Capture Center UI (MITM redirect, DNS hijack, DNAT, live DNS stream, pcap share) | UI |
+| `src/app/AGActiveConnectionsController.h,.m` | Kernel PF active connection / NAT session table UI | UI |
+| `src/app/AGHotspotWirelessController.h,.m` | Hotspot wireless radio & security UI (password, 2.4/5 GHz band, max clients, CarPlay yield, auto-off) | UI |
 
 ## Layer Boundaries
 

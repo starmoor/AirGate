@@ -235,11 +235,15 @@
 
     if ([method isEqualToString:@"system.reset"]) {
         // Reset AirGate-owned configuration to defaults and hand system-owned features back to iOS.
+        NSDictionary *prevCfg = AGConfigLoad();
         [self.capture stop];
         [self.dnsSnooper stop];
         [self.dnsSnooper clearLogs];
         [self.failoverWatcher resetState];
         [self.pfEngine clearAll];
+        if ([prevCfg[@"hotspot"][@"band"] isEqualToString:@"2.4ghz"]) {
+            [self.hotspotController setSoftAPBand:@"5ghz" error:nil];
+        }
 
         NSDictionary *defaults = AGConfigDefault();
         NSError *saveErr = nil;
@@ -331,9 +335,58 @@
         st[@"hotspot_service_enabled"] = @([self.hotspotController hotspotServiceEnabled]);
         st[@"auto_off_idle_sec"] = @(self.hotspotController.autoOffIdleSec);
         st[@"hotspot_idle_sec"] = @(self.hotspotController.currentIdleSec);
+        st[@"carplay_active"] = @(self.hotspotController.carPlayActive);
+        st[@"hotspot_band"] = cfg[@"hotspot"][@"band"] ?: @"auto";
+        st[@"hotspot_max_hosts"] = cfg[@"hotspot"][@"max_hosts"] ?: @0;
         st[@"failover"] = self.failoverWatcher ? [self.failoverWatcher status] : @{};
         st[@"traffic"] = [self.telemetry trafficSnapshot];
         return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"pf.states"]) {
+        NSError *stErr = nil;
+        NSArray *states = [self.pfEngine snapshotStatesWithFilter:params error:&stErr];
+        if (!states) {
+            return [self errorResponse:reqId code:-32004 message:stErr.localizedDescription ?: @"Failed to read PF states"];
+        }
+        return [self okResponse:reqId result:@{
+            @"count": @(states.count),
+            @"states": states
+        }];
+    }
+
+    if ([method isEqualToString:@"hotspot.wireless"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        return [self okResponse:reqId result:[self.hotspotController wirelessInfoWithConfig:cfg]];
+    }
+
+    if ([method isEqualToString:@"hotspot.set_password"]) {
+        NSString *pw = [params[@"password"] isKindOfClass:[NSString class]] ? params[@"password"] : @"";
+        NSError *pwErr = nil;
+        if (![self.hotspotController setHotspotPassword:pw error:&pwErr]) {
+            return [self errorResponse:reqId code:-32004 message:pwErr.localizedDescription ?: @"Failed to set hotspot password"];
+        }
+        [self publishEvent:@"hotspot.password_changed" data:@{ @"password_len": @(pw.length) }];
+        return [self okResponse:reqId result:@{ @"updated": @YES, @"password_len": @(pw.length) }];
+    }
+
+    if ([method isEqualToString:@"hotspot.set_band"]) {
+        NSString *band = [params[@"band"] isKindOfClass:[NSString class]] ? [params[@"band"] lowercaseString] : @"";
+        if ([band isEqualToString:@"2.4g"] || [band isEqualToString:@"compat"]) band = @"2.4ghz";
+        if ([band isEqualToString:@"5g"]) band = @"5ghz";
+        NSError *bErr = nil;
+        if (![self.hotspotController setSoftAPBand:band error:&bErr]) {
+            return [self errorResponse:reqId code:-32004 message:bErr.localizedDescription ?: @"Failed to set SoftAP band"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"hotspot": @{ @"band": band } });
+        AGConfigSave(updated, nil);
+        [self publishEvent:@"hotspot.band_changed" data:@{ @"band": band }];
+        return [self okResponse:reqId result:@{
+            @"band": band,
+            @"maximize_compatibility": @([band isEqualToString:@"2.4ghz"]),
+            @"security": [band isEqualToString:@"2.4ghz"] ? @"WPA2" : @"WPA2/WPA3"
+        }];
     }
 
     if ([method isEqualToString:@"failover.status"]) {

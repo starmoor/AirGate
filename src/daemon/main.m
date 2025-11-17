@@ -49,6 +49,9 @@ int main(int argc, const char *argv[]) {
         gServer.dnsSnooper = dnsSnooper;
 
         __weak AGRpcServer *weakServer = gServer;
+        hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
         failoverWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };

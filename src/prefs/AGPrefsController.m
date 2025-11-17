@@ -121,6 +121,28 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [keepSpec setProperty:@"hotspot.keep_wifi_connected" forKey:@"key"];
         [specs addObject:keepSpec];
 
+        PSSpecifier *cpSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无线 CarPlay 自动避让", @"CarPlay Auto-Yield")
+                                                             target:self
+                                                                set:@selector(setValue:forSpecifier:)
+                                                                get:@selector(readValueForSpecifier:)
+                                                             detail:Nil
+                                                               cell:PSSwitchCell
+                                                               edit:Nil];
+        [cpSpec setProperty:@"hotspot.carplay_yield" forKey:@"key"];
+        [specs addObject:cpSpec];
+
+        PSSpecifier *maxHostsSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"最大连接数", @"Max Clients")
+                                                                   target:self
+                                                                      set:@selector(setValue:forSpecifier:)
+                                                                      get:@selector(readValueForSpecifier:)
+                                                                   detail:NSClassFromString(@"PSListItemsController")
+                                                                     cell:PSLinkListCell
+                                                                     edit:Nil];
+        [maxHostsSpec setProperty:@"hotspot.max_hosts" forKey:@"key"];
+        [maxHostsSpec setValues:@[@0, @3, @5, @8, @12, @16]
+                         titles:@[AGStr(@"系统默认", @"System Default"), @"3", @"5", @"8", @"12", @"16"]];
+        [specs addObject:maxHostsSpec];
+
         PSSpecifier *autoOffSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无设备自动关闭热点", @"Auto-Off When Idle")
                                                                   target:self
                                                                      set:@selector(setValue:forSpecifier:)
@@ -196,6 +218,8 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     if ([key isEqualToString:@"uplink.mode"]) return self.config[@"uplink"][@"mode"] ?: @"wifi";
     if ([key isEqualToString:@"uplink.allow_offline_cellular"]) return self.config[@"uplink"][@"allow_offline_cellular"] ?: @NO;
     if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) return self.config[@"hotspot"][@"keep_wifi_connected"] ?: @YES;
+    if ([key isEqualToString:@"hotspot.carplay_yield"]) return self.config[@"hotspot"][@"carplay_yield"] ?: @YES;
+    if ([key isEqualToString:@"hotspot.max_hosts"]) return self.config[@"hotspot"][@"max_hosts"] ?: @0;
     if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) return self.config[@"hotspot"][@"auto_off_idle_sec"] ?: @0;
     if ([key isEqualToString:@"telemetry.enabled"]) return self.config[@"telemetry"][@"enabled"] ?: @NO;
     if ([key isEqualToString:@"uplink.failover_enabled"]) return self.config[@"uplink"][@"failover_enabled"] ?: @NO;
@@ -210,6 +234,8 @@ static NSString *AGStr(NSString *zh, NSString *en) {
     else if ([key isEqualToString:@"uplink.allow_offline_cellular"]) patch = @{ @"uplink": @{ @"allow_offline_cellular": value } };
     else if ([key isEqualToString:@"uplink.failover_enabled"]) patch = @{ @"uplink": @{ @"failover_enabled": value } };
     else if ([key isEqualToString:@"hotspot.keep_wifi_connected"]) patch = @{ @"hotspot": @{ @"keep_wifi_connected": value } };
+    else if ([key isEqualToString:@"hotspot.carplay_yield"]) patch = @{ @"hotspot": @{ @"carplay_yield": value } };
+    else if ([key isEqualToString:@"hotspot.max_hosts"]) patch = @{ @"hotspot": @{ @"max_hosts": value } };
     else if ([key isEqualToString:@"hotspot.auto_off_idle_sec"]) patch = @{ @"hotspot": @{ @"auto_off_idle_sec": value } };
     else if ([key isEqualToString:@"telemetry.enabled"]) patch = @{ @"telemetry": @{ @"enabled": value } };
 

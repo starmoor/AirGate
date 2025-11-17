@@ -15,7 +15,8 @@ static void AGPrintUsage(void) {
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
            "  neigh      list [if]\n"
            "  probe      <if> [host] [port] | --all [host] [port]\n"
-           "  hotspot    on | off | auto-off <sec>\n"
+           "  states     [--iface <if>] [--proto <tcp|udp>] [--ip <ip>] [--nat] [--limit N]\n"
+           "  hotspot    on | off | info | password [new] | band <2.4ghz|5ghz> | max-hosts <N> | auto-off <sec>\n"
            "  failover   on | off | status\n"
            "  client     list | block <ip> | unblock <ip> | rename <mac> [alias]\n"
            "  redirect   set <host> <port> [ports] [ip] | clear\n"
@@ -281,6 +282,25 @@ int main(int argc, const char *argv[]) {
         } else if ([cmd isEqualToString:@"uplink"] && args.count >= 2) {
             method = @"config.set";
             params = @{ @"uplink": @{ @"mode": args[1], @"interface": (args.count >= 3 ? args[2] : @"") } };
+        } else if ([cmd isEqualToString:@"states"] || [cmd isEqualToString:@"conntrack"]) {
+            method = @"pf.states";
+            viewMode = @"pf.states";
+            NSMutableDictionary *f = [NSMutableDictionary dictionary];
+            for (NSUInteger i = 1; i < args.count; i++) {
+                NSString *tok = args[i];
+                if ([tok isEqualToString:@"--nat"]) {
+                    f[@"nat_only"] = @YES;
+                } else if (([tok isEqualToString:@"--iface"] || [tok isEqualToString:@"-i"]) && i + 1 < args.count) {
+                    f[@"iface"] = args[++i];
+                } else if (([tok isEqualToString:@"--proto"] || [tok isEqualToString:@"-p"]) && i + 1 < args.count) {
+                    f[@"proto"] = args[++i];
+                } else if ([tok isEqualToString:@"--ip"] && i + 1 < args.count) {
+                    f[@"ip"] = args[++i];
+                } else if (([tok isEqualToString:@"--limit"] || [tok isEqualToString:@"-n"]) && i + 1 < args.count) {
+                    f[@"limit"] = @(args[++i].integerValue);
+                }
+            }
+            params = f;
         } else if ([cmd isEqualToString:@"hotspot"] && args.count >= 2) {
             if ([sub isEqualToString:@"on"]) {
                 method = @"hotspot.set";
@@ -288,6 +308,23 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"off"]) {
                 method = @"hotspot.set";
                 params = @{ @"enabled": @NO };
+            } else if ([sub isEqualToString:@"info"]) {
+                method = @"hotspot.wireless";
+                viewMode = @"hotspot.wireless";
+            } else if ([sub isEqualToString:@"password"]) {
+                if (args.count >= 3) {
+                    method = @"hotspot.set_password";
+                    params = @{ @"password": args[2] };
+                } else {
+                    method = @"hotspot.wireless";
+                    viewMode = @"hotspot.password";
+                }
+            } else if ([sub isEqualToString:@"band"] && args.count >= 3) {
+                method = @"hotspot.set_band";
+                params = @{ @"band": args[2] };
+            } else if ([sub isEqualToString:@"max-hosts"] && args.count >= 3) {
+                method = @"config.set";
+                params = @{ @"hotspot": @{ @"max_hosts": @(MAX(0, args[2].integerValue)) } };
             } else if ([sub isEqualToString:@"auto-off"] && args.count >= 3) {
                 method = @"config.set";
                 params = @{ @"hotspot": @{ @"auto_off_idle_sec": @(args[2].integerValue) } };
@@ -494,6 +531,39 @@ int main(int argc, const char *argv[]) {
                            [l[@"domain"] UTF8String]);
                 }
             }
+        } else if ([viewMode isEqualToString:@"pf.states"]) {
+            NSArray *states = res[@"states"];
+            if (states.count == 0) {
+                printf("No active PF states\n");
+            } else {
+                printf("%-5s %-6s %-22s %-22s %-14s %s\n", "PROTO", "NAT", "SOURCE", "DESTINATION", "STATE", "BYTES");
+                for (NSDictionary *s in states) {
+                    NSString *src = [NSString stringWithFormat:@"%@:%@", s[@"src_ip"], s[@"src_port"]];
+                    NSString *dst = [NSString stringWithFormat:@"%@:%@", s[@"dst_ip"], s[@"dst_port"]];
+                    printf("%-5s %-6s %-22s %-22s %-14s %s\n",
+                           [s[@"proto"] UTF8String],
+                           [s[@"is_nat"] boolValue] ? "NAT" : "-",
+                           src.UTF8String,
+                           dst.UTF8String,
+                           [s[@"state"] UTF8String],
+                           [AGFormatBytes([s[@"total_bytes"] unsignedLongLongValue]) UTF8String]);
+                }
+            }
+        } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
+            printf("password:         %s (%ld chars)\n",
+                   [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",
+                   (long)[res[@"password_len"] integerValue]);
+            printf("band:             %s (%s)\n",
+                   [res[@"band"] UTF8String],
+                   [res[@"security"] UTF8String]);
+            NSInteger mh = [res[@"max_hosts"] integerValue];
+            printf("max_hosts:        %s\n", mh > 0 ? [[NSString stringWithFormat:@"%ld", (long)mh] UTF8String] : "system default");
+            printf("carplay_yield:    %s (carplay_active=%s)\n",
+                   [res[@"carplay_yield"] boolValue] ? "true" : "false",
+                   [res[@"carplay_active"] boolValue] ? "true" : "false");
+            printf("auto_off_idle:    %lds\n", (long)[res[@"auto_off_idle_sec"] integerValue]);
+        } else if ([viewMode isEqualToString:@"hotspot.password"]) {
+            printf("%s\n", [res[@"password"] UTF8String] ?: "");
         } else if ([viewMode isEqualToString:@"clients"]) {
             NSArray *clients = res[@"clients"];
             if (clients.count == 0) {
