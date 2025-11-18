@@ -10,6 +10,7 @@
 @class AGDnsSnooper;
 @class AGGatewayTuning;
 @class AGBridgeManager;
+@class AGWiFiRadio;
 
 @interface AGRpcServer : NSObject
 
@@ -21,6 +22,7 @@
 @property (nonatomic, strong) AGDnsSnooper *dnsSnooper;
 @property (nonatomic, strong) AGGatewayTuning *gatewayTuning;
 @property (nonatomic, strong) AGBridgeManager *bridgeManager;
+@property (nonatomic, strong) AGWiFiRadio *wifiRadio;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
 - (void)publishEvent:(NSString *)type data:(NSDictionary *)data;

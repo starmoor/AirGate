@@ -24,6 +24,7 @@ Single source of truth for every process AirGate injects into and every kernel/s
 |---|---|---|---|
 | XNU Packet Filter | `PacketFilter.framework` (`PFUserCreate` on `kPFInternetSharing`: `kPFHost_v4`, `kPFShared_v4`) + `/dev/pf` (`DIOCGETSTATES`, `O_RDONLY`) | Rules only on active block/redirect/DNS/forward; `/dev/pf` opened on-demand for `pf.states` snapshot | Never touches `misd` NAT rules directly; zero polling. |
 | Hotspot Control | `Netrb.framework`, `MobileWiFi.framework` (MIS state & password), `CoreWiFi.framework` (`-[CWFInterface updateSoftAPBand:]`) | Explicit user action (`hotspot.set`, `set_password`, `set_band`), `auto_off_idle_sec`, or CarPlay yield | Official iOS Settings / Control Center APIs. |
+| Wi-Fi RF & Scan | `CoreWiFi.framework` (`CWFInterface` live RF properties + `performScanWithParameters:error:`) | Explicit on-demand RPC (`wifi.radio`, `wifi.scan`) | Activated and invalidated per call; zero background polling. |
 | Wireless CarPlay | `CarKit.framework` (`CARSessionStatus`) + Darwin notification `com.apple.carkit.connectionchanged` | Event-driven observer when `hotspot.carplay_yield` is enabled | Zero polling; yields Personal Hotspot when CarPlay connects. |
 | Packet Tap | `/dev/bpf0..31` (`O_RDONLY`, non-blocking) | Opt-in only: when `telemetry.enabled == true` while `bridge100` is up, or during explicit `capture.start` | Closed immediately when telemetry is off or hotspot is inactive. |
 | Interface Controls | `ioctl(SIOCSIFMTU)`, `ioctl(SIOCSIFFLAGS)` | Explicit user/CLI action only (`network.set_mtu`, `network.link_set`) | Never called automatically. |
@@ -35,6 +36,9 @@ Single source of truth for every process AirGate injects into and every kernel/s
 - On older chips or specific band/compatibility transitions, `/usr/sbin/wifid` forcibly disconnects `en0` by calling internal C function `WiFiDeviceManagerDisassociate(mgr, dev, reason)` with `reason == 0x3ef` (`1007`, logged as `"Enabling SoftAP. Now disconnecting from %@"` / `"Enabling MIS. Now disconnecting from %@"`).
 - **Dynamic Symbol Resolution**: `AirGateWiFi.dylib` locates `WiFiDeviceManagerDisassociate` at runtime with zero hardcoded offsets by scanning the main `MH_EXECUTE` image's `__TEXT,__cstring` for `"WiFiDeviceManagerDisassociate"`, finding the `ADRP + ADD` xref in `__TEXT,__text`, and walking backwards to `pacibsp` (`0xd503237f`).
 - **Safety**: Only `reason == 0x3ef` is suppressed when `hotspot.keep_wifi_connected == true`. Manual disconnects, roaming, and AWDL/AirDrop/AirPlay are untouched.
+- **SoftAP Low-Level Boundary (iOS 17.2 Empirical Findings)**:
+  - Framework-level controls are limited to `CoreWiFi` `-[CWFInterface updateSoftAPBand:]` (`1` = 2.4 GHz WPA2-PSK, `2` = 5 GHz WPA2/WPA3-SAE Transition) and `MobileWiFi` `WiFiManagerClientSetMisPassword` / `WiFiManagerClientSetMISDiscoveryState`.
+  - Independent custom SSID, hidden SSID, open AP, WPA3-only, and fixed SoftAP channel are managed inside stripped internal `/usr/sbin/wifid` routines (`__WiFiDeviceManagerCreateMISStartRequest`, `__WiFiDeviceManagerStartMIS`) coupled to `misd` and Broadcom RSDB firmware. AirGate intentionally does not ship fragile binary patches against those internal structs.
 
 ## 2. Uplink Routing & Bridging (`misd`)
 

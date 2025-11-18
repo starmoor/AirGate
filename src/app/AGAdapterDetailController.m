@@ -1,9 +1,11 @@
 #import "AGAdapterDetailController.h"
 #import "AGAdapterHelper.h"
 #import "AGRpcClient.h"
+#import "AGWiFiScanController.h"
 
 typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     AGAdapterDetailSectionInfo = 0,
+    AGAdapterDetailSectionWiFiRF,
     AGAdapterDetailSectionAddressing,
     AGAdapterDetailSectionTraffic,
     AGAdapterDetailSectionBridge,
@@ -17,6 +19,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     NSString *_resolvedUplink;
     BOOL _hotspotActive;
     void (^_onModified)(void);
+    NSDictionary *_radioInfo;
     NSDictionary *_bridgeInfo;
     NSArray<NSDictionary *> *_ndpNeighbors;
     BOOL _isBridgeMember;
@@ -39,7 +42,14 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+    [rc addTarget:self action:@selector(loadExtraInfo) forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = rc;
     [self loadExtraInfo];
+}
+
+- (BOOL)isWifiInterface {
+    return [_adapter[@"name"] isEqualToString:@"en0"] || [_adapter[@"kind"] isEqualToString:@"wifi"];
 }
 
 - (void)loadExtraInfo {
@@ -47,12 +57,17 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     NSString *kind = _adapter[@"kind"] ?: @"";
     BOOL isBridge = [name isEqualToString:@"bridge100"];
     BOOL isUsb = [kind isEqualToString:@"usb"];
+    BOOL isWifi = [self isWifiInterface];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *rInfo = nil;
         NSDictionary *bInfo = nil;
         NSArray *ndp = nil;
         BOOL member = NO;
 
+        if (isWifi) {
+            rInfo = AGRpcCall(@"wifi.radio", @{}, nil)[@"result"];
+        }
         if (isBridge || isUsb) {
             bInfo = AGRpcCall(@"bridge.info", @{}, nil)[@"result"];
             if (isUsb) {
@@ -72,9 +87,11 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self->_radioInfo = [rInfo isKindOfClass:[NSDictionary class]] ? rInfo : nil;
             self->_bridgeInfo = bInfo;
             self->_ndpNeighbors = [ndp isKindOfClass:[NSArray class]] ? ndp : @[];
             self->_isBridgeMember = member;
+            [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
     });
@@ -95,6 +112,10 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case AGAdapterDetailSectionInfo:       return AGL(@"适配器状态", @"Adapter Status");
+        case AGAdapterDetailSectionWiFiRF:
+            return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue])
+                ? AGL(@"Wi-Fi 射频遥测", @"Wi-Fi RF Telemetry")
+                : nil;
         case AGAdapterDetailSectionAddressing: return AGL(@"网络地址", @"Addressing");
         case AGAdapterDetailSectionTraffic:    return AGL(@"流量与包统计", @"Interface Counters");
         case AGAdapterDetailSectionBridge: {
@@ -125,6 +146,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case AGAdapterDetailSectionInfo:       return 6;
+        case AGAdapterDetailSectionWiFiRF:
+            return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue]) ? 7 : 0;
         case AGAdapterDetailSectionAddressing: return 3;
         case AGAdapterDetailSectionTraffic:    return 3;
         case AGAdapterDetailSectionBridge: {
@@ -182,6 +205,59 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         } else {
             cell.textLabel.text = AGL(@"当前角色", @"Role");
             cell.detailTextLabel.text = AGAdapterRoleBadge(_adapter, _resolvedUplink, _hotspotActive);
+        }
+        return cell;
+    }
+
+    if (indexPath.section == AGAdapterDetailSectionWiFiRF) {
+        NSDictionary *ch = _radioInfo[@"channel"] ?: @{};
+        NSDictionary *awdl = _radioInfo[@"awdl"] ?: @{};
+        if (indexPath.row == 0) {
+            cell.textLabel.text = AGL(@"SSID / 信道", @"SSID / Channel");
+            NSString *ssid = [_radioInfo[@"ssid"] length] ? _radioInfo[@"ssid"] : AGL(@"未关联", @"Not Associated");
+            NSString *chStr = [ch[@"label"] length] ? ch[@"label"] : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", ssid, chStr];
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"信号 / 噪声 / SNR", @"RSSI / Noise / SNR");
+            NSInteger rssi = [_radioInfo[@"rssi"] integerValue];
+            NSInteger noise = [_radioInfo[@"noise"] integerValue];
+            NSInteger snr = [_radioInfo[@"snr"] integerValue];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld / %ld dBm · %ld dB", (long)rssi, (long)noise, (long)snr];
+            if (rssi >= -60) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            else if (rssi >= -75) cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+            else if (rssi < 0) cell.detailTextLabel.textColor = [UIColor systemRedColor];
+        } else if (indexPath.row == 2) {
+            cell.textLabel.text = AGL(@"信道负载 / 分天线", @"CCA / Per-Antenna");
+            NSArray *ants = _radioInfo[@"per_antenna_rssi"];
+            NSString *antStr = @"-";
+            if ([ants isKindOfClass:[NSArray class]] && ants.count > 0) {
+                NSMutableArray *parts = [NSMutableArray array];
+                for (NSNumber *v in ants) [parts addObject:[NSString stringWithFormat:@"%ld", (long)v.integerValue]];
+                antStr = [NSString stringWithFormat:@"[%@]", [parts componentsJoinedByString:@", "]];
+            }
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"CCA %@%% · %@", _radioInfo[@"cca"] ?: @0, antStr];
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = AGL(@"速率 / 发射功率", @"Rate / TxPower");
+            double tx = [_radioInfo[@"tx_rate_mbps"] doubleValue];
+            NSInteger pwr = [_radioInfo[@"tx_power_dbm"] integerValue];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"Tx %.0f Mbps · %ld dBm", tx, (long)pwr];
+        } else if (indexPath.row == 4) {
+            cell.textLabel.text = AGL(@"协议 / MCS / MIMO", @"PHY / MCS / MIMO");
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · MCS %@ · %@SS",
+                                         _radioInfo[@"phy_mode"] ?: @"-",
+                                         _radioInfo[@"mcs_index"] ?: @0,
+                                         _radioInfo[@"max_nss"] ?: @0];
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = AGL(@"加密 / AWDL", @"Security / AWDL");
+            NSString *awdlStr = [awdl[@"interface"] length]
+                ? [NSString stringWithFormat:@"%@ (%@)", awdl[@"interface"], awdl[@"peer_count"] ?: @0]
+                : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", _radioInfo[@"security"] ?: @"-", awdlStr];
+        } else {
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.textLabel.text = AGL(@"扫描周边信道与 Wi-Fi", @"Scan Nearby Channels & APs");
+            cell.textLabel.textColor = [UIColor systemBlueColor];
         }
         return cell;
     }
@@ -309,6 +385,14 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSString *name = _adapter[@"name"] ?: @"";
+
+    if (indexPath.section == AGAdapterDetailSectionWiFiRF) {
+        if (indexPath.row == 6) {
+            AGWiFiScanController *vc = [[AGWiFiScanController alloc] init];
+            [self.navigationController pushViewController:vc animated:YES];
+        }
+        return;
+    }
 
     if (indexPath.section == AGAdapterDetailSectionAddressing) {
         NSString *val = nil;

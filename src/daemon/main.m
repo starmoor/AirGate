@@ -12,6 +12,7 @@
 #import "AGPfEngine.h"
 #import "AGRpcServer.h"
 #import "AGTelemetry.h"
+#import "AGWiFiRadio.h"
 
 static AGRpcServer *gServer = nil;
 
@@ -46,6 +47,7 @@ int main(int argc, const char *argv[]) {
         [gatewayTuning applyConfig:cfg error:nil];
 
         AGBridgeManager *bridgeManager = [[AGBridgeManager alloc] init];
+        AGWiFiRadio *wifiRadio = [[AGWiFiRadio alloc] init];
 
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
@@ -56,6 +58,7 @@ int main(int argc, const char *argv[]) {
         gServer.dnsSnooper = dnsSnooper;
         gServer.gatewayTuning = gatewayTuning;
         gServer.bridgeManager = bridgeManager;
+        gServer.wifiRadio = wifiRadio;
 
         __weak AGRpcServer *weakServer = gServer;
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {

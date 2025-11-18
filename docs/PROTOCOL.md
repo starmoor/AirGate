@@ -178,6 +178,11 @@ Inspect `bridge100` L2 configuration, member ports, L2 MAC learning table (cross
 ### `gateway.tuning` / `gateway.set_tuning`
 Read and tune XNU kernel TCP/IP & bridge parameters (`ip_ttl`, `bridge_mss_reduce`, `tcp_ecn_out`, `tcp_ecn_in`, `tcp_fastopen`, `tcp_autorcvbufmax`, `tcp_autosndbufmax`) plus live read-only XNU stack telemetry (`ip_forwarding`, `ip6_forwarding`, CUBIC/NewReno socket counts, LEDBAT++/rLEDBAT, `maxsockbuf`). Initial system values are captured at daemon startup and restored on `system.reset`.
 
+### `wifi.radio` / `wifi.scan`
+On-demand Wi-Fi RF telemetry and nearby spectrum scan (zero background polling):
+- `wifi.radio`: returns `en0` SSID, channel/band/width, PHY mode, security, RSSI/noise/SNR, CCA %, per-antenna RSSI array, Tx/Rx rate, TxPower, MCS, MIMO NSS, guard interval, and AWDL peer summary.
+- `wifi.scan`: performs an on-demand active scan returning `networks` (sorted by descending RSSI) and `channels` (per-channel AP count and strongest RSSI congestion summary).
+
 ### `dns_override.set` / `dns_override.clear`
 Transparently redirect UDP/TCP 53 on `bridge100` to a target DNS server (`{ "server": "223.5.5.5", "port": 53 }`).
 

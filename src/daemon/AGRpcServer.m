@@ -12,6 +12,7 @@
 #import "AGPaths.h"
 #import "AGPfEngine.h"
 #import "AGTelemetry.h"
+#import "AGWiFiRadio.h"
 #import <fcntl.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
@@ -673,6 +674,25 @@
             @"status": [self.dnsSnooper status],
             @"logs": [self.dnsSnooper recentLogs:limit]
         }];
+    }
+
+    if ([method isEqualToString:@"wifi.radio"]) {
+        if (!self.wifiRadio) {
+            return [self errorResponse:reqId code:-32004 message:@"Wi-Fi radio module unavailable"];
+        }
+        return [self okResponse:reqId result:[self.wifiRadio radioInfo]];
+    }
+
+    if ([method isEqualToString:@"wifi.scan"]) {
+        if (!self.wifiRadio) {
+            return [self errorResponse:reqId code:-32004 message:@"Wi-Fi radio module unavailable"];
+        }
+        NSError *scanErr = nil;
+        NSDictionary *scanRes = [self.wifiRadio scanNearbyAPsWithError:&scanErr];
+        if (!scanRes) {
+            return [self errorResponse:reqId code:-32004 message:scanErr.localizedDescription ?: @"Wi-Fi scan failed"];
+        }
+        return [self okResponse:reqId result:scanRes];
     }
 
     if ([method isEqualToString:@"config.get"]) {

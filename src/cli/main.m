@@ -17,6 +17,7 @@ static void AGPrintUsage(void) {
            "  ndp        list [if]\n"
            "  bridge     show | add <if> | del <if>\n"
            "  tuning     show | set <key> <val> | reset\n"
+           "  wifi       radio | scan\n"
            "  probe      <if> [host] [port] | --all [host] [port]\n"
            "  states     [--iface <if>] [--proto <tcp|udp>] [--ip <ip>] [--nat] [--limit N]\n"
            "  hotspot    on | off | info | password [new] | band <2.4ghz|5ghz> | max-hosts <N> | auto-off <sec>\n"
@@ -436,6 +437,14 @@ int main(int argc, const char *argv[]) {
                 method = @"capture.delete";
                 params = @{ @"path": args[2] };
             }
+        } else if ([cmd isEqualToString:@"wifi"] && args.count >= 2) {
+            if ([sub isEqualToString:@"radio"]) {
+                method = @"wifi.radio";
+                viewMode = @"wifi.radio";
+            } else if ([sub isEqualToString:@"scan"]) {
+                method = @"wifi.scan";
+                viewMode = @"wifi.scan";
+            }
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([sub isEqualToString:@"get"]) {
                 method = @"config.get";
@@ -670,6 +679,90 @@ int main(int argc, const char *argv[]) {
                            dst.UTF8String,
                            [s[@"state"] UTF8String],
                            [AGFormatBytes([s[@"total_bytes"] unsignedLongLongValue]) UTF8String]);
+                }
+            }
+        } else if ([viewMode isEqualToString:@"wifi.radio"]) {
+            if (![res[@"available"] boolValue]) {
+                printf("CoreWiFi radio telemetry unavailable\n");
+            } else {
+                NSDictionary *ch = res[@"channel"] ?: @{};
+                NSDictionary *awdl = res[@"awdl"] ?: @{};
+                NSArray *perAnt = res[@"per_antenna_rssi"];
+                NSString *antStr = @"-";
+                if ([perAnt isKindOfClass:[NSArray class]] && perAnt.count > 0) {
+                    NSMutableArray *parts = [NSMutableArray array];
+                    for (NSNumber *v in perAnt) [parts addObject:[NSString stringWithFormat:@"%ld", (long)v.integerValue]];
+                    antStr = [NSString stringWithFormat:@"[%@] dBm", [parts componentsJoinedByString:@", "]];
+                }
+                printf("interface:        %s (%s)\n",
+                       [res[@"interface"] UTF8String] ?: "en0",
+                       [res[@"connected"] boolValue] ? "connected" : "disconnected");
+                if ([res[@"ssid"] length]) {
+                    printf("ssid:             %s\n", [res[@"ssid"] UTF8String]);
+                }
+                if ([res[@"bssid"] length]) {
+                    printf("bssid:            %s\n", [res[@"bssid"] UTF8String]);
+                }
+                printf("channel:          %s (ch %ld, %s, %ld MHz)\n",
+                       [ch[@"label"] length] ? [ch[@"label"] UTF8String] : "-",
+                       (long)[ch[@"number"] integerValue],
+                       [ch[@"band"] UTF8String] ?: "-",
+                       (long)[ch[@"width_mhz"] integerValue]);
+                printf("phy / security:   %s / %s\n",
+                       [res[@"phy_mode"] UTF8String] ?: "-",
+                       [res[@"security"] UTF8String] ?: "-");
+                printf("signal:           RSSI %ld dBm  Noise %ld dBm  SNR %ld dB  CCA %ld%%\n",
+                       (long)[res[@"rssi"] integerValue],
+                       (long)[res[@"noise"] integerValue],
+                       (long)[res[@"snr"] integerValue],
+                       (long)[res[@"cca"] integerValue]);
+                printf("per_antenna_rssi: %s\n", antStr.UTF8String);
+                printf("link_rate:        Tx %.1f Mbps  Rx %.1f Mbps  TxPower %ld dBm\n",
+                       [res[@"tx_rate_mbps"] doubleValue],
+                       [res[@"rx_rate_mbps"] doubleValue],
+                       (long)[res[@"tx_power_dbm"] integerValue]);
+                printf("modulation:       MCS %ld  NSS tx=%ld/max=%ld  GI %ld ns\n",
+                       (long)[res[@"mcs_index"] integerValue],
+                       (long)[res[@"tx_nss"] integerValue],
+                       (long)[res[@"max_nss"] integerValue],
+                       (long)[res[@"guard_interval"] integerValue]);
+                if ([awdl[@"interface"] length]) {
+                    printf("awdl:             %s (peers=%ld%s%s)\n",
+                           [awdl[@"interface"] UTF8String],
+                           (long)[awdl[@"peer_count"] integerValue],
+                           [awdl[@"master_channel"] length] ? ", master=" : "",
+                           [awdl[@"master_channel"] length] ? [awdl[@"master_channel"] UTF8String] : "");
+                }
+            }
+        } else if ([viewMode isEqualToString:@"wifi.scan"]) {
+            NSArray *channels = res[@"channels"];
+            NSArray *nets = res[@"networks"];
+            if (channels.count > 0) {
+                printf("Channel Congestion (%lu channels):\n", (unsigned long)channels.count);
+                printf("  %-8s %-6s %-6s %s\n", "BAND", "CH", "APS", "STRONGEST");
+                for (NSDictionary *c in channels) {
+                    printf("  %-8s %-6ld %-6ld %ld dBm\n",
+                           [c[@"band"] UTF8String] ?: "-",
+                           (long)[c[@"channel"] integerValue],
+                           (long)[c[@"ap_count"] integerValue],
+                           (long)[c[@"strongest_rssi"] integerValue]);
+                }
+                printf("\n");
+            }
+            if (nets.count == 0) {
+                printf("No nearby Wi-Fi networks found\n");
+            } else {
+                printf("Nearby Networks (%lu):\n", (unsigned long)nets.count);
+                printf("  %-7s %-5s %-7s %-6s %-18s %s\n", "RSSI", "CH", "BAND", "WIDTH", "SECURITY", "SSID");
+                for (NSDictionary *n in nets) {
+                    NSString *ssid = [n[@"ssid"] length] ? n[@"ssid"] : @"(hidden)";
+                    printf("  %-7ld %-5ld %-7s %-6ld %-18s %s\n",
+                           (long)[n[@"rssi"] integerValue],
+                           (long)[n[@"channel"] integerValue],
+                           [n[@"band"] UTF8String] ?: "-",
+                           (long)[n[@"width_mhz"] integerValue],
+                           [n[@"security"] UTF8String] ?: "-",
+                           ssid.UTF8String);
                 }
             }
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
