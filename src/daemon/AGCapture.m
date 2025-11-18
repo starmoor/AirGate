@@ -5,6 +5,7 @@
 #import <fcntl.h>
 #import <net/if.h>
 #import <sys/ioctl.h>
+#import <sys/socket.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
@@ -27,6 +28,182 @@ typedef struct {
 } ag_pcaprec_hdr_t;
 #pragma pack(pop)
 
+static BOOL AGWriteAll(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t remaining = len;
+    while (remaining > 0) {
+        ssize_t w = write(fd, p, remaining);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (w == 0) return NO;
+        p += w;
+        remaining -= (size_t)w;
+    }
+    return YES;
+}
+
+@interface AGCaptureStreamSession : NSObject
+@property (nonatomic, copy) NSString *interface;
+@property (nonatomic, copy) void (^onFinish)(AGCaptureStreamSession *session);
+- (instancetype)initWithInterface:(NSString *)iface
+                            bpfFd:(int)bpfFd
+                         clientFd:(int)clientFd
+                           bufLen:(u_int)bufLen
+                          snaplen:(uint32_t)snaplen
+                       timeoutSec:(NSUInteger)timeoutSec;
+- (void)start;
+- (void)stop;
+@end
+
+@implementation AGCaptureStreamSession {
+    dispatch_queue_t _queue;
+    dispatch_source_t _bpfSource;
+    dispatch_source_t _clientSource;
+    dispatch_source_t _timeoutTimer;
+    int _bpfFd;
+    int _clientFd;
+    uint8_t *_buf;
+    u_int _bufLen;
+    uint32_t _snaplen;
+    NSUInteger _timeoutSec;
+    BOOL _stopped;
+    uint64_t _packets;
+    uint64_t _bytes;
+}
+
+- (instancetype)initWithInterface:(NSString *)iface
+                            bpfFd:(int)bpfFd
+                         clientFd:(int)clientFd
+                           bufLen:(u_int)bufLen
+                          snaplen:(uint32_t)snaplen
+                       timeoutSec:(NSUInteger)timeoutSec {
+    self = [super init];
+    if (self) {
+        _interface = [iface copy];
+        _bpfFd = bpfFd;
+        _clientFd = clientFd;
+        _bufLen = bufLen;
+        _buf = (uint8_t *)malloc(bufLen);
+        _snaplen = snaplen;
+        _timeoutSec = timeoutSec;
+        _queue = dispatch_queue_create("com.starmoor.airgate.capture.stream", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_buf) {
+        free(_buf);
+        _buf = NULL;
+    }
+}
+
+- (void)start {
+    dispatch_async(_queue, ^{
+        if (self->_stopped) return;
+        __weak typeof(self) weakSelf = self;
+
+        self->_bpfSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)self->_bpfFd, 0, self->_queue);
+        dispatch_source_set_event_handler(self->_bpfSource, ^{
+            [weakSelf drainBpfLocked];
+        });
+        dispatch_resume(self->_bpfSource);
+
+        self->_clientSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)self->_clientFd, 0, self->_queue);
+        dispatch_source_set_event_handler(self->_clientSource, ^{
+            char tmp[64];
+            ssize_t r = recv(self->_clientFd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                [weakSelf stopLocked];
+            }
+        });
+        dispatch_resume(self->_clientSource);
+
+        if (self->_timeoutSec > 0) {
+            self->_timeoutTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_queue);
+            dispatch_source_set_timer(self->_timeoutTimer,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self->_timeoutSec * NSEC_PER_SEC)),
+                                      DISPATCH_TIME_FOREVER,
+                                      NSEC_PER_SEC);
+            dispatch_source_set_event_handler(self->_timeoutTimer, ^{
+                [weakSelf stopLocked];
+            });
+            dispatch_resume(self->_timeoutTimer);
+        }
+    });
+}
+
+- (void)drainBpfLocked {
+    if (_stopped || _bpfFd < 0 || _clientFd < 0 || !_buf) return;
+    ssize_t n = read(_bpfFd, _buf, _bufLen);
+    if (n <= 0) return;
+
+    NSMutableData *batch = [NSMutableData dataWithCapacity:(NSUInteger)n + 512];
+    uint8_t *ptr = _buf;
+    uint8_t *end = _buf + n;
+    while (ptr + sizeof(struct ag_bpf_hdr) <= end) {
+        struct ag_bpf_hdr *bh = (struct ag_bpf_hdr *)ptr;
+        if (bh->bh_hdrlen == 0 || ptr + bh->bh_hdrlen + bh->bh_caplen > end) break;
+
+        uint32_t inclLen = MIN(bh->bh_caplen, _snaplen);
+        ag_pcaprec_hdr_t rh = {
+            .ts_sec = (uint32_t)bh->bh_tstamp.tv_sec,
+            .ts_usec = (uint32_t)bh->bh_tstamp.tv_usec,
+            .incl_len = inclLen,
+            .orig_len = bh->bh_datalen
+        };
+        [batch appendBytes:&rh length:sizeof(rh)];
+        [batch appendBytes:(ptr + bh->bh_hdrlen) length:inclLen];
+        _packets++;
+        _bytes += sizeof(rh) + inclLen;
+
+        ptr += AG_BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
+    }
+
+    if (batch.length > 0 && !AGWriteAll(_clientFd, batch.bytes, batch.length)) {
+        [self stopLocked];
+    }
+}
+
+- (void)stopLocked {
+    if (_stopped) return;
+    _stopped = YES;
+    if (_timeoutTimer) {
+        dispatch_source_cancel(_timeoutTimer);
+        _timeoutTimer = nil;
+    }
+    if (_bpfSource) {
+        dispatch_source_cancel(_bpfSource);
+        _bpfSource = nil;
+    }
+    if (_clientSource) {
+        dispatch_source_cancel(_clientSource);
+        _clientSource = nil;
+    }
+    if (_bpfFd >= 0) {
+        close(_bpfFd);
+        _bpfFd = -1;
+    }
+    if (_clientFd >= 0) {
+        close(_clientFd);
+        _clientFd = -1;
+    }
+    AGLog(@"Capture stream stopped on %@ (packets=%llu, bytes=%llu)", _interface, _packets, _bytes);
+    void (^cb)(AGCaptureStreamSession *) = _onFinish;
+    _onFinish = nil;
+    if (cb) cb(self);
+}
+
+- (void)stop {
+    dispatch_async(_queue, ^{
+        [self stopLocked];
+    });
+}
+
+@end
+
 @implementation AGCapture {
     dispatch_queue_t _queue;
     dispatch_source_t _readSource;
@@ -42,6 +219,7 @@ typedef struct {
     uint64_t _bytesWritten;
     uint64_t _maxBytes;
     time_t _startTime;
+    NSMutableArray<AGCaptureStreamSession *> *_streams;
 }
 
 - (instancetype)init {
@@ -49,6 +227,7 @@ typedef struct {
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.capture", DISPATCH_QUEUE_SERIAL);
         _bpfFd = -1;
+        _streams = [NSMutableArray array];
     }
     return self;
 }
@@ -66,7 +245,8 @@ typedef struct {
             @"output_path": self->_outputPath ?: @"",
             @"packets": @(self->_packetsCaptured),
             @"bytes": @(self->_bytesWritten),
-            @"elapsed_sec": self->_bpfFd >= 0 ? @(time(NULL) - self->_startTime) : @0
+            @"elapsed_sec": self->_bpfFd >= 0 ? @(time(NULL) - self->_startTime) : @0,
+            @"active_streams": @(self->_streams.count)
         };
     });
     return st;
@@ -239,6 +419,139 @@ typedef struct {
         free(_buf);
         _buf = nil;
     }
+}
+
+- (BOOL)startStreamOnInterface:(NSString *)ifname
+                       snaplen:(uint32_t)snaplen
+                    timeoutSec:(NSUInteger)timeoutSec
+                      clientFd:(int)clientFd
+              handshakeBuilder:(NSData *(^)(NSDictionary *meta))handshakeBuilder
+                         error:(NSError **)error {
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+
+    dispatch_sync(_queue, ^{
+        if (self->_streams.count >= 4) {
+            localErr = [NSError errorWithDomain:@"AirGateCapture"
+                                           code:-32004
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Too many active capture streams (max 4)" }];
+            return;
+        }
+
+        NSString *iface = (ifname.length > 0) ? ifname : @"bridge100";
+        if (if_nametoindex(iface.UTF8String) == 0) {
+            localErr = [NSError errorWithDomain:@"AirGateCapture"
+                                           code:-32001
+                                       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Interface not found: %@", iface] }];
+            return;
+        }
+
+        int fd = -1;
+        for (int i = 0; i < 32; i++) {
+            char dev[32];
+            snprintf(dev, sizeof(dev), "/dev/bpf%d", i);
+            fd = open(dev, O_RDONLY | O_NONBLOCK);
+            if (fd >= 0) break;
+        }
+        if (fd < 0) {
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                           code:errno
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"No available /dev/bpf device" }];
+            return;
+        }
+
+        u_int bufLen = 65536;
+        (void)ioctl(fd, AG_BIOCSBLEN, &bufLen);
+        if (ioctl(fd, AG_BIOCGBLEN, &bufLen) < 0 || bufLen == 0) bufLen = 65536;
+
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        strlcpy(ifr.ifr_name, iface.UTF8String, sizeof(ifr.ifr_name));
+        if (ioctl(fd, AG_BIOCSETIF, &ifr) < 0) {
+            int e = errno;
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                           code:e
+                                       userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"BIOCSETIF(%@) failed: %s", iface, strerror(e)] }];
+            return;
+        }
+
+        u_int immediate = 1;
+        (void)ioctl(fd, AG_BIOCIMMEDIATE, &immediate);
+        u_int dlt = AG_DLT_EN10MB;
+        (void)ioctl(fd, AG_BIOCGDLT, &dlt);
+
+        uint32_t clampedSnap = (snaplen == 0) ? 65535 : MIN(MAX(snaplen, 64u), 65535u);
+        NSDictionary *meta = @{
+            @"streaming": @YES,
+            @"interface": iface,
+            @"dlt": @(dlt),
+            @"snaplen": @(clampedSnap),
+            @"timeout_sec": @(timeoutSec)
+        };
+
+        NSData *handshake = handshakeBuilder ? handshakeBuilder(meta) : nil;
+        if (handshake.length > 0 && !AGWriteAll(clientFd, handshake.bytes, handshake.length)) {
+            int e = errno;
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                           code:e
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Failed to write stream handshake" }];
+            return;
+        }
+
+        ag_pcap_hdr_t gh = {
+            .magic = 0xa1b2c3d4,
+            .version_major = 2,
+            .version_minor = 4,
+            .thiszone = 0,
+            .sigfigs = 0,
+            .snaplen = clampedSnap,
+            .network = dlt
+        };
+        if (!AGWriteAll(clientFd, &gh, sizeof(gh))) {
+            int e = errno;
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                           code:e
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Failed to write pcap global header" }];
+            return;
+        }
+
+        AGCaptureStreamSession *session = [[AGCaptureStreamSession alloc] initWithInterface:iface
+                                                                                      bpfFd:fd
+                                                                                   clientFd:clientFd
+                                                                                     bufLen:bufLen
+                                                                                    snaplen:clampedSnap
+                                                                                 timeoutSec:timeoutSec];
+        __weak typeof(self) weakSelf = self;
+        session.onFinish = ^(AGCaptureStreamSession *finished) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            dispatch_async(strongSelf->_queue, ^{
+                [strongSelf->_streams removeObject:finished];
+            });
+        };
+        [self->_streams addObject:session];
+        [session start];
+        AGLog(@"Capture stream started on %@ (dlt=%u, snaplen=%u, timeout=%lus, active_streams=%lu)",
+              iface, dlt, clampedSnap, (unsigned long)timeoutSec, (unsigned long)self->_streams.count);
+        ok = YES;
+    });
+
+    if (!ok && error) *error = localErr;
+    return ok;
+}
+
+- (void)stopAllStreams {
+    dispatch_sync(_queue, ^{
+        NSArray<AGCaptureStreamSession *> *copy = [self->_streams copy];
+        [self->_streams removeAllObjects];
+        for (AGCaptureStreamSession *s in copy) {
+            s.onFinish = nil;
+            [s stop];
+        }
+    });
 }
 
 - (NSDictionary *)stop {

@@ -66,7 +66,7 @@ include $(THEOS_MAKE_PATH)/application.mk
 
 before-package::
 	chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst" "$(THEOS_STAGING_DIR)/DEBIAN/prerm" 2>/dev/null || true
-	chmod 644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.starmoor.airgated.plist" 2>/dev/null || true
+	chmod 644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.starmoor.airgated.plist" "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" 2>/dev/null || true
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 	find "$(THEOS_STAGING_DIR)" -type f \( -name "*.dylib" -o -name "AirGatePrefs" \) -exec ldid -S {} +
 	ldid -Sentitlements.plist "$(THEOS_STAGING_DIR)/usr/libexec/airgated"
@@ -76,4 +76,10 @@ ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 	    -e 's/^Name: AirGate$$/Name: AirGate (roothide)/' \
 	    "$(THEOS_STAGING_DIR)/DEBIAN/control" > "$(THEOS_STAGING_DIR)/DEBIAN/control.tmp" \
 	  && mv "$(THEOS_STAGING_DIR)/DEBIAN/control.tmp" "$(THEOS_STAGING_DIR)/DEBIAN/control"
+else
+	if [ -f "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then \
+	  sed 's|/usr/libexec/airgated|/var/jb/usr/libexec/airgated|g' \
+	      "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" > "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist.tmp" \
+	    && mv "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist.tmp" "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist"; \
+	fi
 endif

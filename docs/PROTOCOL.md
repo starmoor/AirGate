@@ -229,7 +229,12 @@ Manage PF transparent `rdr` rules for development traffic interception/modificat
 ### `capture.start` / `capture.stop` / `capture.status`
 On-demand BPF/pcap capture on a selected interface with auto-stop timeout (default 60s, max 600s) and max size cap (default 20 MB).
 - **`capture.start` Params**: `{ "interface": "bridge100", "timeout_sec": 60, "max_bytes": 20971520, "output_path": "" }`
-- **Result**: `{ "active": true, "interface": "bridge100", "output_path": ".../airgate-173...pcap", "packets": 0, "bytes": 24 }`
+- **Result**: `{ "active": true, "interface": "bridge100", "output_path": ".../airgate-173...pcap", "packets": 0, "bytes": 24, "active_streams": 0 }`
+
+### `capture.stream` (Long-Lived Binary PCAP Stream)
+Zero-disk live packet streaming over the Unix socket for `wireshark -k -i -` or `tcpdump -r -` (max 4 concurrent streams):
+- **Params**: `{ "interface": "bridge100", "timeout_sec": 0, "snaplen": 65535 }` (`timeout_sec: 0` streams until client disconnect).
+- **Wire Protocol**: Server writes one NDJSON handshake line (`{"jsonrpc":"2.0","id":1,"result":{"streaming":true,"interface":"...","dlt":1,"snaplen":65535}}\n`), followed immediately by raw libpcap v2.4 binary frames starting with the 24-byte global header (`0xa1b2c3d4`). Disconnecting the socket tears down `/dev/bpfN` immediately.
 
 ## Error Codes
 

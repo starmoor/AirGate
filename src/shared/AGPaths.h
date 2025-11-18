@@ -1,7 +1,16 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#ifdef THEOS_PACKAGE_SCHEME_ROOTHIDE
 #import <roothide.h>
+#else
+static inline NSString *jbroot(NSString *path) {
+    if (!path) return @"/var/jb";
+    if ([path hasPrefix:@"/var/jb"]) return path;
+    if ([path hasPrefix:@"/"]) return [@"/var/jb" stringByAppendingString:path];
+    return [@"/var/jb/" stringByAppendingString:path];
+}
+#endif
 
 #define AG_VERSION "0.2.0"
 

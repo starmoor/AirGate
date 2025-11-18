@@ -87,6 +87,7 @@ int main(int argc, const char *argv[]) {
             [dnsSnooper stop];
             [failoverWatcher stop];
             [capture stop];
+            [capture stopAllStreams];
             [hotspotController stop];
             [telemetry stop];
             [gatewayTuning restoreDefaults];

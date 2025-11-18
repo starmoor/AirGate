@@ -1,5 +1,10 @@
 #!/bin/sh
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-    launchctl bootout system/com.starmoor.airgated 2>/dev/null || launchctl unload "/Library/LaunchDaemons/com.starmoor.airgated.plist" 2>/dev/null || true
+    if [ -f "/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
+        PLIST="/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist"
+    else
+        PLIST="/Library/LaunchDaemons/com.starmoor.airgated.plist"
+    fi
+    launchctl bootout system/com.starmoor.airgated 2>/dev/null || launchctl unload "$PLIST" 2>/dev/null || true
 fi
 exit 0

@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
-PLIST="/Library/LaunchDaemons/com.starmoor.airgated.plist"
+if [ -f "/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
+    PREFIX="/var/jb"
+else
+    PREFIX=""
+fi
+PLIST="${PREFIX}/Library/LaunchDaemons/com.starmoor.airgated.plist"
 chmod 644 "$PLIST" 2>/dev/null || true
 chown root:wheel "$PLIST" 2>/dev/null || true
 
@@ -9,5 +14,5 @@ launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl load -w "$PLIST" 2>
 launchctl kickstart -k system/com.starmoor.airgated 2>/dev/null || true
 launchctl kickstart -k system/com.apple.wifid 2>/dev/null || true
 launchctl kickstart -k system/com.apple.MobileInternetSharing 2>/dev/null || true
-uicache -p /Applications/AirGate.app 2>/dev/null || true
+uicache -p "${PREFIX}/Applications/AirGate.app" 2>/dev/null || true
 exit 0

@@ -7,7 +7,6 @@
 #import <fcntl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
-#import <roothide.h>
 #import <sys/ioctl.h>
 #import <unistd.h>
 

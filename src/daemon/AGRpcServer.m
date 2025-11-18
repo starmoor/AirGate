@@ -160,14 +160,20 @@
     }
 
     BOOL keepOpen = NO;
+    BOOL handoff = NO;
     if (buf.length > 0) {
-        NSDictionary *resp = [self handleRequestData:buf keepOpen:&keepOpen];
-        NSData *outData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
-        if (outData) {
-            NSMutableData *line = [outData mutableCopy];
-            [line appendBytes:"\n" length:1];
-            (void)write(clientFd, line.bytes, line.length);
+        NSDictionary *resp = [self handleRequestData:buf clientFd:clientFd keepOpen:&keepOpen handoff:&handoff];
+        if (!handoff && resp) {
+            NSData *outData = [NSJSONSerialization dataWithJSONObject:resp options:0 error:nil];
+            if (outData) {
+                NSMutableData *line = [outData mutableCopy];
+                [line appendBytes:"\n" length:1];
+                (void)write(clientFd, line.bytes, line.length);
+            }
         }
+    }
+    if (handoff) {
+        return;
     }
     if (keepOpen) {
         if (_subscribers.count >= 16) {
@@ -206,8 +212,12 @@
     [self.gatewayTuning applyConfig:cfg error:nil];
 }
 
-- (NSDictionary *)handleRequestData:(NSData *)data keepOpen:(BOOL *)keepOpen {
+- (NSDictionary *)handleRequestData:(NSData *)data
+                           clientFd:(int)clientFd
+                           keepOpen:(BOOL *)keepOpen
+                            handoff:(BOOL *)handoff {
     if (keepOpen) *keepOpen = NO;
+    if (handoff) *handoff = NO;
     NSError *err = nil;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
     if (![obj isKindOfClass:[NSDictionary class]]) {
@@ -241,6 +251,7 @@
         // Reset AirGate-owned configuration to defaults and hand system-owned features back to iOS.
         NSDictionary *prevCfg = AGConfigLoad();
         [self.capture stop];
+        [self.capture stopAllStreams];
         [self.dnsSnooper stop];
         [self.dnsSnooper clearLogs];
         [self.failoverWatcher resetState];
@@ -643,6 +654,30 @@
         NSDictionary *st = [self.capture stop];
         [self publishEvent:@"capture.stopped" data:st];
         return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"capture.stream"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"bridge100";
+        uint32_t snaplen = (uint32_t)[params[@"snaplen"] unsignedIntegerValue];
+        NSUInteger timeoutSec = [params[@"timeout_sec"] unsignedIntegerValue];
+        NSError *streamErr = nil;
+        BOOL ok = [self.capture startStreamOnInterface:iface
+                                               snaplen:snaplen
+                                            timeoutSec:timeoutSec
+                                              clientFd:clientFd
+                                      handshakeBuilder:^NSData *(NSDictionary *meta) {
+            NSDictionary *okObj = [self okResponse:reqId result:meta];
+            NSData *json = [NSJSONSerialization dataWithJSONObject:okObj options:0 error:nil];
+            if (!json) return nil;
+            NSMutableData *line = [json mutableCopy];
+            [line appendBytes:"\n" length:1];
+            return line;
+        } error:&streamErr];
+        if (!ok) {
+            return [self errorResponse:reqId code:-32003 message:streamErr.localizedDescription ?: @"Capture stream failed"];
+        }
+        if (handoff) *handoff = YES;
+        return nil;
     }
 
     if ([method isEqualToString:@"dns_snoop.status"]) {

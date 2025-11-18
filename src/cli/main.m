@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <signal.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <unistd.h>
@@ -25,7 +26,7 @@ static void AGPrintUsage(void) {
            "  client     list | block <ip> | unblock <ip> | rename <mac> [alias]\n"
            "  redirect   set <host> <port> [ports] [ip] | clear\n"
            "  forward    set <in_if> <port> <target_ip> <target_port> [proto] | clear\n"
-           "  capture    start [if] [sec] | stop | status | files | delete <path>\n"
+           "  capture    start [if] [sec] | stop | status | files | delete <path> | stream [if] [--timeout N] [--snaplen N]\n"
            "  config     get | set <json>\n"
            "  watch      subscribe to live JSON-RPC event stream\n"
            "  reset      restore AirGate defaults & release system controls\n"
@@ -81,6 +82,125 @@ static int AGWatchEvents(BOOL jsonOut) {
         }
     }
     fclose(fp);
+    return 0;
+}
+
+static BOOL AGWriteStdoutAll(const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t w = write(STDOUT_FILENO, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if (w == 0) return NO;
+        p += w;
+        rem -= (size_t)w;
+    }
+    return YES;
+}
+
+static int AGStreamCapture(NSString *iface, NSUInteger timeoutSec, uint32_t snaplen) {
+    signal(SIGPIPE, SIG_IGN);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        return 1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, AGSocketPath().UTF8String, sizeof(addr.sun_path));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("connect");
+        close(fd);
+        return 1;
+    }
+
+    NSDictionary *req = @{
+        @"jsonrpc": @"2.0",
+        @"id": @1,
+        @"method": @"capture.stream",
+        @"params": @{
+            @"interface": iface ?: @"bridge100",
+            @"timeout_sec": @(timeoutSec),
+            @"snaplen": @(snaplen)
+        }
+    };
+    NSData *reqData = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
+    if (!reqData) {
+        close(fd);
+        return 1;
+    }
+    NSMutableData *line = [reqData mutableCopy];
+    [line appendBytes:"\n" length:1];
+    if (write(fd, line.bytes, line.length) <= 0) {
+        perror("write");
+        close(fd);
+        return 1;
+    }
+
+    NSMutableData *hdrBuf = [NSMutableData data];
+    uint8_t chunk[16384];
+    ssize_t n = 0;
+    NSUInteger nlIndex = NSNotFound;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        NSUInteger prevLen = hdrBuf.length;
+        [hdrBuf appendBytes:chunk length:(NSUInteger)n];
+        const uint8_t *nl = memchr(chunk, '\n', (size_t)n);
+        if (nl != NULL) {
+            nlIndex = prevLen + (NSUInteger)(nl - chunk);
+            break;
+        }
+        if (hdrBuf.length > 65536) break;
+    }
+
+    if (nlIndex == NSNotFound) {
+        fprintf(stderr, "Error: invalid handshake from airgated\n");
+        close(fd);
+        return 1;
+    }
+
+    NSData *jsonLine = [hdrBuf subdataWithRange:NSMakeRange(0, nlIndex)];
+    NSDictionary *resp = [NSJSONSerialization JSONObjectWithData:jsonLine options:0 error:nil];
+    if (![resp isKindOfClass:[NSDictionary class]]) {
+        fprintf(stderr, "Error: malformed handshake JSON from airgated\n");
+        close(fd);
+        return 1;
+    }
+    if (resp[@"error"]) {
+        fprintf(stderr, "RPC error %ld: %s\n",
+                (long)[resp[@"error"][@"code"] integerValue],
+                [resp[@"error"][@"message"] UTF8String] ?: "stream error");
+        close(fd);
+        return 1;
+    }
+
+    NSDictionary *meta = resp[@"result"];
+    fprintf(stderr, "airgatectl: streaming %s (dlt=%ld, snaplen=%ld)%s\n",
+            [meta[@"interface"] UTF8String] ?: iface.UTF8String,
+            (long)[meta[@"dlt"] integerValue],
+            (long)[meta[@"snaplen"] integerValue],
+            timeoutSec > 0 ? [[NSString stringWithFormat:@" for %lus", (unsigned long)timeoutSec] UTF8String] : "");
+
+    NSUInteger remStart = nlIndex + 1;
+    if (remStart < hdrBuf.length) {
+        const uint8_t *bytes = hdrBuf.bytes;
+        if (!AGWriteStdoutAll(bytes + remStart, hdrBuf.length - remStart)) {
+            close(fd);
+            return 0;
+        }
+    }
+
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        if (!AGWriteStdoutAll(chunk, (size_t)n)) {
+            break;
+        }
+    }
+
+    close(fd);
     return 0;
 }
 
@@ -436,6 +556,27 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"delete"] && args.count >= 3) {
                 method = @"capture.delete";
                 params = @{ @"path": args[2] };
+            } else if ([sub isEqualToString:@"stream"]) {
+                NSString *iface = @"bridge100";
+                NSUInteger timeoutSec = 0;
+                uint32_t snaplen = 65535;
+                BOOL gotIface = NO;
+                for (NSUInteger i = 2; i < args.count; i++) {
+                    NSString *tok = args[i];
+                    if (([tok isEqualToString:@"--timeout"] || [tok isEqualToString:@"-t"]) && i + 1 < args.count) {
+                        timeoutSec = (NSUInteger)MAX(0, args[++i].integerValue);
+                    } else if (([tok isEqualToString:@"--snaplen"] || [tok isEqualToString:@"-s"]) && i + 1 < args.count) {
+                        snaplen = (uint32_t)MAX(64, args[++i].integerValue);
+                    } else if (![tok hasPrefix:@"-"]) {
+                        if (!gotIface) {
+                            iface = tok;
+                            gotIface = YES;
+                        } else {
+                            timeoutSec = (NSUInteger)MAX(0, tok.integerValue);
+                        }
+                    }
+                }
+                return AGStreamCapture(iface, timeoutSec, snaplen);
             }
         } else if ([cmd isEqualToString:@"wifi"] && args.count >= 2) {
             if ([sub isEqualToString:@"radio"]) {
