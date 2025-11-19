@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 #import <net/if.h>
+#import <substrate.h>
 #import "AGConfig.h"
 #import "AGLog.h"
 
@@ -38,6 +40,7 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
     status->carrier_enabled = true;
     status->user_auth = true;
     status->conn_avail = true;
+    status->conn_status.state = 3; // MIS connection active
     NSUInteger maxHosts = [cfg[@"hotspot"][@"max_hosts"] unsignedIntegerValue];
     if (maxHosts > 0) {
         status->max_hosts = (uint32_t)maxHosts;
@@ -45,6 +48,21 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
         status->max_hosts = 5;
     }
     strlcpy(status->conn_status.ifname, resolved.UTF8String, sizeof(status->conn_status.ifname));
+}
+
+typedef CFPropertyListRef (*AGSCPreferencesGetValueFn)(void *prefs, CFStringRef key);
+static AGSCPreferencesGetValueFn orig_SCPreferencesGetValue = NULL;
+
+static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key) {
+    if (key && CFEqual(key, CFSTR("AirplaneMode"))) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+        if (resolved) {
+            AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE (uplink=%@)", resolved);
+            return kCFBooleanFalse;
+        }
+    }
+    return orig_SCPreferencesGetValue ? orig_SCPreferencesGetValue(prefs, key) : NULL;
 }
 
 %hook misCTClientSharedInstance
@@ -98,7 +116,7 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
     NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved && status) {
-        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.ifname[0] == '\0') {
+        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.state != 3 || status->conn_status.ifname[0] == '\0') {
             AGPatchTetheringStatus(status, cfg, resolved);
             AGLog(@"Offline-cellular bypass: getTetheringStatusSync patched (uplink=%@, origRet=%d)", resolved, ret);
             return 0;
@@ -112,7 +130,7 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
     NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved && status) {
-        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.ifname[0] == '\0') {
+        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.state != 3 || status->conn_status.ifname[0] == '\0') {
             AGPatchTetheringStatus(status, cfg, resolved);
             AGLog(@"Offline-cellular bypass: getTetheringStatus patched (uplink=%@, origRet=%d)", resolved, ret);
             return 0;
@@ -144,5 +162,10 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
 %ctor {
     AGLogInit(@"mis");
     AGLog(@"AirGateMIS loaded (pid=%d)", getpid());
+    void *scPrefFn = dlsym(RTLD_DEFAULT, "SCPreferencesGetValue");
+    if (scPrefFn) {
+        MSHookFunction(scPrefFn, (void *)hook_SCPreferencesGetValue, (void **)&orig_SCPreferencesGetValue);
+        AGLog(@"Hooked SCPreferencesGetValue at %p", scPrefFn);
+    }
     %init;
 }
