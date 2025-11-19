@@ -205,11 +205,21 @@
 }
 
 - (void)applyRuntimeConfig:(NSDictionary *)cfg {
+    BOOL enabled = [cfg[@"enabled"] boolValue];
+    if (!enabled) {
+        [self.capture stop];
+        [self.capture stopAllStreams];
+        [self.dnsSnooper stop];
+        [self.bridgeManager detachTrackedMembers];
+    }
     [self.telemetry applyConfig:cfg];
     [self.pfEngine applyConfig:cfg error:nil];
     [self.hotspotController applyConfig:cfg];
     [self.failoverWatcher applyConfig:cfg];
     [self.gatewayTuning applyConfig:cfg error:nil];
+    if (!enabled) {
+        AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, and DNS snoop released");
+    }
 }
 
 - (NSDictionary *)handleRequestData:(NSData *)data
@@ -354,6 +364,9 @@
     if ([method isEqualToString:@"bridge.attach_usb"]) {
         NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
         BOOL attach = params[@"attached"] ? [params[@"attached"] boolValue] : YES;
+        if (attach && ![AGConfigLoad()[@"enabled"] boolValue]) {
+            return [self errorResponse:reqId code:-32004 message:@"AirGate is disabled"];
+        }
         NSError *bErr = nil;
         if (![self.bridgeManager setBridgeMember:iface attached:attach error:&bErr]) {
             return [self errorResponse:reqId code:-32004 message:bErr.localizedDescription ?: @"Bridge member update failed"];
@@ -436,11 +449,16 @@
         NSString *band = [params[@"band"] isKindOfClass:[NSString class]] ? [params[@"band"] lowercaseString] : @"";
         if ([band isEqualToString:@"2.4g"] || [band isEqualToString:@"compat"]) band = @"2.4ghz";
         if ([band isEqualToString:@"5g"]) band = @"5ghz";
-        NSError *bErr = nil;
-        if (![self.hotspotController setSoftAPBand:band error:&bErr]) {
-            return [self errorResponse:reqId code:-32004 message:bErr.localizedDescription ?: @"Failed to set SoftAP band"];
+        if (![band isEqualToString:@"2.4ghz"] && ![band isEqualToString:@"5ghz"] && ![band isEqualToString:@"auto"]) {
+            return [self errorResponse:reqId code:-32602 message:@"Band must be 2.4ghz, 5ghz, or auto"];
         }
         NSDictionary *cur = AGConfigLoad();
+        if ([cur[@"enabled"] boolValue]) {
+            NSError *bErr = nil;
+            if (![self.hotspotController setSoftAPBand:band error:&bErr]) {
+                return [self errorResponse:reqId code:-32004 message:bErr.localizedDescription ?: @"Failed to set SoftAP band"];
+            }
+        }
         NSDictionary *updated = AGConfigMerge(cur, @{ @"hotspot": @{ @"band": band } });
         AGConfigSave(updated, nil);
         [self publishEvent:@"hotspot.band_changed" data:@{ @"band": band }];

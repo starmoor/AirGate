@@ -235,9 +235,18 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
             [self startTimerLocked];
         }
 
-        // Sync SoftAP band if explicitly changed in config
+        // Sync SoftAP band with CoreWiFi:
+        // - When enabled, apply explicit 2.4ghz/5ghz selection if changed.
+        // - When disabled, restore system default (5ghz) if AirGate had switched SoftAP to 2.4ghz.
         NSString *band = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
-        if (enabled && ![band isEqualToString:@"auto"] && ![band isEqualToString:self->_lastAppliedBand]) {
+        if (!enabled) {
+            if ([self->_lastAppliedBand isEqualToString:@"2.4ghz"] || [band isEqualToString:@"2.4ghz"]) {
+                if ([self setSoftAPBandLocked:@"5ghz" error:nil]) {
+                    AGLog(@"AirGate disabled: restored SoftAP band to system default (5ghz)");
+                }
+            }
+            self->_lastAppliedBand = nil;
+        } else if (![band isEqualToString:@"auto"] && ![band isEqualToString:self->_lastAppliedBand]) {
             if ([self setSoftAPBandLocked:band error:nil]) {
                 self->_lastAppliedBand = [band copy];
             }
