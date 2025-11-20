@@ -53,6 +53,11 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
 typedef CFPropertyListRef (*AGSCPreferencesGetValueFn)(void *prefs, CFStringRef key);
 static AGSCPreferencesGetValueFn orig_SCPreferencesGetValue = NULL;
 
+typedef void (*AGMISEventCallbackFn)(int event, void *info, void *arg);
+static AGMISEventCallbackFn gEventCallback = NULL;
+static void *gEventCallbackArg = NULL;
+static dispatch_queue_t gMisQueue = nil;
+
 static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key) {
     if (key && CFEqual(key, CFSTR("AirplaneMode"))) {
         NSDictionary *cfg = AGConfigLoad();
@@ -64,7 +69,32 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
     return orig_SCPreferencesGetValue ? orig_SCPreferencesGetValue(prefs, key) : NULL;
 }
 
+%hook CoreTelephonyClient
+
+- (instancetype)initWithQueue:(dispatch_queue_t)queue {
+    if (queue && !gMisQueue) {
+        gMisQueue = queue;
+    }
+    return %orig;
+}
+
+%end
+
 %hook misCTClientSharedInstance
+
+- (BOOL)registerCellularDataStatusNotification:(BOOL)enable
+                                      callback:(AGMISEventCallbackFn)cb
+                                   callbackArg:(void *)arg {
+    BOOL ret = %orig;
+    if (enable && ret) {
+        gEventCallback = cb;
+        gEventCallbackArg = arg;
+    } else if (!enable) {
+        gEventCallback = NULL;
+        gEventCallbackArg = NULL;
+    }
+    return ret;
+}
 
 - (int)getTetheringInterfaceName:(char *)ifname {
     int origRet = %orig;
@@ -151,15 +181,31 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
     return ret;
 }
 
-- (void)activateTethering:(BOOL)active {
+- (int)activateTethering:(BOOL)active {
     NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved) {
-        AGLog(@"Offline-cellular bypass: activateTethering:%d skipped CT cellular assertion (uplink=%@)", active, resolved);
-        return;
+        AGLog(@"Offline-cellular bypass: activateTethering:%d -> 0 (uplink=%@)", active, resolved);
+        if (active) {
+            dispatch_queue_t q = gMisQueue ?: dispatch_get_main_queue();
+            NSString *uplinkCopy = [resolved copy];
+            NSDictionary *cfgCopy = [cfg copy];
+            dispatch_async(q, ^{
+                if (!gEventCallback || !gEventCallbackArg) {
+                    AGLog(@"Offline-cellular bypass: no event callback registered");
+                    return;
+                }
+                ag_mis_tethering_status_t st;
+                memset(&st, 0, sizeof(st));
+                AGPatchTetheringStatus(&st, cfgCopy, uplinkCopy);
+                AGLog(@"Offline-cellular bypass: synthetic tethering_status (state=3, uplink=%@)", uplinkCopy);
+                gEventCallback(1, &st, gEventCallbackArg);
+            });
+        }
+        return 0;
     }
     AGLog(@"activateTethering:%d", active);
-    %orig;
+    return %orig;
 }
 
 %end
