@@ -14,10 +14,41 @@
 #import "AGTelemetry.h"
 #import "AGWiFiRadio.h"
 #import <fcntl.h>
+#import <net/if.h>
+#import <spawn.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <sys/un.h>
+#import <sys/wait.h>
 #import <unistd.h>
+
+extern char **environ;
+
+static void AGRestartMisdIfIdle(void) {
+    // Only restart misd when no active hotspot bridge is running, so active clients are never dropped.
+    if (if_nametoindex("bridge100") != 0) return;
+    static dispatch_queue_t misdQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        misdQueue = dispatch_queue_create("com.starmoor.airgate.misd-refresh", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(misdQueue, ^{
+        if (if_nametoindex("bridge100") != 0) return;
+        NSString *jbLaunchctl = jbroot(@"/usr/bin/launchctl");
+        const char *launchctl = NULL;
+        if (access(jbLaunchctl.UTF8String, X_OK) == 0) launchctl = jbLaunchctl.UTF8String;
+        else if (access("/usr/bin/launchctl", X_OK) == 0) launchctl = "/usr/bin/launchctl";
+        else if (access("/bin/launchctl", X_OK) == 0) launchctl = "/bin/launchctl";
+        if (!launchctl) return;
+        char *argv[] = { (char *)launchctl, (char *)"kickstart", (char *)"-k", (char *)"system/com.apple.MobileInternetSharing", NULL };
+        pid_t pid = -1;
+        if (posix_spawn(&pid, launchctl, NULL, NULL, argv, environ) == 0 && pid > 0) {
+            int st = 0;
+            waitpid(pid, &st, 0);
+            AGLog(@"Refreshed misd async (kickstart rc=%d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        }
+    });
+}
 
 @implementation AGRpcServer {
     int _listenFd;
@@ -760,6 +791,11 @@
             return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
         }
         [self applyRuntimeConfig:updated];
+        BOOL prevBypass = [cur[@"enabled"] boolValue] && [cur[@"uplink"][@"allow_offline_cellular"] boolValue];
+        BOOL nextBypass = [updated[@"enabled"] boolValue] && [updated[@"uplink"][@"allow_offline_cellular"] boolValue];
+        if (prevBypass != nextBypass) {
+            AGRestartMisdIfIdle();
+        }
         NSString *resolved = AGResolveUplinkInterface(updated) ?: @"";
         AGLog(@"Config updated via RPC (mode=%@, resolved=%@)", updated[@"uplink"][@"mode"], resolved);
         [self publishEvent:@"config.changed" data:@{ @"resolved_uplink": resolved, @"mode": updated[@"uplink"][@"mode"] ?: @"" }];

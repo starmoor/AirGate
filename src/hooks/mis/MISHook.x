@@ -56,9 +56,8 @@ static AGSCPreferencesGetValueFn orig_SCPreferencesGetValue = NULL;
 static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key) {
     if (key && CFEqual(key, CFSTR("AirplaneMode"))) {
         NSDictionary *cfg = AGConfigLoad();
-        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-        if (resolved) {
-            AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE (uplink=%@)", resolved);
+        if ([cfg[@"enabled"] boolValue] && [cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
+            AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE");
             return kCFBooleanFalse;
         }
     }
@@ -153,6 +152,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 }
 
 - (void)activateTethering:(BOOL)active {
+    NSDictionary *cfg = AGConfigLoad();
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved) {
+        AGLog(@"Offline-cellular bypass: activateTethering:%d skipped CT cellular assertion (uplink=%@)", active, resolved);
+        return;
+    }
     AGLog(@"activateTethering:%d", active);
     %orig;
 }
