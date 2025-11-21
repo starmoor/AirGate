@@ -2,12 +2,34 @@
 #import <mach-o/dyld.h>
 #import <mach-o/getsect.h>
 #import <mach-o/loader.h>
+#import <net/if.h>
+#import <sys/ioctl.h>
+#import <sys/socket.h>
+#import <unistd.h>
 #import <substrate.h>
 #import "AGConfig.h"
 #import "AGLog.h"
 
 typedef void (*AGWiFiDisassociateFn)(void *mgr, void *dev, int reason);
 static AGWiFiDisassociateFn orig_WiFiDeviceManagerDisassociate = NULL;
+
+typedef void (*AGWiFiSetInterfaceRankFn)(void *mgr, void *network, int override, int rank);
+static AGWiFiSetInterfaceRankFn orig_WiFiDeviceManagerSetInterfaceRank = NULL;
+
+static BOOL AGIsSoftAPActive(void) {
+    if (if_nametoindex("bridge100") != 0) return YES;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return NO;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strlcpy(ifr.ifr_name, "ap1", sizeof(ifr.ifr_name));
+    BOOL active = NO;
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
+        active = ((ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+    }
+    close(fd);
+    return active;
+}
 
 static void hook_WiFiDeviceManagerDisassociate(void *mgr, void *dev, int reason) {
     // 0x3ef (1007): SoftAP / MIS tethering-triggered STA disassociation
@@ -25,7 +47,25 @@ static void hook_WiFiDeviceManagerDisassociate(void *mgr, void *dev, int reason)
     }
 }
 
-static void *AGLocateDisassociateFunction(void) {
+static void hook_WiFiDeviceManagerSetInterfaceRank(void *mgr, void *network, int override, int rank) {
+    // On dual-band STA+SoftAP devices, wifid keeps en0 associated during Personal Hotspot
+    // but demotes en0 to kSCNetworkServicePrimaryRankNever (3) with reason "Concurrency",
+    // which causes configd/IPMonitor to make pdp_ip0 primary (status bar shows 5G instead of Wi-Fi).
+    if (network != NULL && override == 1 && rank == 3) {
+        NSDictionary *cfg = AGConfigLoad();
+        BOOL enabled = [cfg[@"enabled"] boolValue];
+        BOOL keepWifi = [cfg[@"hotspot"][@"keep_wifi_connected"] boolValue];
+        if (enabled && keepWifi && AGIsSoftAPActive()) {
+            AGLog(@"Overrode SoftAP concurrency interface rank (3 -> 0) to keep en0 primary");
+            rank = 0; // kSCNetworkServicePrimaryRankDefault
+        }
+    }
+    if (orig_WiFiDeviceManagerSetInterfaceRank) {
+        orig_WiFiDeviceManagerSetInterfaceRank(mgr, network, override, rank);
+    }
+}
+
+static void *AGLocateFunctionByCString(const char *needle) {
     const struct mach_header_64 *hdr = NULL;
     uint32_t imgCount = _dyld_image_count();
     for (uint32_t idx = 0; idx < imgCount; idx++) {
@@ -43,7 +83,6 @@ static void *AGLocateDisassociateFunction(void) {
     uint32_t *text = (uint32_t *)getsectiondata(hdr, "__TEXT", "__text", &text_size);
     if (!cstr || !text) return NULL;
 
-    const char *needle = "WiFiDeviceManagerDisassociate";
     size_t nlen = strlen(needle);
     uintptr_t str_addr = 0;
     for (unsigned long i = 0; i + nlen < cstr_size; i++) {
@@ -89,11 +128,18 @@ static void *AGLocateDisassociateFunction(void) {
 %ctor {
     AGLogInit(@"wifi");
     AGLog(@"AirGateWiFi loaded (pid=%d)", getpid());
-    void *fn = AGLocateDisassociateFunction();
-    if (fn) {
-        MSHookFunction(fn, (void *)hook_WiFiDeviceManagerDisassociate, (void **)&orig_WiFiDeviceManagerDisassociate);
-        AGLog(@"Hooked WiFiDeviceManagerDisassociate at %p", fn);
+    void *disassocFn = AGLocateFunctionByCString("WiFiDeviceManagerDisassociate");
+    if (disassocFn) {
+        MSHookFunction(disassocFn, (void *)hook_WiFiDeviceManagerDisassociate, (void **)&orig_WiFiDeviceManagerDisassociate);
+        AGLog(@"Hooked WiFiDeviceManagerDisassociate at %p", disassocFn);
     } else {
         AGLog(@"Failed to locate WiFiDeviceManagerDisassociate");
+    }
+    void *rankFn = AGLocateFunctionByCString("__WiFiDeviceManagerSetInterfaceRank");
+    if (rankFn) {
+        MSHookFunction(rankFn, (void *)hook_WiFiDeviceManagerSetInterfaceRank, (void **)&orig_WiFiDeviceManagerSetInterfaceRank);
+        AGLog(@"Hooked __WiFiDeviceManagerSetInterfaceRank at %p", rankFn);
+    } else {
+        AGLog(@"Failed to locate __WiFiDeviceManagerSetInterfaceRank");
     }
 }
