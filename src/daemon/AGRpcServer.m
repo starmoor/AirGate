@@ -309,6 +309,10 @@ static void AGRestartMisdIfIdle(void) {
             return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to reset config"];
         }
         [self applyRuntimeConfig:defaults];
+        BOOL prevBypass = [prevCfg[@"enabled"] boolValue] && [prevCfg[@"uplink"][@"allow_offline_cellular"] boolValue];
+        if (prevBypass) {
+            AGRestartMisdIfIdle();
+        }
         AGLog(@"System reset completed: AirGate defaults restored, PF/capture/snoop cleared");
         [self publishEvent:@"system.reset" data:@{ @"config": defaults }];
         return [self okResponse:reqId result:@{

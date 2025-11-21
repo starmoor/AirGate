@@ -1,12 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <net/if.h>
+#import <objc/runtime.h>
+#import <os/lock.h>
 #import <substrate.h>
 #import "AGConfig.h"
 #import "AGLog.h"
 
 // Exact ABI verified from iOS 17.2 /usr/libexec/misd ObjC type encoding:
 // i24@0:8^{mis_ctinterface_tethering_status=BBBI{mis_ctinterface_ct_conn_status=ii[16c]}}16
+static const char *kAGExpectedStatusTypeSubstr = "{mis_ctinterface_tethering_status=BBBI{mis_ctinterface_ct_conn_status=ii[16c]}}";
+
 typedef struct {
     int state;
     int pdp_idx;
@@ -21,7 +25,19 @@ typedef struct {
     ag_mis_ct_conn_status_t conn_status;
 } ag_mis_tethering_status_t;
 
+static BOOL gStatusAbiValid = NO;
+
+static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
+typedef void (*AGMISEventCallbackFn)(int event, void *info, void *arg);
+static AGMISEventCallbackFn gEventCallback = NULL;
+static void *gEventCallbackArg = NULL;
+static dispatch_queue_t gMisQueue = nil;
+static BOOL gHotspotRequested = NO;
+static BOOL gCtEverActive = NO;
+static BOOL gSyntheticActive = NO;
+
 static NSString *AGResolveOfflineNonCellularUplink(NSDictionary *cfg) {
+    if (!gStatusAbiValid) return nil;
     if (![cfg[@"enabled"] boolValue] || ![cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
         return nil;
     }
@@ -35,12 +51,14 @@ static NSString *AGResolveOfflineNonCellularUplink(NSDictionary *cfg) {
     return resolved;
 }
 
-static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictionary *cfg, NSString *resolved) {
+static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictionary *cfg, NSString *resolved, BOOL forceActiveState) {
     if (!status || resolved.length == 0) return;
     status->carrier_enabled = true;
     status->user_auth = true;
     status->conn_avail = true;
-    status->conn_status.state = 3; // MIS connection active
+    if (forceActiveState) {
+        status->conn_status.state = 3; // MIS connection active
+    }
     NSUInteger maxHosts = [cfg[@"hotspot"][@"max_hosts"] unsignedIntegerValue];
     if (maxHosts > 0) {
         status->max_hosts = (uint32_t)maxHosts;
@@ -53,14 +71,8 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
 typedef CFPropertyListRef (*AGSCPreferencesGetValueFn)(void *prefs, CFStringRef key);
 static AGSCPreferencesGetValueFn orig_SCPreferencesGetValue = NULL;
 
-typedef void (*AGMISEventCallbackFn)(int event, void *info, void *arg);
-static AGMISEventCallbackFn gEventCallback = NULL;
-static void *gEventCallbackArg = NULL;
-static dispatch_queue_t gMisQueue = nil;
-static BOOL gSyntheticActive = NO;
-
 static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key) {
-    if (key && CFEqual(key, CFSTR("AirplaneMode"))) {
+    if (gStatusAbiValid && key && CFEqual(key, CFSTR("AirplaneMode"))) {
         NSDictionary *cfg = AGConfigLoad();
         if ([cfg[@"enabled"] boolValue] && [cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
             AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE");
@@ -73,8 +85,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 %hook CoreTelephonyClient
 
 - (instancetype)initWithQueue:(dispatch_queue_t)queue {
-    if (queue && !gMisQueue) {
-        gMisQueue = queue;
+    if (queue) {
+        os_unfair_lock_lock(&gStateLock);
+        if (!gMisQueue) {
+            gMisQueue = queue;
+        }
+        os_unfair_lock_unlock(&gStateLock);
     }
     return %orig;
 }
@@ -87,13 +103,18 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
                                       callback:(AGMISEventCallbackFn)cb
                                    callbackArg:(void *)arg {
     BOOL ret = %orig;
+    os_unfair_lock_lock(&gStateLock);
     if (enable && ret) {
         gEventCallback = cb;
         gEventCallbackArg = arg;
     } else if (!enable) {
         gEventCallback = NULL;
         gEventCallbackArg = NULL;
+        gHotspotRequested = NO;
+        gCtEverActive = NO;
+        gSyntheticActive = NO;
     }
+    os_unfair_lock_unlock(&gStateLock);
     return ret;
 }
 
@@ -131,6 +152,9 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 
 - (int)isDataPlanEnabled:(BOOL *)enabled {
     int ret = %orig;
+    if (ret == 0 && enabled && *enabled) {
+        return ret;
+    }
     NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved && enabled) {
@@ -141,74 +165,103 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
     return ret;
 }
 
-- (int)getTetheringStatusSync:(ag_mis_tethering_status_t *)status {
-    int ret = %orig;
-    NSDictionary *cfg = AGConfigLoad();
-    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-    if (resolved && status) {
-        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.state != 3 || status->conn_status.ifname[0] == '\0') {
-            AGPatchTetheringStatus(status, cfg, resolved);
-            AGLog(@"Offline-cellular bypass: getTetheringStatusSync patched (uplink=%@, origRet=%d)", resolved, ret);
-            return 0;
-        }
-    }
-    return ret;
-}
-
 - (int)getTetheringStatus:(ag_mis_tethering_status_t *)status {
     int ret = %orig;
+    if (!status) return ret;
+
+    os_unfair_lock_lock(&gStateLock);
+    BOOL synth = gSyntheticActive;
+    os_unfair_lock_unlock(&gStateLock);
+
+    BOOL ctUnavailable = (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail);
+    if (!ctUnavailable && !synth) {
+        return ret;
+    }
+
     NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-    if (resolved && status) {
-        if (ret != 0 || !status->carrier_enabled || !status->user_auth || !status->conn_avail || status->conn_status.state != 3 || status->conn_status.ifname[0] == '\0') {
-            AGPatchTetheringStatus(status, cfg, resolved);
-            AGLog(@"Offline-cellular bypass: getTetheringStatus patched (uplink=%@, origRet=%d)", resolved, ret);
-            return 0;
-        }
-    }
-    return ret;
-}
-
-- (int)setTetheringActive:(BOOL)active {
-    int ret = %orig;
-    if (ret != 0) {
-        NSDictionary *cfg = AGConfigLoad();
-        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-        if (resolved) {
-            AGLog(@"Offline-cellular bypass: setTetheringActive:%d suppressed CT error %d (uplink=%@)", active, ret, resolved);
-            return 0;
-        }
+    if (resolved) {
+        AGPatchTetheringStatus(status, cfg, resolved, synth);
+        AGLog(@"Offline-cellular bypass: getTetheringStatus patched (uplink=%@, origRet=%d, synth=%d)", resolved, ret, synth);
+        return 0;
     }
     return ret;
 }
 
 - (void)convertTetheringStatus:(ag_mis_tethering_status_t *)status CTStatus:(id)ctStatus {
     %orig;
-    if (gSyntheticActive && status) {
-        NSDictionary *cfg = AGConfigLoad();
-        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-        if (resolved) {
-            AGPatchTetheringStatus(status, cfg, resolved);
+    if (!status) return;
+
+    os_unfair_lock_lock(&gStateLock);
+    BOOL req = gHotspotRequested;
+    BOOL everActive = gCtEverActive;
+    BOOL synth = gSyntheticActive;
+    if (req && !synth && status->conn_avail && status->conn_status.state == 3) {
+        gCtEverActive = YES;
+        everActive = YES;
+    }
+    os_unfair_lock_unlock(&gStateLock);
+
+    BOOL ctDropped = (!status->conn_avail || (everActive && status->conn_status.state != 3));
+    if (!synth && !(req && ctDropped)) {
+        return;
+    }
+
+    NSDictionary *cfg = AGConfigLoad();
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved) {
+        if (!synth && req && ctDropped) {
+            os_unfair_lock_lock(&gStateLock);
+            gSyntheticActive = YES;
+            os_unfair_lock_unlock(&gStateLock);
+            AGLog(@"Offline-cellular bypass: cellular dropped during active hotspot -> synthetic hold (uplink=%@)", resolved);
         }
+        AGPatchTetheringStatus(status, cfg, resolved, YES);
     }
 }
 
 - (void)convertConnectionStatus:(id)ctConn ctInterfaceConnStatus:(ag_mis_ct_conn_status_t *)outStatus {
     %orig;
-    if (gSyntheticActive && outStatus) {
-        NSDictionary *cfg = AGConfigLoad();
-        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
-        if (resolved) {
-            outStatus->state = 3;
-            strlcpy(outStatus->ifname, resolved.UTF8String, sizeof(outStatus->ifname));
+    if (!outStatus) return;
+
+    os_unfair_lock_lock(&gStateLock);
+    BOOL req = gHotspotRequested;
+    BOOL everActive = gCtEverActive;
+    BOOL synth = gSyntheticActive;
+    if (req && !synth && outStatus->state == 3) {
+        gCtEverActive = YES;
+        everActive = YES;
+    }
+    os_unfair_lock_unlock(&gStateLock);
+
+    BOOL ctDropped = (everActive && outStatus->state != 3);
+    if (!synth && !(req && ctDropped)) {
+        return;
+    }
+
+    NSDictionary *cfg = AGConfigLoad();
+    NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+    if (resolved) {
+        if (!synth && req && ctDropped) {
+            os_unfair_lock_lock(&gStateLock);
+            gSyntheticActive = YES;
+            os_unfair_lock_unlock(&gStateLock);
+            AGLog(@"Offline-cellular bypass: connection dropped during active hotspot -> synthetic hold (uplink=%@)", resolved);
         }
+        outStatus->state = 3;
+        strlcpy(outStatus->ifname, resolved.UTF8String, sizeof(outStatus->ifname));
     }
 }
 
 - (int)activateTethering:(BOOL)active {
+    os_unfair_lock_lock(&gStateLock);
+    gHotspotRequested = active;
     if (!active) {
+        gCtEverActive = NO;
         gSyntheticActive = NO;
     }
+    os_unfair_lock_unlock(&gStateLock);
+
     int ret = %orig;
     if (ret != 0) {
         NSDictionary *cfg = AGConfigLoad();
@@ -216,19 +269,30 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
         if (resolved) {
             AGLog(@"Offline-cellular bypass: activateTethering:%d CT failed (%d) -> 0 (uplink=%@)", active, ret, resolved);
             if (active) {
+                dispatch_queue_t q = nil;
+                os_unfair_lock_lock(&gStateLock);
                 gSyntheticActive = YES;
-                dispatch_queue_t q = gMisQueue ?: dispatch_get_main_queue();
+                q = gMisQueue;
+                os_unfair_lock_unlock(&gStateLock);
+
+                if (!q) q = dispatch_get_main_queue();
                 NSString *uplinkCopy = [resolved copy];
                 NSDictionary *cfgCopy = [cfg copy];
                 dispatch_async(q, ^{
-                    if (!gSyntheticActive || !gEventCallback || !gEventCallbackArg) {
+                    os_unfair_lock_lock(&gStateLock);
+                    BOOL stillActive = gSyntheticActive;
+                    AGMISEventCallbackFn cb = gEventCallback;
+                    void *cbArg = gEventCallbackArg;
+                    os_unfair_lock_unlock(&gStateLock);
+
+                    if (!stillActive || !cb || !cbArg) {
                         return;
                     }
                     ag_mis_tethering_status_t st;
                     memset(&st, 0, sizeof(st));
-                    AGPatchTetheringStatus(&st, cfgCopy, uplinkCopy);
+                    AGPatchTetheringStatus(&st, cfgCopy, uplinkCopy, YES);
                     AGLog(@"Offline-cellular bypass: synthetic tethering_status (state=3, uplink=%@)", uplinkCopy);
-                    gEventCallback(1, &st, gEventCallbackArg);
+                    cb(1, &st, cbArg);
                 });
             }
             return 0;
@@ -243,6 +307,18 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 %ctor {
     AGLogInit(@"mis");
     AGLog(@"AirGateMIS loaded (pid=%d)", getpid());
+
+    Class misCls = objc_getClass("misCTClientSharedInstance");
+    Method statusMethod = misCls ? class_getInstanceMethod(misCls, @selector(getTetheringStatus:)) : NULL;
+    const char *enc = statusMethod ? method_getTypeEncoding(statusMethod) : NULL;
+    if (enc && strstr(enc, kAGExpectedStatusTypeSubstr) != NULL) {
+        gStatusAbiValid = YES;
+        AGLog(@"Verified mis_ctinterface_tethering_status ABI");
+    } else {
+        gStatusAbiValid = NO;
+        AGLog(@"WARNING: mis_ctinterface_tethering_status ABI mismatch (%s); offline-cellular bypass disabled", enc ?: "null");
+    }
+
     void *scPrefFn = dlsym(RTLD_DEFAULT, "SCPreferencesGetValue");
     if (scPrefFn) {
         MSHookFunction(scPrefFn, (void *)hook_SCPreferencesGetValue, (void **)&orig_SCPreferencesGetValue);
