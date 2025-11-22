@@ -184,3 +184,58 @@ NSString *AGAdapterSubtitle(NSDictionary *iface, NSString *resolvedUplink, BOOL 
     }
     return [NSString stringWithFormat:@"%@ · %@", name, role];
 }
+
+NSString *AGHotspotStageTitle(NSString *stage) {
+    if ([stage isEqualToString:@"starting_ap"]) return AGL(@"启动广播中…", @"Starting AP…");
+    if ([stage isEqualToString:@"waiting_bridge"]) return AGL(@"等待桥接…", @"Waiting Bridge…");
+    if ([stage isEqualToString:@"no_forwarding"]) return AGL(@"未开启转发", @"No Forwarding");
+    if ([stage isEqualToString:@"ready"]) return AGL(@"运行中", @"Ready");
+    return AGL(@"未开启", @"Off");
+}
+
+NSString *AGHotspotStageStallMessage(NSString *stage, BOOL targetOn) {
+    if (!targetOn) {
+        return AGL(@"个人热点未能及时关闭，请稍后重试。", @"Personal Hotspot did not stop in time.");
+    }
+    if ([stage isEqualToString:@"waiting_bridge"]) {
+        return AGL(@"热点广播已启动，但系统未建立桥接。请检查蜂窝状态或「无蜂窝时允许开启热点」选项。",
+                   @"SoftAP is broadcasting, but bridge100 did not come up. Check cellular or offline-cellular setting.");
+    }
+    if ([stage isEqualToString:@"no_forwarding"]) {
+        return AGL(@"热点桥接已建立，但系统未开启 IP 转发，客户端将无法上网。",
+                   @"bridge100 is up, but kernel IP forwarding is disabled.");
+    }
+    if ([stage isEqualToString:@"starting_ap"]) {
+        return AGL(@"已请求开启热点，但系统无线热点接口未拉起。",
+                   @"Hotspot service requested, but SoftAP interface did not come up.");
+    }
+    return AGL(@"系统拒绝或未响应个人热点开启请求。",
+               @"System did not start Personal Hotspot.");
+}
+
+NSString *AGExtractRpcError(NSDictionary *resp, NSError *transportErr) {
+    if (transportErr) {
+        return transportErr.localizedDescription ?: AGL(@"无法连接 airgated 守护进程", @"Cannot reach airgated");
+    }
+    if (![resp isKindOfClass:[NSDictionary class]]) {
+        return AGL(@"无法连接 airgated 守护进程", @"Cannot reach airgated");
+    }
+    NSDictionary *rpcErr = resp[@"error"];
+    if ([rpcErr isKindOfClass:[NSDictionary class]]) {
+        NSString *msg = [rpcErr[@"message"] isKindOfClass:[NSString class]] ? rpcErr[@"message"] : nil;
+        return msg.length > 0 ? msg : AGL(@"操作失败", @"Operation failed");
+    }
+    return nil;
+}
+
+void AGPresentErrorAlert(UIViewController *vc, NSString *title, NSString *message) {
+    if (!vc || message.length == 0) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (vc.presentedViewController) return;
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+}

@@ -637,8 +637,9 @@ int main(int argc, const char *argv[]) {
                    (long)[res[@"pid"] integerValue], (long)[res[@"uptime_sec"] integerValue]);
         } else if ([viewMode isEqualToString:@"status"]) {
             printf("enabled:          %s\n", [res[@"enabled"] boolValue] ? "true" : "false");
-            printf("hotspot_service:  %s (bridge_active=%s)\n",
+            printf("hotspot_service:  %s (stage=%s, bridge_active=%s)\n",
                    [res[@"hotspot_service_enabled"] boolValue] ? "on" : "off",
+                   [res[@"hotspot_stage"] isKindOfClass:[NSString class]] ? [res[@"hotspot_stage"] UTF8String] : "unknown",
                    [res[@"hotspot_active"] boolValue] ? "true" : "false");
             printf("uplink_mode:      %s -> %s\n",
                    [res[@"uplink_mode"] UTF8String],

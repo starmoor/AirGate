@@ -25,8 +25,11 @@ typedef NS_ENUM(NSInteger, AGSection) {
     NSArray<NSDictionary *> *_clients;
     NSDictionary *_capture;
     NSTimer *_refreshTimer;
+    NSTimer *_hotspotPollTimer;
+    NSInteger _hotspotPollRemaining;
     NSNumber *_pendingHotspotTarget;
-    CFAbsoluteTime _pendingHotspotUntil;
+    BOOL _hasLoadedOnce;
+    BOOL _daemonReachable;
 
     // Surge-style header card views
     UIView *_heroCard;
@@ -149,13 +152,26 @@ typedef NS_ENUM(NSInteger, AGSection) {
 - (void)updateHeroHeader {
     BOOL enabled = [_config[@"enabled"] boolValue];
     BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
+    NSString *stage = [_status[@"hotspot_stage"] isKindOfClass:[NSString class]] ? _status[@"hotspot_stage"] : (hotspotActive ? @"ready" : @"off");
     NSString *resolved = _status[@"resolved_uplink"] ?: @"";
     NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
 
-    if (!enabled) {
+    if (_hasLoadedOnce && !_daemonReachable) {
+        _statusDot.backgroundColor = [UIColor systemRedColor];
+        _heroStateLabel.text = AGL(@"守护进程离线", @"Daemon Offline");
+        _heroRouteLabel.text = @"airgated";
+    } else if (_pendingHotspotTarget != nil) {
+        _statusDot.backgroundColor = [UIColor systemOrangeColor];
+        _heroStateLabel.text = _pendingHotspotTarget.boolValue ? AGL(@"正在开启热点…", @"Starting Hotspot…") : AGL(@"正在关闭热点…", @"Stopping Hotspot…");
+        _heroRouteLabel.text = AGHotspotStageTitle(stage);
+    } else if (!enabled) {
         _statusDot.backgroundColor = [UIColor systemGrayColor];
         _heroStateLabel.text = AGL(@"已停用", @"Disabled");
         _heroRouteLabel.text = AGL(@"系统原生模式", @"Native Mode");
+    } else if ([stage isEqualToString:@"no_forwarding"] || [stage isEqualToString:@"waiting_bridge"] || [stage isEqualToString:@"starting_ap"]) {
+        _statusDot.backgroundColor = [UIColor systemOrangeColor];
+        _heroStateLabel.text = AGHotspotStageTitle(stage);
+        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"出口", @"Uplink"), uplinkLabel];
     } else if (hotspotActive) {
         _statusDot.backgroundColor = [UIColor systemGreenColor];
         _heroStateLabel.text = AGL(@"转发运行中", @"Active");
@@ -201,15 +217,20 @@ typedef NS_ENUM(NSInteger, AGSection) {
     [super viewWillDisappear:animated];
     [_refreshTimer invalidate];
     _refreshTimer = nil;
+    [_hotspotPollTimer invalidate];
+    _hotspotPollTimer = nil;
 }
 
 - (void)refreshData {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *st = AGRpcCall(@"gateway.status", @{}, nil)[@"result"];
-        NSDictionary *cfg = AGRpcCall(@"config.get", @{}, nil)[@"result"];
-        NSArray *ifs = AGRpcCall(@"network.interfaces", @{}, nil)[@"result"][@"interfaces"];
-        NSArray *cls = AGRpcCall(@"clients.list", @{}, nil)[@"result"][@"clients"];
-        NSDictionary *cap = AGRpcCall(@"capture.status", @{}, nil)[@"result"];
+        NSError *stErr = nil;
+        NSDictionary *stResp = AGRpcCall(@"gateway.status", @{}, &stErr);
+        NSDictionary *st = stResp[@"result"];
+        BOOL reachable = (stErr == nil && [st isKindOfClass:[NSDictionary class]]);
+        NSDictionary *cfg = reachable ? AGRpcCall(@"config.get", @{}, nil)[@"result"] : nil;
+        NSArray *ifs = reachable ? AGRpcCall(@"network.interfaces", @{}, nil)[@"result"][@"interfaces"] : nil;
+        NSArray *cls = reachable ? AGRpcCall(@"clients.list", @{}, nil)[@"result"][@"clients"] : nil;
+        NSDictionary *cap = reachable ? AGRpcCall(@"capture.status", @{}, nil)[@"result"] : nil;
 
         NSString *resolved = st[@"resolved_uplink"] ?: @"";
         NSMutableArray<NSDictionary *> *primary = [NSMutableArray array];
@@ -230,12 +251,16 @@ typedef NS_ENUM(NSInteger, AGSection) {
         }];
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_status = st ?: @{};
-            self->_config = cfg ?: @{};
-            self->_interfaces = ifs ?: @[];
-            self->_primaryAdapters = primary;
-            self->_clients = cls ?: @[];
-            self->_capture = cap ?: @{};
+            self->_hasLoadedOnce = YES;
+            self->_daemonReachable = reachable;
+            if (reachable) {
+                self->_status = st ?: @{};
+                self->_config = cfg ?: @{};
+                self->_interfaces = ifs ?: @[];
+                self->_primaryAdapters = primary;
+                self->_clients = cls ?: @[];
+                self->_capture = cap ?: @{};
+            }
             [self updateHeroHeader];
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
@@ -245,7 +270,12 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (void)rpcSetConfig:(NSDictionary *)patch {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        AGRpcCall(@"config.set", patch, nil);
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"config.set", patch, &err);
+        NSString *errMsg = AGExtractRpcError(resp, err);
+        if (errMsg) {
+            AGPresentErrorAlert(self, AGL(@"设置未生效", @"Update Failed"), errMsg);
+        }
         [self refreshData];
     });
 }
@@ -320,26 +350,27 @@ typedef NS_ENUM(NSInteger, AGSection) {
             cell.accessoryView = sw;
         } else if (indexPath.row == 1) {
             cell.textLabel.text = AGL(@"个人热点", @"Personal Hotspot");
-            UISwitch *sw = [[UISwitch alloc] init];
-            BOOL actualOn = [_status[@"hotspot_service_enabled"] boolValue] || hotspotActive;
             if (_pendingHotspotTarget != nil) {
-                if (actualOn == _pendingHotspotTarget.boolValue || CFAbsoluteTimeGetCurrent() > _pendingHotspotUntil) {
-                    _pendingHotspotTarget = nil;
-                    sw.on = actualOn;
-                } else {
-                    sw.on = _pendingHotspotTarget.boolValue;
-                }
+                UIActivityIndicatorView *spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+                [spin startAnimating];
+                cell.accessoryView = spin;
             } else {
+                UISwitch *sw = [[UISwitch alloc] init];
+                BOOL actualOn = [_status[@"hotspot_service_enabled"] boolValue] || hotspotActive;
                 sw.on = actualOn;
+                [sw addTarget:self action:@selector(toggleHotspot:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
             }
-            [sw addTarget:self action:@selector(toggleHotspot:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = sw;
         } else if (indexPath.row == 2) {
             cell.textLabel.text = AGL(@"转发路径", @"Forwarding");
             NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
-            if (hotspotActive) {
+            NSString *stage = [_status[@"hotspot_stage"] isKindOfClass:[NSString class]] ? _status[@"hotspot_stage"] : (hotspotActive ? @"ready" : @"off");
+            if ([stage isEqualToString:@"ready"]) {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ → %@", uplinkLabel, AGL(@"热点", @"Hotspot")];
                 cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            } else if ([stage isEqualToString:@"starting_ap"] || [stage isEqualToString:@"waiting_bridge"] || [stage isEqualToString:@"no_forwarding"]) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGHotspotStageTitle(stage), uplinkLabel];
+                cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
             } else {
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"热点未开", @"Idle"), uplinkLabel];
             }
@@ -523,11 +554,79 @@ typedef NS_ENUM(NSInteger, AGSection) {
 - (void)toggleHotspot:(UISwitch *)sw {
     BOOL target = sw.on;
     _pendingHotspotTarget = @(target);
-    _pendingHotspotUntil = CFAbsoluteTimeGetCurrent() + 3.5;
+    [_hotspotPollTimer invalidate];
+    _hotspotPollTimer = nil;
+    [self updateHeroHeader];
+    [self.tableView reloadData];
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        AGRpcCall(@"hotspot.set", @{ @"enabled": @(target) }, nil);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self refreshData];
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"hotspot.set", @{ @"enabled": @(target) }, &err);
+        NSString *errMsg = AGExtractRpcError(resp, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (errMsg) {
+                self->_pendingHotspotTarget = nil;
+                [self refreshData];
+                AGPresentErrorAlert(self, AGL(@"个人热点切换失败", @"Hotspot Toggle Failed"), errMsg);
+                return;
+            }
+            NSDictionary *res = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+            NSString *stage = [res[@"stage"] isKindOfClass:[NSString class]] ? res[@"stage"] : nil;
+            if ((target && [stage isEqualToString:@"ready"]) || (!target && [stage isEqualToString:@"off"])) {
+                self->_pendingHotspotTarget = nil;
+                [self refreshData];
+                return;
+            }
+            [self startHotspotStagePolling];
+        });
+    });
+}
+
+- (void)startHotspotStagePolling {
+    [_hotspotPollTimer invalidate];
+    _hotspotPollRemaining = 12; // ~4.8s
+    _hotspotPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.4
+                                                         target:self
+                                                       selector:@selector(pollHotspotStageTick)
+                                                       userInfo:nil
+                                                        repeats:YES];
+}
+
+- (void)pollHotspotStageTick {
+    if (_pendingHotspotTarget == nil) {
+        [_hotspotPollTimer invalidate];
+        _hotspotPollTimer = nil;
+        return;
+    }
+    BOOL target = _pendingHotspotTarget.boolValue;
+    _hotspotPollRemaining--;
+    BOOL isLast = (_hotspotPollRemaining <= 0);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"gateway.status", @{}, &err);
+        NSDictionary *st = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+        NSString *stage = [st[@"hotspot_stage"] isKindOfClass:[NSString class]] ? st[@"hotspot_stage"] : @"off";
+        BOOL reached = target ? [stage isEqualToString:@"ready"] : [stage isEqualToString:@"off"];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (st) {
+                self->_status = st;
+            }
+            if (reached || isLast) {
+                [self->_hotspotPollTimer invalidate];
+                self->_hotspotPollTimer = nil;
+                self->_pendingHotspotTarget = nil;
+                [self refreshData];
+                if (!reached) {
+                    NSString *msg = err ? (err.localizedDescription ?: AGL(@"无法连接 airgated", @"Cannot reach airgated"))
+                                        : AGHotspotStageStallMessage(stage, target);
+                    AGPresentErrorAlert(self, AGL(@"个人热点未就绪", @"Hotspot Not Ready"), msg);
+                }
+            } else {
+                [self updateHeroHeader];
+                [self.tableView reloadData];
+            }
         });
     });
 }
@@ -599,7 +698,10 @@ typedef NS_ENUM(NSInteger, AGSection) {
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"确认重置", @"Reset") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"system.reset", @{}, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"system.reset", @{}, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"重置失败", @"Reset Failed"), errMsg);
             [self refreshData];
         });
     }]];
@@ -665,7 +767,10 @@ typedef NS_ENUM(NSInteger, AGSection) {
                                          handler:^(UIAlertAction *action) {
         NSString *method = blocked ? @"clients.unblock" : @"clients.block";
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(method, @{ @"ip": ip }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(method, @{ @"ip": ip }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"操作失败", @"Action Failed"), errMsg);
             [self refreshData];
         });
     }]];
@@ -684,7 +789,10 @@ typedef NS_ENUM(NSInteger, AGSection) {
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *val = ac.textFields[0].text ?: @"";
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"clients.rename", @{ @"mac": mac, @"alias": val }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"clients.rename", @{ @"mac": mac, @"alias": val }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"保存失败", @"Save Failed"), errMsg);
             [self refreshData];
         });
     }]];
@@ -747,14 +855,20 @@ typedef NS_ENUM(NSInteger, AGSection) {
             NSMutableDictionary *rule = [@{ @"proto": @"tcp", @"target_host": host, @"target_port": @(port), @"dst_ports": @[@80, @443] } mutableCopy];
             if (clientIp.length > 0) rule[@"client_ip"] = clientIp;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"重定向失败", @"Redirect Failed"), errMsg);
                 [self refreshData];
             });
         }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清除规则", @"Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"redirect.clear", @{}, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"redirect.clear", @{}, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"清除失败", @"Clear Failed"), errMsg);
             [self refreshData];
         });
     }]];

@@ -17,6 +17,7 @@
 - (BOOL)setHotspotEnabled:(BOOL)enabled error:(NSError **)error;
 - (BOOL)disableHotspot:(NSError **)error;
 - (BOOL)hotspotServiceEnabled;
+- (NSDictionary *)hotspotStageInfo;
 
 /// Read or update the Personal Hotspot Wi-Fi password via MobileWiFi.
 - (NSString *)copyHotspotPassword;

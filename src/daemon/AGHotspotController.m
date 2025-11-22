@@ -8,6 +8,7 @@
 #import <objc/runtime.h>
 #import <sys/ioctl.h>
 #import <sys/socket.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 static BOOL AGIsInterfaceUpRunning(const char *ifname) {
@@ -395,7 +396,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     return [self setHotspotEnabled:NO error:error];
 }
 
-- (BOOL)hotspotServiceEnabledLocked {
+- (NSDictionary *)hotspotStageInfoLocked {
     BOOL netrbOn = NO;
     if (_fnCreate && _fnGetState && _fnDestroy) {
         void *client = _fnCreate(NULL, nil, NULL);
@@ -407,7 +408,42 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
             _fnDestroy(client);
         }
     }
-    BOOL ifaceUp = AGIsInterfaceUpRunning("bridge100") || AGIsInterfaceUpRunning("ap1");
+    BOOL ap1Up = AGIsInterfaceUpRunning("ap1");
+    BOOL bridgeUp = AGIsInterfaceUpRunning("bridge100");
+    int ipFwd = 0;
+    size_t fwdLen = sizeof(ipFwd);
+    sysctlbyname("net.inet.ip.forwarding", &ipFwd, &fwdLen, NULL, 0);
+
+    NSString *stage = @"off";
+    if (bridgeUp) {
+        stage = (ipFwd != 0) ? @"ready" : @"no_forwarding";
+    } else if (ap1Up) {
+        stage = @"waiting_bridge";
+    } else if (netrbOn) {
+        stage = @"starting_ap";
+    }
+
+    return @{
+        @"stage": stage,
+        @"netrb_on": @(netrbOn),
+        @"ap1_up": @(ap1Up),
+        @"bridge_active": @(bridgeUp),
+        @"ip_forwarding": @(ipFwd != 0)
+    };
+}
+
+- (NSDictionary *)hotspotStageInfo {
+    __block NSDictionary *info = nil;
+    dispatch_sync(_queue, ^{
+        info = [self hotspotStageInfoLocked];
+    });
+    return info ?: @{ @"stage": @"off", @"netrb_on": @NO, @"ap1_up": @NO, @"bridge_active": @NO, @"ip_forwarding": @NO };
+}
+
+- (BOOL)hotspotServiceEnabledLocked {
+    NSDictionary *info = [self hotspotStageInfoLocked];
+    BOOL netrbOn = [info[@"netrb_on"] boolValue];
+    BOOL ifaceUp = [info[@"bridge_active"] boolValue] || [info[@"ap1_up"] boolValue];
     return netrbOn && ifaceUp;
 }
 

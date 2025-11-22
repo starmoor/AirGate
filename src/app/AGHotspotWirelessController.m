@@ -124,9 +124,12 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
 
 - (void)patchConfig:(NSDictionary *)patch {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        AGRpcCall(@"config.set", patch, nil);
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"config.set", patch, &err);
+        NSString *errMsg = AGExtractRpcError(resp, err);
+        if (errMsg) AGPresentErrorAlert(self, AGL(@"设置未生效", @"Update Failed"), errMsg);
         [self reloadInfo];
-        if (self->_onModified) {
+        if (!errMsg && self->_onModified) {
             dispatch_async(dispatch_get_main_queue(), self->_onModified);
         }
     });
@@ -180,9 +183,15 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
     }];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *newPw = ac.textFields[0].text ?: @"";
-        if (newPw.length < 8 || newPw.length > 63) return;
+        if (newPw.length < 8 || newPw.length > 63) {
+            AGPresentErrorAlert(self, AGL(@"密码无效", @"Invalid Password"), AGL(@"密码长度需为 8–63 位字符。", @"Password must be 8–63 characters."));
+            return;
+        }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"hotspot.set_password", @{ @"password": newPw }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"hotspot.set_password", @{ @"password": newPw }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"密码修改失败", @"Password Update Failed"), errMsg);
             [self reloadInfo];
         });
     }]];
@@ -198,18 +207,24 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"hotspot.set_band", @{ @"band": @"5ghz" }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"hotspot.set_band", @{ @"band": @"5ghz" }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"频段切换失败", @"Band Switch Failed"), errMsg);
             [self reloadInfo];
-            if (self->_onModified) dispatch_async(dispatch_get_main_queue(), self->_onModified);
+            if (!errMsg && self->_onModified) dispatch_async(dispatch_get_main_queue(), self->_onModified);
         });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"2.4 GHz 最大兼容性 · WPA2", @"2.4 GHz Maximize Compatibility · WPA2")
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"hotspot.set_band", @{ @"band": @"2.4ghz" }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"hotspot.set_band", @{ @"band": @"2.4ghz" }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"频段切换失败", @"Band Switch Failed"), errMsg);
             [self reloadInfo];
-            if (self->_onModified) dispatch_async(dispatch_get_main_queue(), self->_onModified);
+            if (!errMsg && self->_onModified) dispatch_async(dispatch_get_main_queue(), self->_onModified);
         });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];

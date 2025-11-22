@@ -442,7 +442,10 @@ static void AGRestartMisdIfIdle(void) {
         st[@"redirect_count"] = @(self.pfEngine.activeRedirectCount);
         st[@"dns_override_count"] = @(self.pfEngine.activeDnsOverrideCount);
         st[@"port_forward_count"] = @(self.pfEngine.activePortForwardCount);
+        NSDictionary *hsInfo = [self.hotspotController hotspotStageInfo];
         st[@"hotspot_service_enabled"] = @([self.hotspotController hotspotServiceEnabled]);
+        st[@"hotspot_stage"] = hsInfo[@"stage"] ?: @"off";
+        st[@"hotspot_state"] = hsInfo ?: @{};
         st[@"auto_off_idle_sec"] = @(self.hotspotController.autoOffIdleSec);
         st[@"hotspot_idle_sec"] = @(self.hotspotController.currentIdleSec);
         st[@"carplay_active"] = @(self.hotspotController.carPlayActive);
@@ -514,8 +517,13 @@ static void AGRestartMisdIfIdle(void) {
         if (![self.hotspotController setHotspotEnabled:en error:&hsErr]) {
             return [self errorResponse:reqId code:-32004 message:hsErr.localizedDescription ?: @"Failed to toggle hotspot"];
         }
-        [self publishEvent:@"hotspot.changed" data:@{ @"enabled": @(en) }];
-        return [self okResponse:reqId result:@{ @"enabled": @(en) }];
+        NSDictionary *hsInfo = [self.hotspotController hotspotStageInfo];
+        [self publishEvent:@"hotspot.changed" data:@{ @"enabled": @(en), @"stage": hsInfo[@"stage"] ?: @"off" }];
+        return [self okResponse:reqId result:@{
+            @"enabled": @(en),
+            @"stage": hsInfo[@"stage"] ?: @"off",
+            @"hotspot_state": hsInfo ?: @{}
+        }];
     }
 
     if ([method isEqualToString:@"hotspot.disable"]) {

@@ -288,7 +288,10 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
     if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == AGDbgSectionFiles && indexPath.row < (NSInteger)_files.count) {
         NSString *path = _files[indexPath.row][@"path"];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"capture.delete", @{ @"path": path ?: @"" }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"capture.delete", @{ @"path": path ?: @"" }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"删除失败", @"Delete Failed"), errMsg);
             [self refreshData];
         });
     }
@@ -304,8 +307,12 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         if (indexPath.row == 0) {
             BOOL on = [_dnsSnoop[@"active"] boolValue];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                if (on) AGRpcCall(@"dns_snoop.stop", @{}, nil);
-                else AGRpcCall(@"dns_snoop.start", @{ @"interface": @"bridge100", @"timeout_sec": @300 }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = on
+                    ? AGRpcCall(@"dns_snoop.stop", @{}, &err)
+                    : AGRpcCall(@"dns_snoop.start", @{ @"interface": @"bridge100", @"timeout_sec": @300 }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"DNS 监听失败", @"DNS Snoop Failed"), errMsg);
                 [self refreshData];
             });
         } else {
@@ -316,13 +323,20 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         BOOL capOn = [_capture[@"active"] boolValue];
         if (indexPath.row == 0) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                if (capOn) AGRpcCall(@"capture.stop", @{}, nil);
-                else AGRpcCall(@"capture.start", @{ @"interface": @"bridge100", @"timeout_sec": @60 }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = capOn
+                    ? AGRpcCall(@"capture.stop", @{}, &err)
+                    : AGRpcCall(@"capture.start", @{ @"interface": @"bridge100", @"timeout_sec": @60 }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"抓包操作失败", @"Capture Failed"), errMsg);
                 [self refreshData];
             });
         } else if (!capOn) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"capture.start", @{ @"interface": @"en0", @"timeout_sec": @60 }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"capture.start", @{ @"interface": @"en0", @"timeout_sec": @60 }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"抓包启动失败", @"Capture Failed"), errMsg);
                 [self refreshData];
             });
         }
@@ -356,14 +370,20 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         if (host.length > 0 && port > 0) {
             NSDictionary *rule = @{ @"proto": @"tcp", @"target_host": host, @"target_port": @(port), @"dst_ports": @[@80, @443] };
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"重定向失败", @"Redirect Failed"), errMsg);
                 [self refreshData];
             });
         }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清除规则", @"Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"redirect.clear", @{}, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"redirect.clear", @{}, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"清除失败", @"Clear Failed"), errMsg);
             [self refreshData];
         });
     }]];
@@ -384,14 +404,20 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         NSString *srv = [ac.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (srv.length > 0) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"dns_override.set", @{ @"server": srv, @"port": @53 }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"dns_override.set", @{ @"server": srv, @"port": @53 }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"DNS 接管失败", @"DNS Override Failed"), errMsg);
                 [self refreshData];
             });
         }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"关闭接管", @"Disable") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"dns_override.clear", @{}, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"dns_override.clear", @{}, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"关闭失败", @"Disable Failed"), errMsg);
             [self refreshData];
         });
     }]];
@@ -433,14 +459,20 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
             NSMutableArray *rules = [existing isKindOfClass:[NSArray class]] ? [existing mutableCopy] : [NSMutableArray array];
             [rules addObject:@{ @"in_iface": inIf, @"listen_port": @(lp), @"target_ip": tip, @"target_port": @(tp), @"proto": @"tcp", @"enabled": @YES }];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"forward.set", @{ @"rules": rules }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"forward.set", @{ @"rules": rules }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"端口转发失败", @"Port Forward Failed"), errMsg);
                 [self refreshData];
             });
         }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空全部", @"Clear All") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"forward.clear", @{}, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"forward.clear", @{}, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            if (errMsg) AGPresentErrorAlert(self, AGL(@"清空失败", @"Clear Failed"), errMsg);
             [self refreshData];
         });
     }]];

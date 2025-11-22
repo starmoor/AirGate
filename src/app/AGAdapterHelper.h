@@ -1,6 +1,7 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -33,5 +34,17 @@ NSString *AGAdapterRoleBadge(NSDictionary *iface, NSString * _Nullable resolvedU
 
 /// Subtitle line for an adapter row (interface ID + IP + role).
 NSString *AGAdapterSubtitle(NSDictionary *iface, NSString * _Nullable resolvedUplink, BOOL hotspotActive);
+
+/// Concise UI label for daemon hotspot_stage ("off", "starting_ap", "waiting_bridge", "no_forwarding", "ready").
+NSString *AGHotspotStageTitle(NSString * _Nullable stage);
+
+/// Concise diagnostic message when a hotspot toggle times out without reaching target state.
+NSString *AGHotspotStageStallMessage(NSString * _Nullable stage, BOOL targetOn);
+
+/// Extract a human-readable error message from a JSON-RPC response or transport NSError; nil on success.
+NSString * _Nullable AGExtractRpcError(NSDictionary * _Nullable resp, NSError * _Nullable transportErr);
+
+/// Present a concise error alert on the main queue.
+void AGPresentErrorAlert(UIViewController * _Nullable vc, NSString *title, NSString *message);
 
 NS_ASSUME_NONNULL_END

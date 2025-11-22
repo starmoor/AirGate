@@ -427,10 +427,16 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             ? @{ @"uplink": @{ @"mode": @"native", @"interface": @"" } }
             : @{ @"uplink": @{ @"mode": @"interface", @"interface": name } };
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"config.set", patch, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"config.set", patch, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_onModified) self->_onModified();
-                [self.navigationController popViewControllerAnimated:YES];
+                if (errMsg) {
+                    AGPresentErrorAlert(self, AGL(@"指定出口失败", @"Set Uplink Failed"), errMsg);
+                } else {
+                    if (self->_onModified) self->_onModified();
+                    [self.navigationController popViewControllerAnimated:YES];
+                }
             });
         });
         return;
@@ -443,10 +449,16 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         [self presentMtuPicker:name];
     } else if (actionIdx == 2) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            AGRpcCall(@"capture.start", @{ @"interface": name, @"timeout_sec": @60 }, nil);
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"capture.start", @{ @"interface": name, @"timeout_sec": @60 }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_onModified) self->_onModified();
-                [self.navigationController popViewControllerAnimated:YES];
+                if (errMsg) {
+                    AGPresentErrorAlert(self, AGL(@"抓包启动失败", @"Capture Failed"), errMsg);
+                } else {
+                    if (self->_onModified) self->_onModified();
+                    [self.navigationController popViewControllerAnimated:YES];
+                }
             });
         });
     } else if (actionIdx == 3) {
@@ -462,10 +474,16 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
                                                style:(targetUp ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
                                              handler:^(UIAlertAction *action) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"network.link_set", @{ @"interface": name, @"up": @(targetUp) }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"network.link_set", @{ @"interface": name, @"up": @(targetUp) }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (self->_onModified) self->_onModified();
-                    [self.navigationController popViewControllerAnimated:YES];
+                    if (errMsg) {
+                        AGPresentErrorAlert(self, AGL(@"网卡切换失败", @"Interface Toggle Failed"), errMsg);
+                    } else {
+                        if (self->_onModified) self->_onModified();
+                        [self.navigationController popViewControllerAnimated:YES];
+                    }
                 });
             });
         }]];
@@ -530,10 +548,16 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
                                                style:UIAlertActionStyleDefault
                                              handler:^(UIAlertAction *action) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                AGRpcCall(@"network.set_mtu", @{ @"interface": ifname, @"mtu": mtu }, nil);
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"network.set_mtu", @{ @"interface": ifname, @"mtu": mtu }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (self->_onModified) self->_onModified();
-                    [self.navigationController popViewControllerAnimated:YES];
+                    if (errMsg) {
+                        AGPresentErrorAlert(self, AGL(@"MTU 修改失败", @"MTU Update Failed"), errMsg);
+                    } else {
+                        if (self->_onModified) self->_onModified();
+                        [self.navigationController popViewControllerAnimated:YES];
+                    }
                 });
             });
         }]];
