@@ -140,7 +140,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
                                                                      edit:Nil];
         [maxHostsSpec setProperty:@"hotspot.max_hosts" forKey:@"key"];
         [maxHostsSpec setValues:@[@0, @3, @5, @8, @12, @16]
-                         titles:@[AGStr(@"系统默认", @"System Default"), @"3", @"5", @"8", @"12", @"16"]];
+                         titles:@[AGStr(@"跟随系统", @"Follow System"), @"3", @"5", @"8", @"12", @"16"]];
         [specs addObject:maxHostsSpec];
 
         PSSpecifier *autoOffSpec = [PSSpecifier preferenceSpecifierNamed:AGStr(@"无设备自动关闭热点", @"Auto-Off When Idle")
@@ -153,7 +153,7 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         [autoOffSpec setProperty:@"hotspot.auto_off_idle_sec" forKey:@"key"];
         [autoOffSpec setValues:@[@0, @300, @600, @900, @1800, @3600]
                         titles:@[
-                            AGStr(@"永不", @"Never"),
+                            AGStr(@"跟随系统", @"Follow System"),
                             AGStr(@"无设备 5 分钟后", @"After 5 min idle"),
                             AGStr(@"无设备 10 分钟后", @"After 10 min idle"),
                             AGStr(@"无设备 15 分钟后", @"After 15 min idle"),

@@ -38,7 +38,7 @@
 }
 
 static NSString *AGFormatWirelessIdle(NSUInteger sec) {
-    if (sec == 0) return AGL(@"永不", @"Never");
+    if (sec == 0) return AGL(@"跟随系统", @"Follow System");
     if (sec < 3600) return [NSString stringWithFormat:AGL(@"%lu 分钟", @"%lu min"), (unsigned long)(sec / 60)];
     return [NSString stringWithFormat:AGL(@"%lu 小时", @"%lu hr"), (unsigned long)(sec / 3600)];
 }
@@ -76,13 +76,19 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 1) {
             cell.textLabel.text = AGL(@"频段与加密模式", @"Band & Security");
-            BOOL is24 = [_info[@"maximize_compatibility"] boolValue];
-            cell.detailTextLabel.text = is24 ? @"2.4 GHz · WPA2" : @"5 GHz · WPA2/WPA3";
+            NSString *band = [_info[@"band"] isKindOfClass:[NSString class]] ? _info[@"band"] : @"auto";
+            if ([band isEqualToString:@"auto"]) {
+                cell.detailTextLabel.text = AGL(@"跟随系统", @"Follow System");
+            } else if ([band isEqualToString:@"2.4ghz"]) {
+                cell.detailTextLabel.text = @"2.4 GHz · WPA2";
+            } else {
+                cell.detailTextLabel.text = @"5 GHz · WPA2/WPA3";
+            }
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
             cell.textLabel.text = AGL(@"最大连接数", @"Max Clients");
             NSInteger mh = [_info[@"max_hosts"] integerValue];
-            cell.detailTextLabel.text = mh > 0 ? [NSString stringWithFormat:@"%ld", (long)mh] : AGL(@"系统默认", @"System Default");
+            cell.detailTextLabel.text = mh > 0 ? [NSString stringWithFormat:@"%ld", (long)mh] : AGL(@"跟随系统", @"Follow System");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
@@ -203,7 +209,12 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"频段与加密模式", @"Band & Security")
                                                                 message:nil
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"5 GHz 自动 · WPA2/WPA3（默认高速）", @"5 GHz Auto · WPA2/WPA3 (Default)")
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"跟随系统（不干预）", @"Follow System")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self patchConfig:@{ @"hotspot": @{ @"band": @"auto" } }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"5 GHz · WPA2/WPA3（高速）", @"5 GHz · WPA2/WPA3")
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -237,7 +248,7 @@ static NSString *AGFormatWirelessIdle(NSUInteger sec) {
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray<NSNumber *> *opts = @[@0, @3, @5, @8, @12, @16];
     for (NSNumber *n in opts) {
-        NSString *title = n.integerValue == 0 ? AGL(@"系统默认", @"System Default") : [NSString stringWithFormat:@"%ld", (long)n.integerValue];
+        NSString *title = n.integerValue == 0 ? AGL(@"跟随系统", @"Follow System") : [NSString stringWithFormat:@"%ld", (long)n.integerValue];
         [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [self patchConfig:@{ @"hotspot": @{ @"max_hosts": n } }];
         }]];

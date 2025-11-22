@@ -11,6 +11,7 @@
 @class AGGatewayTuning;
 @class AGBridgeManager;
 @class AGWiFiRadio;
+@class AGNetConfigManager;
 
 @interface AGRpcServer : NSObject
 
@@ -23,6 +24,7 @@
 @property (nonatomic, strong) AGGatewayTuning *gatewayTuning;
 @property (nonatomic, strong) AGBridgeManager *bridgeManager;
 @property (nonatomic, strong) AGWiFiRadio *wifiRadio;
+@property (nonatomic, strong) AGNetConfigManager *netConfig;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
 - (void)publishEvent:(NSString *)type data:(NSDictionary *)data;

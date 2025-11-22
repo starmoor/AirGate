@@ -57,6 +57,12 @@ NSDictionary *AGConfigDefault(void) {
             @"tcp_autorcvbufmax": @0,
             @"tcp_autosndbufmax": @0
         },
+        @"network": @{
+            @"static_routes": @[],
+            @"static_arp": @[],
+            @"static_dhcp_leases": @[],
+            @"mac_overrides": @{}
+        },
         @"capture": @{
             @"enabled": @NO
         }

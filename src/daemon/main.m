@@ -8,6 +8,7 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
+#import "AGNetConfigManager.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
 #import "AGRpcServer.h"
@@ -48,6 +49,8 @@ int main(int argc, const char *argv[]) {
 
         AGBridgeManager *bridgeManager = [[AGBridgeManager alloc] init];
         AGWiFiRadio *wifiRadio = [[AGWiFiRadio alloc] init];
+        AGNetConfigManager *netConfig = [[AGNetConfigManager alloc] init];
+        [netConfig applyConfig:cfg];
 
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
@@ -59,6 +62,7 @@ int main(int argc, const char *argv[]) {
         gServer.gatewayTuning = gatewayTuning;
         gServer.bridgeManager = bridgeManager;
         gServer.wifiRadio = wifiRadio;
+        gServer.netConfig = netConfig;
 
         __weak AGRpcServer *weakServer = gServer;
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
@@ -91,6 +95,7 @@ int main(int argc, const char *argv[]) {
             [hotspotController stop];
             [telemetry stop];
             [gatewayTuning restoreDefaults];
+            [netConfig restoreDefaults];
             [bridgeManager detachTrackedMembers];
             [pfEngine clearAll];
             [gServer stop];

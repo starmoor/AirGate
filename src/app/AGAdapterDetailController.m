@@ -21,6 +21,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     void (^_onModified)(void);
     NSDictionary *_radioInfo;
     NSDictionary *_bridgeInfo;
+    NSDictionary *_dhcpInfo;
     NSArray<NSDictionary *> *_ndpNeighbors;
     BOOL _isBridgeMember;
 }
@@ -62,9 +63,13 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *rInfo = nil;
         NSDictionary *bInfo = nil;
+        NSDictionary *dInfo = nil;
         NSArray *ndp = nil;
         BOOL member = NO;
 
+        if (name.length > 0) {
+            dInfo = AGRpcCall(@"dhcp.client.info", @{ @"interface": name }, nil)[@"result"];
+        }
         if (isWifi) {
             rInfo = AGRpcCall(@"wifi.radio", @{}, nil)[@"result"];
         }
@@ -89,6 +94,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_radioInfo = [rInfo isKindOfClass:[NSDictionary class]] ? rInfo : nil;
             self->_bridgeInfo = bInfo;
+            self->_dhcpInfo = [dInfo isKindOfClass:[NSDictionary class]] ? dInfo : nil;
             self->_ndpNeighbors = [ndp isKindOfClass:[NSArray class]] ? ndp : @[];
             self->_isBridgeMember = member;
             [self.refreshControl endRefreshing];
@@ -143,12 +149,40 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     return nil;
 }
 
+- (BOOL)hasMacAddress {
+    return [_adapter[@"mac"] isKindOfClass:[NSString class]] && [_adapter[@"mac"] length] > 0;
+}
+
+- (BOOL)supportsDhcpClient {
+    return [self isWifiInterface] || [self isUsbInterface] || [_dhcpInfo[@"managed"] boolValue];
+}
+
+- (BOOL)hasDhcpSummary {
+    NSString *m = _dhcpInfo[@"method"];
+    return ([m isKindOfClass:[NSString class]] && m.length > 0 && ![m isEqualToString:@"unknown"])
+        || [_dhcpInfo[@"router"] length] > 0;
+}
+
+- (NSArray<NSString *> *)actionItems {
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    if (AGCanBeUplinkAdapter(_adapter)) [items addObject:@"uplink"];
+    [items addObject:@"probe"];
+    [items addObject:@"mtu"];
+    if ([self hasMacAddress]) [items addObject:@"mac"];
+    if ([self supportsDhcpClient]) [items addObject:@"dhcp"];
+    [items addObject:@"capture"];
+    [items addObject:@"link"];
+    if ([self isUsbInterface]) [items addObject:@"usb_bridge"];
+    [items addObject:@"copy"];
+    return items;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionWiFiRF:
             return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue]) ? 7 : 0;
-        case AGAdapterDetailSectionAddressing: return 3;
+        case AGAdapterDetailSectionAddressing: return [self hasDhcpSummary] ? 4 : 3;
         case AGAdapterDetailSectionTraffic:    return 3;
         case AGAdapterDetailSectionBridge: {
             if (![self isBridgeInterface] || ![_bridgeInfo[@"active"] boolValue]) return 0;
@@ -157,11 +191,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }
         case AGAdapterDetailSectionNDP:
             return (NSInteger)MIN(_ndpNeighbors.count, (NSUInteger)20);
-        case AGAdapterDetailSectionActions: {
-            NSInteger base = AGCanBeUplinkAdapter(_adapter) ? 6 : 5;
-            if ([self isUsbInterface]) base += 1;
-            return base;
-        }
+        case AGAdapterDetailSectionActions:
+            return (NSInteger)[self actionItems].count;
         default: return 0;
     }
 }
@@ -271,9 +302,14 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             cell.textLabel.text = @"IPv6";
             cell.detailTextLabel.text = v6;
             cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        } else {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = @"MAC";
             cell.detailTextLabel.text = mac;
+        } else {
+            cell.textLabel.text = AGL(@"DHCP / 网关", @"DHCP / Router");
+            NSString *m = [_dhcpInfo[@"method"] length] ? [_dhcpInfo[@"method"] uppercaseString] : @"-";
+            NSString *gw = [_dhcpInfo[@"router"] length] ? _dhcpInfo[@"router"] : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", m, gw];
         }
         return cell;
     }
@@ -346,31 +382,32 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
     // Actions
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    BOOL canUplink = AGCanBeUplinkAdapter(_adapter);
-    NSInteger row = indexPath.row;
-    if (canUplink && row == 0) {
+    NSString *act = [self actionItems][indexPath.row];
+    if ([act isEqualToString:@"uplink"]) {
         BOOL isCurrent = [name isEqualToString:_resolvedUplink];
         cell.textLabel.text = isCurrent
             ? AGL(@"当前已是热点出口", @"Currently Active Uplink")
             : AGL(@"设为热点出口（指定此网卡）", @"Set as Hotspot Uplink");
         cell.textLabel.textColor = isCurrent ? [UIColor secondaryLabelColor] : [UIColor systemBlueColor];
-        return cell;
-    }
-
-    NSInteger actionIdx = canUplink ? (row - 1) : row;
-    if (actionIdx == 0) {
+    } else if ([act isEqualToString:@"probe"]) {
         cell.textLabel.text = AGL(@"测试此接口连通性 (TCP 延迟)", @"Probe Connectivity (TCP RTT)");
         cell.textLabel.textColor = [UIColor systemBlueColor];
-    } else if (actionIdx == 1) {
+    } else if ([act isEqualToString:@"mtu"]) {
         cell.textLabel.text = AGL(@"调整接口 MTU", @"Set Interface MTU");
         cell.textLabel.textColor = [UIColor systemBlueColor];
-    } else if (actionIdx == 2) {
+    } else if ([act isEqualToString:@"mac"]) {
+        cell.textLabel.text = AGL(@"修改接口 MAC 地址", @"Modify MAC Address");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if ([act isEqualToString:@"dhcp"]) {
+        cell.textLabel.text = AGL(@"DHCP / 静态 IP 配置", @"DHCP / Static IP Config");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if ([act isEqualToString:@"capture"]) {
         cell.textLabel.text = [NSString stringWithFormat:AGL(@"在此接口抓包 (%@ / 60s)", @"Capture on %@ (60s)"), name];
         cell.textLabel.textColor = [UIColor systemBlueColor];
-    } else if (actionIdx == 3) {
+    } else if ([act isEqualToString:@"link"]) {
         cell.textLabel.text = up ? AGL(@"停用此网卡 (link down)", @"Disable Interface (link down)") : AGL(@"启用此网卡 (link up)", @"Enable Interface (link up)");
         cell.textLabel.textColor = up ? [UIColor systemRedColor] : [UIColor systemGreenColor];
-    } else if ([self isUsbInterface] && actionIdx == 4) {
+    } else if ([act isEqualToString:@"usb_bridge"]) {
         cell.textLabel.text = _isBridgeMember
             ? AGL(@"移出 bridge100 网桥 (停止 L2 透传)", @"Detach from bridge100 (Stop L2 Bridge)")
             : AGL(@"加入 bridge100 网桥 (L2 透传)", @"Attach to bridge100 (L2 Bridge)");
@@ -398,7 +435,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         NSString *val = nil;
         if (indexPath.row == 0) val = _adapter[@"ipv4"];
         else if (indexPath.row == 1) val = _adapter[@"ipv6"];
-        else val = _adapter[@"mac"];
+        else if (indexPath.row == 2) val = _adapter[@"mac"];
+        else val = _dhcpInfo[@"router"];
         if (val.length > 0) {
             [UIPasteboard generalPasteboard].string = val;
         }
@@ -420,8 +458,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
     if (indexPath.section != AGAdapterDetailSectionActions) return;
 
-    BOOL canUplink = AGCanBeUplinkAdapter(_adapter);
-    if (canUplink && indexPath.row == 0) {
+    NSString *act = [self actionItems][indexPath.row];
+    if ([act isEqualToString:@"uplink"]) {
         if ([name isEqualToString:_resolvedUplink]) return;
         NSDictionary *patch = [name isEqualToString:@"pdp_ip0"]
             ? @{ @"uplink": @{ @"mode": @"native", @"interface": @"" } }
@@ -442,12 +480,15 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         return;
     }
 
-    NSInteger actionIdx = canUplink ? (indexPath.row - 1) : indexPath.row;
-    if (actionIdx == 0) {
+    if ([act isEqualToString:@"probe"]) {
         [self runInterfaceProbe:name];
-    } else if (actionIdx == 1) {
+    } else if ([act isEqualToString:@"mtu"]) {
         [self presentMtuPicker:name];
-    } else if (actionIdx == 2) {
+    } else if ([act isEqualToString:@"mac"]) {
+        [self presentMacEditor:name];
+    } else if ([act isEqualToString:@"dhcp"]) {
+        [self presentDhcpControl:name];
+    } else if ([act isEqualToString:@"capture"]) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *err = nil;
             NSDictionary *resp = AGRpcCall(@"capture.start", @{ @"interface": name, @"timeout_sec": @60 }, &err);
@@ -461,7 +502,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
                 }
             });
         });
-    } else if (actionIdx == 3) {
+    } else if ([act isEqualToString:@"link"]) {
         BOOL currentlyUp = [_adapter[@"up"] boolValue] && [_adapter[@"running"] boolValue];
         BOOL targetUp = !currentlyUp;
         NSString *msg = targetUp
@@ -489,7 +530,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }]];
         [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
         [self presentViewController:ac animated:YES completion:nil];
-    } else if ([self isUsbInterface] && actionIdx == 4) {
+    } else if ([act isEqualToString:@"usb_bridge"]) {
         BOOL targetAttach = !_isBridgeMember;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSDictionary *resp = AGRpcCall(@"bridge.attach_usb", @{ @"interface": name, @"attached": @(targetAttach) }, nil);
@@ -562,6 +603,162 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             });
         }]];
     }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentMacEditor:(NSString *)ifname {
+    NSString *curMac = _adapter[@"mac"] ?: @"";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ (%@)", AGL(@"修改 MAC 地址", @"Modify MAC"), ifname]
+                                                                message:[NSString stringWithFormat:@"%@: %@", AGL(@"当前 MAC", @"Current MAC"), curMac]
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"随机生成本地 MAC", @"Random Local MAC")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self applyMac:@"random" onInterface:ifname persist:NO];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"手动输入 MAC 地址", @"Custom MAC Address")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        UIAlertController *inAc = [UIAlertController alertControllerWithTitle:AGL(@"自定义 MAC 地址", @"Custom MAC")
+                                                                      message:AGL(@"格式如 02:aa:bb:cc:dd:ee（首字节须为偶数）", @"Format: 02:aa:bb:cc:dd:ee (unicast)")
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [inAc addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.text = curMac;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        }];
+        [inAc addAction:[UIAlertAction actionWithTitle:AGL(@"应用", @"Apply") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            NSString *val = inAc.textFields.firstObject.text ?: @"";
+            [self applyMac:val onInterface:ifname persist:NO];
+        }]];
+        [inAc addAction:[UIAlertAction actionWithTitle:AGL(@"应用并持久化", @"Apply & Persist") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            NSString *val = inAc.textFields.firstObject.text ?: @"";
+            [self applyMac:val onInterface:ifname persist:YES];
+        }]];
+        [inAc addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:inAc animated:YES completion:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"恢复原始 MAC", @"Restore Original MAC")
+                                           style:UIAlertActionStyleDestructive
+                                         handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"interface.restore_mac", @{ @"interface": ifname }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) {
+                    AGPresentErrorAlert(self, AGL(@"恢复 MAC 失败", @"Restore MAC Failed"), errMsg);
+                } else {
+                    if (self->_onModified) self->_onModified();
+                    [self.navigationController popViewControllerAnimated:YES];
+                }
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)applyMac:(NSString *)mac onInterface:(NSString *)ifname persist:(BOOL)persist {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"interface.set_mac", @{
+            @"interface": ifname,
+            @"mac": mac,
+            @"persist": @(persist)
+        }, &err);
+        NSString *errMsg = AGExtractRpcError(resp, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (errMsg) {
+                AGPresentErrorAlert(self, AGL(@"MAC 修改失败", @"MAC Update Failed"), errMsg);
+            } else {
+                if (self->_onModified) self->_onModified();
+                [self.navigationController popViewControllerAnimated:YES];
+            }
+        });
+    });
+}
+
+- (void)presentDhcpControl:(NSString *)ifname {
+    NSString *method = [_dhcpInfo[@"method"] length] ? _dhcpInfo[@"method"] : @"unknown";
+    NSString *srv = [_dhcpInfo[@"dhcp_server"] length] ? _dhcpInfo[@"dhcp_server"] : @"-";
+    NSString *msg = [NSString stringWithFormat:@"%@: %@  |  DHCP: %@", AGL(@"当前模式", @"Mode"), method, srv];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"DHCP / IPv4 (%@)", ifname]
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"续租 DHCP (Renew)", @"Renew DHCP Lease")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"dhcp.client.renew", @{ @"interface": ifname }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"DHCP 续租失败", @"Renew Failed"), errMsg);
+                else [self loadExtraInfo];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"配置静态 IPv4", @"Set Static IPv4")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        UIAlertController *st = [UIAlertController alertControllerWithTitle:AGL(@"静态 IPv4 配置", @"Static IPv4")
+                                                                    message:ifname
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [st addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"IP (e.g. 192.168.2.50)";
+            tf.text = self->_adapter[@"ipv4"] ?: @"";
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [st addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"Netmask (e.g. 255.255.255.0)";
+            tf.text = [self->_dhcpInfo[@"netmask"] length] ? self->_dhcpInfo[@"netmask"] : @"255.255.255.0";
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [st addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"Router (optional)";
+            tf.text = self->_dhcpInfo[@"router"] ?: @"";
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [st addAction:[UIAlertAction actionWithTitle:AGL(@"应用", @"Apply") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            NSString *ip = st.textFields[0].text ?: @"";
+            NSString *mask = st.textFields[1].text ?: @"255.255.255.0";
+            NSString *gw = st.textFields[2].text ?: @"";
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"dhcp.client.set_static", @{
+                    @"interface": ifname, @"ip": ip, @"netmask": mask, @"router": gw
+                }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (errMsg) AGPresentErrorAlert(self, AGL(@"静态 IP 设置失败", @"Static IP Failed"), errMsg);
+                    else {
+                        if (self->_onModified) self->_onModified();
+                        [self loadExtraInfo];
+                    }
+                });
+            });
+        }]];
+        [st addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:st animated:YES completion:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"恢复自动 DHCP", @"Switch to Auto DHCP")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"dhcp.client.set_auto", @{ @"interface": ifname }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"切换自动 DHCP 失败", @"Auto DHCP Failed"), errMsg);
+                else {
+                    if (self->_onModified) self->_onModified();
+                    [self loadExtraInfo];
+                }
+            });
+        });
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }

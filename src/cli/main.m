@@ -9,8 +9,10 @@
 static void AGPrintUsage(void) {
     printf("Usage: airgatectl [--json] [-br|--brief] <object> <action> [args...]\n\n"
            "Objects (iproute2 style):\n"
-           "  link       list | show <if> | up <if> | down <if> | mtu <if> <val>\n"
-           "  route      list | get <dst_ip>\n"
+           "  link       list | show <if> | up <if> | down <if> | mtu <if> <val> | mac <if> <addr|random|restore> [--persist]\n"
+           "  route      list | get <dst_ip> | static list | static add <dst> [via <gw>] [dev <if>] | static del <dst>\n"
+           "  arp        list [if] | static list | static add <ip> <mac> [if] | static del <ip>\n"
+           "  dhcp       client <if> [info|renew|auto|static <ip> <mask> [gw]] | static list | static add <mac> <ip> [name] | static del <mac|ip>\n"
            "  dns        show | flush\n"
            "  dns-hijack set <server> [port] | clear\n"
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
@@ -302,6 +304,15 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"mtu"] && args.count >= 4) {
                 method = @"network.set_mtu";
                 params = @{ @"interface": args[2], @"mtu": @(args[3].integerValue) };
+            } else if ([sub isEqualToString:@"mac"] && args.count >= 4) {
+                if ([args[3] isEqualToString:@"restore"]) {
+                    method = @"interface.restore_mac";
+                    params = @{ @"interface": args[2] };
+                } else {
+                    BOOL persist = (args.count >= 5 && [args[4] isEqualToString:@"--persist"]);
+                    method = @"interface.set_mac";
+                    params = @{ @"interface": args[2], @"mac": args[3], @"persist": @(persist) };
+                }
             }
         } else if ([cmd isEqualToString:@"mtu"] && args.count >= 3) {
             method = @"network.set_mtu";
@@ -314,6 +325,62 @@ int main(int argc, const char *argv[]) {
                 method = @"network.route_get";
                 viewMode = @"route.get";
                 params = @{ @"dst": args[2] };
+            } else if ([sub isEqualToString:@"static"]) {
+                NSString *act = args.count >= 3 ? args[2] : @"list";
+                if ([act isEqualToString:@"list"]) {
+                    method = @"route.static.list";
+                } else if ([act isEqualToString:@"add"] && args.count >= 4) {
+                    method = @"route.static.add";
+                    NSString *gw = @"";
+                    NSString *dev = @"";
+                    for (NSUInteger i = 4; i + 1 < args.count; i++) {
+                        if ([args[i] isEqualToString:@"via"]) { gw = args[++i]; }
+                        else if ([args[i] isEqualToString:@"dev"]) { dev = args[++i]; }
+                    }
+                    params = @{ @"dst": args[3], @"gateway": gw, @"interface": dev };
+                } else if (([act isEqualToString:@"del"] || [act isEqualToString:@"delete"]) && args.count >= 4) {
+                    method = @"route.static.delete";
+                    params = @{ @"dst": args[3] };
+                }
+            }
+        } else if ([cmd isEqualToString:@"dhcp"] && args.count >= 2) {
+            if ([sub isEqualToString:@"client"] && args.count >= 3) {
+                NSString *iface = args[2];
+                NSString *act = args.count >= 4 ? args[3] : @"info";
+                if ([act isEqualToString:@"info"]) {
+                    method = @"dhcp.client.info";
+                    params = @{ @"interface": iface };
+                } else if ([act isEqualToString:@"renew"]) {
+                    method = @"dhcp.client.renew";
+                    params = @{ @"interface": iface };
+                } else if ([act isEqualToString:@"auto"]) {
+                    method = @"dhcp.client.set_auto";
+                    params = @{ @"interface": iface };
+                } else if ([act isEqualToString:@"static"] && args.count >= 6) {
+                    method = @"dhcp.client.set_static";
+                    params = @{
+                        @"interface": iface,
+                        @"ip": args[4],
+                        @"netmask": args[5],
+                        @"router": (args.count >= 7 ? args[6] : @"")
+                    };
+                }
+            } else if ([sub isEqualToString:@"static"]) {
+                NSString *act = args.count >= 3 ? args[2] : @"list";
+                if ([act isEqualToString:@"list"]) {
+                    method = @"dhcp.static.list";
+                } else if ([act isEqualToString:@"add"] && args.count >= 5) {
+                    method = @"dhcp.static.add";
+                    params = @{
+                        @"mac": args[3],
+                        @"ip": args[4],
+                        @"name": (args.count >= 6 ? args[5] : @"")
+                    };
+                } else if (([act isEqualToString:@"del"] || [act isEqualToString:@"delete"]) && args.count >= 4) {
+                    method = @"dhcp.static.delete";
+                    NSString *target = args[3];
+                    params = [target containsString:@":"] ? @{ @"mac": target } : @{ @"ip": target };
+                }
             }
         } else if ([cmd isEqualToString:@"dns"]) {
             if (args.count == 1 || [sub isEqualToString:@"show"]) {
@@ -357,12 +424,29 @@ int main(int argc, const char *argv[]) {
                 params = @{ @"uplink": @{ @"failover_enabled": @(on) } };
             }
         } else if ([cmd isEqualToString:@"neigh"] || [cmd isEqualToString:@"arp"]) {
-            method = @"network.neighbors";
-            viewMode = @"neigh.list";
-            if ([sub isEqualToString:@"list"]) {
-                if (args.count >= 3) params = @{ @"interface": args[2] };
-            } else if (sub.length > 0) {
-                params = @{ @"interface": sub };
+            if ([sub isEqualToString:@"static"]) {
+                NSString *act = args.count >= 3 ? args[2] : @"list";
+                if ([act isEqualToString:@"list"]) {
+                    method = @"arp.static.list";
+                } else if ([act isEqualToString:@"add"] && args.count >= 5) {
+                    method = @"arp.static.add";
+                    params = @{
+                        @"ip": args[3],
+                        @"mac": args[4],
+                        @"interface": (args.count >= 6 ? args[5] : @"")
+                    };
+                } else if (([act isEqualToString:@"del"] || [act isEqualToString:@"delete"]) && args.count >= 4) {
+                    method = @"arp.static.delete";
+                    params = @{ @"ip": args[3] };
+                }
+            } else {
+                method = @"network.neighbors";
+                viewMode = @"neigh.list";
+                if ([sub isEqualToString:@"list"]) {
+                    if (args.count >= 3) params = @{ @"interface": args[2] };
+                } else if (sub.length > 0) {
+                    params = @{ @"interface": sub };
+                }
             }
         } else if ([cmd isEqualToString:@"ndp"]) {
             method = @"network.ndp";
@@ -915,11 +999,12 @@ int main(int argc, const char *argv[]) {
                    [res[@"band"] UTF8String],
                    [res[@"security"] UTF8String]);
             NSInteger mh = [res[@"max_hosts"] integerValue];
-            printf("max_hosts:        %s\n", mh > 0 ? [[NSString stringWithFormat:@"%ld", (long)mh] UTF8String] : "system default");
+            printf("max_hosts:        %s\n", mh > 0 ? [[NSString stringWithFormat:@"%ld", (long)mh] UTF8String] : "follow-system");
             printf("carplay_yield:    %s (carplay_active=%s)\n",
                    [res[@"carplay_yield"] boolValue] ? "true" : "false",
                    [res[@"carplay_active"] boolValue] ? "true" : "false");
-            printf("auto_off_idle:    %lds\n", (long)[res[@"auto_off_idle_sec"] integerValue]);
+            NSInteger idle = [res[@"auto_off_idle_sec"] integerValue];
+            printf("auto_off_idle:    %s\n", idle > 0 ? [[NSString stringWithFormat:@"%lds", (long)idle] UTF8String] : "follow-system");
         } else if ([viewMode isEqualToString:@"hotspot.password"]) {
             printf("%s\n", [res[@"password"] UTF8String] ?: "");
         } else if ([viewMode isEqualToString:@"clients"]) {

@@ -11,6 +11,25 @@
 #define NET_RT_FLAGS 2
 #endif
 
+#ifndef RTM_VERSION
+#define RTM_VERSION  5
+#endif
+
+#ifndef RTM_ADD
+#define RTM_ADD      0x1
+#define RTM_DELETE   0x2
+#define RTM_CHANGE   0x3
+#define RTM_GET      0x4
+#endif
+
+#ifndef IFT_ETHER
+#define IFT_ETHER    0x6
+#endif
+
+#ifndef SIOCSIFLLADDR
+#define SIOCSIFLLADDR _IOW('i', 60, struct ifreq)
+#endif
+
 #ifndef RTF_UP
 #define RTF_UP       0x1
 #define RTF_GATEWAY  0x2

@@ -752,6 +752,32 @@ typedef NS_ENUM(NSInteger, AGSection) {
             [self promptRenameClientMac:mac currentAlias:alias];
         }]];
     }
+    if (mac.length > 0 && ip.length > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:AGL(@"固定内网 IP (%@)", @"Pin Static IP (%@)"), ip]
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *err = nil;
+                NSDictionary *resp = AGRpcCall(@"dhcp.static.add", @{
+                    @"mac": mac,
+                    @"ip": ip,
+                    @"name": (alias.length ? alias : (client[@"hostname"] ?: @""))
+                }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (errMsg) {
+                        AGPresentErrorAlert(self, AGL(@"固定 IP 失败", @"Pin IP Failed"), errMsg);
+                    } else {
+                        UIAlertController *ok = [UIAlertController alertControllerWithTitle:AGL(@"已固定内网 IP", @"Static IP Pinned")
+                                                                                    message:[NSString stringWithFormat:@"%@ → %@", mac, ip]
+                                                                             preferredStyle:UIAlertControllerStyleAlert];
+                        [ok addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+                        [self presentViewController:ok animated:YES completion:nil];
+                    }
+                });
+            });
+        }]];
+    }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP", @"Copy IP")
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *action) {

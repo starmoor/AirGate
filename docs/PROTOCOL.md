@@ -236,6 +236,31 @@ Zero-disk live packet streaming over the Unix socket for `wireshark -k -i -` or 
 - **Params**: `{ "interface": "bridge100", "timeout_sec": 0, "snaplen": 65535 }` (`timeout_sec: 0` streams until client disconnect).
 - **Wire Protocol**: Server writes one NDJSON handshake line (`{"jsonrpc":"2.0","id":1,"result":{"streaming":true,"interface":"...","dlt":1,"snaplen":65535}}\n`), followed immediately by raw libpcap v2.4 binary frames starting with the 24-byte global header (`0xa1b2c3d4`). Disconnecting the socket tears down `/dev/bpfN` immediately.
 
+### `route.static.list` / `route.static.add` / `route.static.delete`
+Manage persistent kernel IPv4 static routes (`PF_ROUTE` `RTM_ADD` / `RTM_DELETE`, persisted under `network.static_routes`):
+- `route.static.add`: `{ "dst": "10.8.0.0/16", "gateway": "192.168.2.1", "interface": "en0", "comment": "" }`
+- `route.static.delete`: `{ "dst": "10.8.0.0/16", "gateway": "", "interface": "" }`
+
+### `arp.static.list` / `arp.static.add` / `arp.static.delete`
+Manage persistent static ARP entries (`PF_ROUTE` `RTF_HOST | RTF_STATIC | RTF_LLINFO`, persisted under `network.static_arp`):
+- `arp.static.add`: `{ "ip": "172.20.10.5", "mac": "4c:49:e3:d7:f1:8b", "interface": "bridge100" }`
+- `arp.static.delete`: `{ "ip": "172.20.10.5" }`
+
+### `interface.set_mac` / `interface.restore_mac`
+Modify or restore an interface's Ethernet MAC address via `SIOCSIFLLADDR` (original MAC is snapshotted before first override):
+- `interface.set_mac`: `{ "interface": "bridge100", "mac": "02:aa:bb:cc:dd:ee" | "random", "persist": false }`
+- `interface.restore_mac`: `{ "interface": "bridge100" }`
+
+### `dhcp.client.info` / `dhcp.client.renew` / `dhcp.client.set_static` / `dhcp.client.set_auto`
+Inspect and control IPv4 DHCP client configuration via `SystemConfiguration` (with `SIOCAIFADDR` fallback for unmanaged interfaces):
+- `dhcp.client.info` / `dhcp.client.renew` / `dhcp.client.set_auto`: `{ "interface": "en0" }`
+- `dhcp.client.set_static`: `{ "interface": "en0", "ip": "192.168.2.50", "netmask": "255.255.255.0", "router": "192.168.2.1" }`
+
+### `dhcp.static.list` / `dhcp.static.add` / `dhcp.static.delete`
+Manage hotspot static DHCP IP reservations (`bootpd` `/var/db/dhcpd_leases` + `SIGHUP`, persisted under `network.static_dhcp_leases`):
+- `dhcp.static.add`: `{ "mac": "4c:49:e3:d7:f1:8b", "ip": "172.20.10.5", "name": "MI6" }`
+- `dhcp.static.delete`: `{ "mac": "4c:49:e3:d7:f1:8b" }` or `{ "ip": "172.20.10.5" }`
+
 ## Error Codes
 
 | Code | Meaning |

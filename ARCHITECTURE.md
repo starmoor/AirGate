@@ -18,6 +18,7 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGRpcServer.h,.m` | Event-driven Unix socket JSON-RPC 2.0 server | Daemon |
 | `src/daemon/AGNetworkMonitor.h,.m` | Bridge ARP clients, gateway status, `IP_BOUND_IF` probe, MTU ioctl | Daemon |
 | `src/daemon/AGNetTools.h,.m` | Classic net tools: IPv4 routes, `route get`, DNS show/flush, link up/down, ARP neighbors, multi-uplink probe | Daemon |
+| `src/daemon/AGNetConfigManager.h,.m` | Persistent static IPv4 routes (`PF_ROUTE`), static ARP, interface MAC override (`SIOCSIFLLADDR`), DHCP client control (`SystemConfiguration`), hotspot static DHCP leases (`bootpd`) | Daemon |
 | `src/daemon/AGHotspotController.h,.m` | Personal Hotspot toggle (`Netrb` + `MobileWiFi`) and idle auto-off watcher | Daemon |
 | `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
 | `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, port forwarding) | Daemon |

@@ -5,6 +5,9 @@
 typedef NS_ENUM(NSInteger, AGToolsSection) {
     AGToolsSectionProbe = 0,
     AGToolsSectionDnsRoute,
+    AGToolsSectionStaticRoutes,
+    AGToolsSectionStaticArp,
+    AGToolsSectionStaticDhcp,
     AGToolsSectionNeighbors,
     AGToolsSectionRoutes,
     AGToolsSectionCount
@@ -13,6 +16,9 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
 @implementation AGNetToolsController {
     NSArray<NSDictionary *> *_probes;
     NSDictionary *_dns;
+    NSArray<NSDictionary *> *_staticRoutes;
+    NSArray<NSDictionary *> *_staticArp;
+    NSArray<NSDictionary *> *_staticDhcp;
     NSArray<NSDictionary *> *_neighbors;
     NSArray<NSDictionary *> *_routes;
     BOOL _probing;
@@ -37,12 +43,18 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *dns = AGRpcCall(@"network.dns", @{}, nil)[@"result"];
+        NSArray *sr = AGRpcCall(@"route.static.list", @{}, nil)[@"result"][@"routes"];
+        NSArray *sa = AGRpcCall(@"arp.static.list", @{}, nil)[@"result"][@"entries"];
+        NSArray *sd = AGRpcCall(@"dhcp.static.list", @{}, nil)[@"result"][@"leases"];
         NSArray *nb = AGRpcCall(@"network.neighbors", @{}, nil)[@"result"][@"neighbors"];
         NSArray *rt = AGRpcCall(@"network.routes", @{}, nil)[@"result"][@"routes"];
         NSArray *pr = AGRpcCall(@"network.probe_all", @{ @"host": @"223.5.5.5", @"port": @443 }, nil)[@"result"][@"results"];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_dns = dns ?: @{};
+            self->_staticRoutes = [sr isKindOfClass:[NSArray class]] ? sr : @[];
+            self->_staticArp = [sa isKindOfClass:[NSArray class]] ? sa : @[];
+            self->_staticDhcp = [sd isKindOfClass:[NSArray class]] ? sd : @[];
             self->_neighbors = nb ?: @[];
             self->_routes = rt ?: @[];
             self->_probes = pr ?: @[];
@@ -61,10 +73,13 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case AGToolsSectionProbe:     return AGL(@"多出口延迟对比 (TCP 223.5.5.5:443)", @"Multi-Uplink Latency");
-        case AGToolsSectionDnsRoute:  return AGL(@"DNS 与路由查询", @"DNS & Route Lookup");
-        case AGToolsSectionNeighbors: return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"局域网邻居表 (ARP)", @"ARP Neighbors"), (unsigned long)_neighbors.count];
-        case AGToolsSectionRoutes:    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"系统 IPv4 路由表", @"IPv4 Routing Table"), (unsigned long)_routes.count];
+        case AGToolsSectionProbe:        return AGL(@"多出口延迟对比 (TCP 223.5.5.5:443)", @"Multi-Uplink Latency");
+        case AGToolsSectionDnsRoute:     return AGL(@"DNS 与路由查询", @"DNS & Route Lookup");
+        case AGToolsSectionStaticRoutes: return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"持久化静态路由", @"Persistent Static Routes"), (unsigned long)_staticRoutes.count];
+        case AGToolsSectionStaticArp:    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"静态 ARP 绑定", @"Static ARP Bindings"), (unsigned long)_staticArp.count];
+        case AGToolsSectionStaticDhcp:   return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"热点静态 DHCP 绑定", @"Static DHCP Leases"), (unsigned long)_staticDhcp.count];
+        case AGToolsSectionNeighbors:    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"局域网邻居表 (ARP)", @"ARP Neighbors"), (unsigned long)_neighbors.count];
+        case AGToolsSectionRoutes:       return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"系统 IPv4 路由表", @"IPv4 Routing Table"), (unsigned long)_routes.count];
         default: return nil;
     }
 }
@@ -75,6 +90,12 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
             return MAX((NSInteger)_probes.count, 1) + 1;
         case AGToolsSectionDnsRoute:
             return 3;
+        case AGToolsSectionStaticRoutes:
+            return (NSInteger)_staticRoutes.count + 1;
+        case AGToolsSectionStaticArp:
+            return (NSInteger)_staticArp.count + 1;
+        case AGToolsSectionStaticDhcp:
+            return (NSInteger)_staticDhcp.count + 1;
         case AGToolsSectionNeighbors:
             return MAX((NSInteger)_neighbors.count, 1);
         case AGToolsSectionRoutes:
@@ -129,6 +150,56 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
+    }
+
+    if (indexPath.section == AGToolsSectionStaticRoutes) {
+        if (indexPath.row == (NSInteger)_staticRoutes.count) {
+            UITableViewCell *add = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            add.textLabel.text = AGL(@"+ 添加静态路由", @"+ Add Static Route");
+            add.textLabel.textColor = [UIColor systemBlueColor];
+            return add;
+        }
+        NSDictionary *r = _staticRoutes[indexPath.row];
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        c.textLabel.text = r[@"dst"] ?: @"";
+        c.detailTextLabel.text = [NSString stringWithFormat:@"via %@ · dev %@",
+                                  [r[@"gateway"] length] ? r[@"gateway"] : @"-",
+                                  [r[@"interface"] length] ? r[@"interface"] : @"-"];
+        c.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        return c;
+    }
+
+    if (indexPath.section == AGToolsSectionStaticArp) {
+        if (indexPath.row == (NSInteger)_staticArp.count) {
+            UITableViewCell *add = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            add.textLabel.text = AGL(@"+ 添加静态 ARP 绑定", @"+ Add Static ARP");
+            add.textLabel.textColor = [UIColor systemBlueColor];
+            return add;
+        }
+        NSDictionary *a = _staticArp[indexPath.row];
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        c.textLabel.text = a[@"ip"] ?: @"";
+        c.detailTextLabel.text = [NSString stringWithFormat:@"%@%@",
+                                  a[@"mac"] ?: @"",
+                                  [a[@"interface"] length] ? [NSString stringWithFormat:@" · %@", a[@"interface"]] : @""];
+        c.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        return c;
+    }
+
+    if (indexPath.section == AGToolsSectionStaticDhcp) {
+        if (indexPath.row == (NSInteger)_staticDhcp.count) {
+            UITableViewCell *add = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            add.textLabel.text = AGL(@"+ 添加静态 DHCP 绑定", @"+ Add Static DHCP Lease");
+            add.textLabel.textColor = [UIColor systemBlueColor];
+            return add;
+        }
+        NSDictionary *d = _staticDhcp[indexPath.row];
+        UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        NSString *name = [d[@"name"] length] ? [NSString stringWithFormat:@" (%@)", d[@"name"]] : @"";
+        c.textLabel.text = [NSString stringWithFormat:@"%@%@", d[@"ip"] ?: @"", name];
+        c.detailTextLabel.text = d[@"mac"] ?: @"";
+        c.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        return c;
     }
 
     if (indexPath.section == AGToolsSectionNeighbors) {
@@ -202,6 +273,45 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         return;
     }
 
+    if (indexPath.section == AGToolsSectionStaticRoutes) {
+        if (indexPath.row == (NSInteger)_staticRoutes.count) {
+            [self presentAddStaticRoutePrompt];
+        } else {
+            NSDictionary *r = _staticRoutes[indexPath.row];
+            [self confirmDeleteTitle:AGL(@"删除静态路由", @"Delete Static Route")
+                             message:r[@"dst"] ?: @""
+                              method:@"route.static.delete"
+                              params:@{ @"dst": r[@"dst"] ?: @"", @"gateway": r[@"gateway"] ?: @"", @"interface": r[@"interface"] ?: @"" }];
+        }
+        return;
+    }
+
+    if (indexPath.section == AGToolsSectionStaticArp) {
+        if (indexPath.row == (NSInteger)_staticArp.count) {
+            [self presentAddStaticArpPrompt];
+        } else {
+            NSDictionary *a = _staticArp[indexPath.row];
+            [self confirmDeleteTitle:AGL(@"删除静态 ARP", @"Delete Static ARP")
+                             message:[NSString stringWithFormat:@"%@ → %@", a[@"ip"] ?: @"", a[@"mac"] ?: @""]
+                              method:@"arp.static.delete"
+                              params:@{ @"ip": a[@"ip"] ?: @"" }];
+        }
+        return;
+    }
+
+    if (indexPath.section == AGToolsSectionStaticDhcp) {
+        if (indexPath.row == (NSInteger)_staticDhcp.count) {
+            [self presentAddStaticDhcpPrompt];
+        } else {
+            NSDictionary *d = _staticDhcp[indexPath.row];
+            [self confirmDeleteTitle:AGL(@"删除静态 DHCP 绑定", @"Delete Static DHCP Lease")
+                             message:[NSString stringWithFormat:@"%@ → %@", d[@"mac"] ?: @"", d[@"ip"] ?: @""]
+                              method:@"dhcp.static.delete"
+                              params:@{ @"mac": d[@"mac"] ?: @"" }];
+        }
+        return;
+    }
+
     if (indexPath.section == AGToolsSectionNeighbors && _neighbors.count > 0) {
         NSString *ip = _neighbors[indexPath.row][@"ip"];
         if (ip.length) [UIPasteboard generalPasteboard].string = ip;
@@ -239,6 +349,124 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
                                                                       preferredStyle:UIAlertControllerStyleAlert];
                 [res addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
                 [self presentViewController:res animated:YES completion:nil];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)confirmDeleteTitle:(NSString *)title message:(NSString *)msg method:(NSString *)method params:(NSDictionary *)params {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"删除", @"Delete") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(method, params, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"删除失败", @"Delete Failed"), errMsg);
+                [self reloadAll];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentAddStaticRoutePrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"添加持久化静态路由", @"Add Static Route")
+                                                                message:AGL(@"填写目标网段 (CIDR) 及下一跳网关或出口网卡", @"Destination CIDR and gateway or interface")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Dst CIDR (e.g. 10.8.0.0/16)";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Gateway IP (optional)";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Interface (e.g. en0 / utun11)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"添加", @"Add") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *dst = ac.textFields[0].text ?: @"";
+        NSString *gw = ac.textFields[1].text ?: @"";
+        NSString *iface = ac.textFields[2].text ?: @"";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"route.static.add", @{ @"dst": dst, @"gateway": gw, @"interface": iface }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"添加失败", @"Add Failed"), errMsg);
+                [self reloadAll];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentAddStaticArpPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"添加静态 ARP 绑定", @"Add Static ARP")
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"IPv4 (e.g. 172.20.10.5)";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"MAC (e.g. 4c:49:e3:d7:f1:8b)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Interface (optional, e.g. bridge100)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"添加", @"Add") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *ip = ac.textFields[0].text ?: @"";
+        NSString *mac = ac.textFields[1].text ?: @"";
+        NSString *iface = ac.textFields[2].text ?: @"";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"arp.static.add", @{ @"ip": ip, @"mac": mac, @"interface": iface }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"添加失败", @"Add Failed"), errMsg);
+                [self reloadAll];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentAddStaticDhcpPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"添加热点静态 DHCP 绑定", @"Add Static DHCP Lease")
+                                                                message:AGL(@"热点网段为 172.20.10.2–172.20.10.14", @"Hotspot pool: 172.20.10.2–172.20.10.14")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"MAC (e.g. 4c:49:e3:d7:f1:8b)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"IPv4 (e.g. 172.20.10.6)";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"设备名（可选）", @"Hostname (optional)");
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"添加", @"Add") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *mac = ac.textFields[0].text ?: @"";
+        NSString *ip = ac.textFields[1].text ?: @"";
+        NSString *name = ac.textFields[2].text ?: @"";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSDictionary *resp = AGRpcCall(@"dhcp.static.add", @{ @"mac": mac, @"ip": ip, @"name": name }, &err);
+            NSString *errMsg = AGExtractRpcError(resp, err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"添加失败", @"Add Failed"), errMsg);
+                [self reloadAll];
             });
         });
     }]];

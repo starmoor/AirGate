@@ -7,6 +7,7 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
+#import "AGNetConfigManager.h"
 #import "AGNetTools.h"
 #import "AGNetworkMonitor.h"
 #import "AGPaths.h"
@@ -248,6 +249,7 @@ static void AGRestartMisdIfIdle(void) {
     [self.hotspotController applyConfig:cfg];
     [self.failoverWatcher applyConfig:cfg];
     [self.gatewayTuning applyConfig:cfg error:nil];
+    [self.netConfig applyConfig:cfg];
     if (!enabled) {
         AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, and DNS snoop released");
     }
@@ -297,6 +299,7 @@ static void AGRestartMisdIfIdle(void) {
         [self.dnsSnooper clearLogs];
         [self.failoverWatcher resetState];
         [self.gatewayTuning restoreDefaults];
+        [self.netConfig restoreDefaults];
         [self.bridgeManager detachTrackedMembers];
         [self.pfEngine clearAll];
         if ([prevCfg[@"hotspot"][@"band"] isEqualToString:@"2.4ghz"]) {
@@ -789,6 +792,233 @@ static void AGRestartMisdIfIdle(void) {
             return [self errorResponse:reqId code:-32004 message:scanErr.localizedDescription ?: @"Wi-Fi scan failed"];
         }
         return [self okResponse:reqId result:scanRes];
+    }
+
+    // --- Stage 1: Persistent Static Routes, Static ARP, MAC Override, DHCP Client & Static Leases ---
+
+    if ([method isEqualToString:@"route.static.list"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSArray *routes = [cfg[@"network"][@"static_routes"] isKindOfClass:[NSArray class]] ? cfg[@"network"][@"static_routes"] : @[];
+        return [self okResponse:reqId result:@{ @"routes": routes, @"count": @(routes.count) }];
+    }
+
+    if ([method isEqualToString:@"route.static.add"]) {
+        NSString *dst = [params[@"dst"] isKindOfClass:[NSString class]] ? params[@"dst"] : @"";
+        NSString *gw = [params[@"gateway"] isKindOfClass:[NSString class]] ? params[@"gateway"] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSString *comment = [params[@"comment"] isKindOfClass:[NSString class]] ? params[@"comment"] : @"";
+        NSError *rErr = nil;
+        if (![self.netConfig addStaticRouteDst:dst gateway:gw interface:iface error:&rErr]) {
+            return [self errorResponse:reqId code:-32003 message:rErr.localizedDescription ?: @"Failed to add static route"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableArray *list = [([cur[@"network"][@"static_routes"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_routes"] : @[]) mutableCopy];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if ([item isKindOfClass:[NSDictionary class]] && ![item[@"dst"] isEqualToString:dst]) {
+                [filtered addObject:item];
+            }
+        }
+        NSDictionary *entry = @{ @"dst": dst, @"gateway": gw, @"interface": iface, @"comment": comment };
+        [filtered addObject:entry];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_routes": filtered } });
+        AGConfigSave(updated, nil);
+        return [self okResponse:reqId result:@{ @"route": entry, @"routes": filtered }];
+    }
+
+    if ([method isEqualToString:@"route.static.delete"]) {
+        NSString *dst = [params[@"dst"] isKindOfClass:[NSString class]] ? params[@"dst"] : @"";
+        NSString *gw = [params[@"gateway"] isKindOfClass:[NSString class]] ? params[@"gateway"] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSError *rErr = nil;
+        if (![self.netConfig deleteStaticRouteDst:dst gateway:gw interface:iface error:&rErr]) {
+            return [self errorResponse:reqId code:-32003 message:rErr.localizedDescription ?: @"Failed to delete static route"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *list = [cur[@"network"][@"static_routes"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_routes"] : @[];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if ([item isKindOfClass:[NSDictionary class]] && ![item[@"dst"] isEqualToString:dst]) {
+                [filtered addObject:item];
+            }
+        }
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_routes": filtered } });
+        AGConfigSave(updated, nil);
+        return [self okResponse:reqId result:@{ @"deleted": dst, @"routes": filtered }];
+    }
+
+    if ([method isEqualToString:@"arp.static.list"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSArray *entries = [cfg[@"network"][@"static_arp"] isKindOfClass:[NSArray class]] ? cfg[@"network"][@"static_arp"] : @[];
+        return [self okResponse:reqId result:@{ @"entries": entries, @"count": @(entries.count) }];
+    }
+
+    if ([method isEqualToString:@"arp.static.add"]) {
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? [params[@"mac"] lowercaseString] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSError *aErr = nil;
+        if (![self.netConfig addStaticArpIp:ip mac:mac interface:iface error:&aErr]) {
+            return [self errorResponse:reqId code:-32003 message:aErr.localizedDescription ?: @"Failed to add static ARP"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *list = [cur[@"network"][@"static_arp"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_arp"] : @[];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if ([item isKindOfClass:[NSDictionary class]] && ![item[@"ip"] isEqualToString:ip]) {
+                [filtered addObject:item];
+            }
+        }
+        NSDictionary *entry = @{ @"ip": ip, @"mac": mac, @"interface": iface };
+        [filtered addObject:entry];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_arp": filtered } });
+        AGConfigSave(updated, nil);
+        return [self okResponse:reqId result:@{ @"entry": entry, @"entries": filtered }];
+    }
+
+    if ([method isEqualToString:@"arp.static.delete"]) {
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        NSError *aErr = nil;
+        if (![self.netConfig deleteStaticArpIp:ip error:&aErr]) {
+            return [self errorResponse:reqId code:-32003 message:aErr.localizedDescription ?: @"Failed to delete static ARP"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *list = [cur[@"network"][@"static_arp"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_arp"] : @[];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if ([item isKindOfClass:[NSDictionary class]] && ![item[@"ip"] isEqualToString:ip]) {
+                [filtered addObject:item];
+            }
+        }
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_arp": filtered } });
+        AGConfigSave(updated, nil);
+        return [self okResponse:reqId result:@{ @"deleted": ip, @"entries": filtered }];
+    }
+
+    if ([method isEqualToString:@"interface.set_mac"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? params[@"mac"] : @"";
+        BOOL persist = params[@"persist"] ? [params[@"persist"] boolValue] : NO;
+        if ([mac.lowercaseString isEqualToString:@"random"]) {
+            mac = [AGNetConfigManager randomLocalMac];
+        }
+        NSError *mErr = nil;
+        if (![self.netConfig setMacAddress:mac onInterface:iface error:&mErr]) {
+            return [self errorResponse:reqId code:-32003 message:mErr.localizedDescription ?: @"Failed to set MAC address"];
+        }
+        if (persist) {
+            NSDictionary *cur = AGConfigLoad();
+            NSMutableDictionary *overrides = [([cur[@"network"][@"mac_overrides"] isKindOfClass:[NSDictionary class]] ? cur[@"network"][@"mac_overrides"] : @{}) mutableCopy];
+            overrides[iface] = [mac lowercaseString];
+            AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"mac_overrides": overrides } }), nil);
+        }
+        return [self okResponse:reqId result:@{
+            @"interface": iface,
+            @"mac": [mac lowercaseString],
+            @"original_mac": self.netConfig.originalMacs[iface] ?: @"",
+            @"persisted": @(persist)
+        }];
+    }
+
+    if ([method isEqualToString:@"interface.restore_mac"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSError *mErr = nil;
+        if (![self.netConfig restoreMacOnInterface:iface error:&mErr]) {
+            return [self errorResponse:reqId code:-32003 message:mErr.localizedDescription ?: @"Failed to restore MAC address"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *overrides = [([cur[@"network"][@"mac_overrides"] isKindOfClass:[NSDictionary class]] ? cur[@"network"][@"mac_overrides"] : @{}) mutableCopy];
+        [overrides removeObjectForKey:iface];
+        AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"mac_overrides": overrides } }), nil);
+        return [self okResponse:reqId result:@{ @"interface": iface, @"restored": @YES }];
+    }
+
+    if ([method isEqualToString:@"dhcp.client.info"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"en0";
+        return [self okResponse:reqId result:[self.netConfig dhcpClientInfoForInterface:iface]];
+    }
+
+    if ([method isEqualToString:@"dhcp.client.renew"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"en0";
+        NSError *dErr = nil;
+        if (![self.netConfig renewDhcpClientOnInterface:iface error:&dErr]) {
+            return [self errorResponse:reqId code:-32004 message:dErr.localizedDescription ?: @"DHCP renew failed"];
+        }
+        return [self okResponse:reqId result:[self.netConfig dhcpClientInfoForInterface:iface]];
+    }
+
+    if ([method isEqualToString:@"dhcp.client.set_static"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        NSString *netmask = [params[@"netmask"] isKindOfClass:[NSString class]] ? params[@"netmask"] : @"255.255.255.0";
+        NSString *router = [params[@"router"] isKindOfClass:[NSString class]] ? params[@"router"] : @"";
+        NSError *dErr = nil;
+        if (![self.netConfig setDhcpClientStaticOnInterface:iface ip:ip netmask:netmask router:router error:&dErr]) {
+            return [self errorResponse:reqId code:-32003 message:dErr.localizedDescription ?: @"Set static IP failed"];
+        }
+        return [self okResponse:reqId result:[self.netConfig dhcpClientInfoForInterface:iface]];
+    }
+
+    if ([method isEqualToString:@"dhcp.client.set_auto"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"";
+        NSError *dErr = nil;
+        if (![self.netConfig setDhcpClientAutoOnInterface:iface error:&dErr]) {
+            return [self errorResponse:reqId code:-32003 message:dErr.localizedDescription ?: @"Set DHCP auto failed"];
+        }
+        return [self okResponse:reqId result:[self.netConfig dhcpClientInfoForInterface:iface]];
+    }
+
+    if ([method isEqualToString:@"dhcp.static.list"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSArray *leases = [cfg[@"network"][@"static_dhcp_leases"] isKindOfClass:[NSArray class]] ? cfg[@"network"][@"static_dhcp_leases"] : @[];
+        return [self okResponse:reqId result:@{ @"leases": leases, @"count": @(leases.count) }];
+    }
+
+    if ([method isEqualToString:@"dhcp.static.add"]) {
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? [params[@"mac"] lowercaseString] : @"";
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        NSString *name = [params[@"name"] isKindOfClass:[NSString class]] ? params[@"name"] : @"";
+        if (mac.length == 0 || ip.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Required: mac and ip"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *list = [cur[@"network"][@"static_dhcp_leases"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_dhcp_leases"] : @[];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if ([item isKindOfClass:[NSDictionary class]]
+                && ![item[@"mac"] isEqualToString:mac]
+                && ![item[@"ip"] isEqualToString:ip]) {
+                [filtered addObject:item];
+            }
+        }
+        NSDictionary *entry = @{ @"mac": mac, @"ip": ip, @"name": name };
+        [filtered addObject:entry];
+        NSError *sErr = nil;
+        if (![self.netConfig syncStaticDhcpLeases:filtered error:&sErr]) {
+            return [self errorResponse:reqId code:-32004 message:sErr.localizedDescription ?: @"Failed to sync static DHCP leases"];
+        }
+        AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } }), nil);
+        return [self okResponse:reqId result:@{ @"lease": entry, @"leases": filtered }];
+    }
+
+    if ([method isEqualToString:@"dhcp.static.delete"]) {
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? [params[@"mac"] lowercaseString] : @"";
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        NSDictionary *cur = AGConfigLoad();
+        NSArray *list = [cur[@"network"][@"static_dhcp_leases"] isKindOfClass:[NSArray class]] ? cur[@"network"][@"static_dhcp_leases"] : @[];
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (NSDictionary *item in list) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            BOOL matchMac = mac.length > 0 && [item[@"mac"] isEqualToString:mac];
+            BOOL matchIp = ip.length > 0 && [item[@"ip"] isEqualToString:ip];
+            if (!matchMac && !matchIp) [filtered addObject:item];
+        }
+        NSError *sErr = nil;
+        if (![self.netConfig syncStaticDhcpLeases:filtered error:&sErr]) {
+            return [self errorResponse:reqId code:-32004 message:sErr.localizedDescription ?: @"Failed to sync static DHCP leases"];
+        }
+        AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } }), nil);
+        return [self okResponse:reqId result:@{ @"leases": filtered }];
     }
 
     if ([method isEqualToString:@"config.get"]) {
