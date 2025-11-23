@@ -7,12 +7,15 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
+#import "AGMdnsReflector.h"
 #import "AGNetConfigManager.h"
 #import "AGNetTools.h"
 #import "AGNetworkMonitor.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
+#import "AGPowerGuard.h"
 #import "AGTelemetry.h"
+#import "AGTlsSnooper.h"
 #import "AGWiFiRadio.h"
 #import <fcntl.h>
 #import <net/if.h>
@@ -242,6 +245,7 @@ static void AGRestartMisdIfIdle(void) {
         [self.capture stop];
         [self.capture stopAllStreams];
         [self.dnsSnooper stop];
+        [self.tlsSnooper stop];
         [self.bridgeManager detachTrackedMembers];
     }
     [self.telemetry applyConfig:cfg];
@@ -250,8 +254,10 @@ static void AGRestartMisdIfIdle(void) {
     [self.failoverWatcher applyConfig:cfg];
     [self.gatewayTuning applyConfig:cfg error:nil];
     [self.netConfig applyConfig:cfg];
+    [self.mdnsReflector applyConfig:cfg];
+    [self.powerGuard applyConfig:cfg];
     if (!enabled) {
-        AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, and DNS snoop released");
+        AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, mDNS reflector, and snoopers released");
     }
 }
 
@@ -297,6 +303,9 @@ static void AGRestartMisdIfIdle(void) {
         [self.capture stopAllStreams];
         [self.dnsSnooper stop];
         [self.dnsSnooper clearLogs];
+        [self.tlsSnooper stop];
+        [self.tlsSnooper clearLogs];
+        [self.mdnsReflector stop];
         [self.failoverWatcher resetState];
         [self.gatewayTuning restoreDefaults];
         [self.netConfig restoreDefaults];
@@ -1019,6 +1028,94 @@ static void AGRestartMisdIfIdle(void) {
         }
         AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } }), nil);
         return [self okResponse:reqId result:@{ @"leases": filtered }];
+    }
+
+    // --- Stage 2: TLS SNI Snooper, mDNS Reflector, Power Guard ---
+
+    if ([method isEqualToString:@"tls_snoop.status"]) {
+        return [self okResponse:reqId result:[self.tlsSnooper status]];
+    }
+
+    if ([method isEqualToString:@"tls_snoop.start"]) {
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : @"bridge100";
+        NSUInteger timeoutSec = [params[@"timeout_sec"] unsignedIntegerValue];
+        if (timeoutSec == 0) timeoutSec = 300;
+        NSError *sErr = nil;
+        if (![self.tlsSnooper startOnInterface:iface timeoutSec:timeoutSec error:&sErr]) {
+            return [self errorResponse:reqId code:-32003 message:sErr.localizedDescription ?: @"TLS snoop failed"];
+        }
+        NSDictionary *st = [self.tlsSnooper status];
+        [self publishEvent:@"tls_snoop.started" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"tls_snoop.stop"]) {
+        NSDictionary *st = [self.tlsSnooper stop];
+        [self publishEvent:@"tls_snoop.stopped" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"tls_snoop.logs"]) {
+        NSUInteger limit = [params[@"limit"] unsignedIntegerValue];
+        if (limit == 0) limit = 100;
+        return [self okResponse:reqId result:@{
+            @"status": [self.tlsSnooper status],
+            @"logs": [self.tlsSnooper recentLogs:limit]
+        }];
+    }
+
+    if ([method isEqualToString:@"tls_snoop.clear"]) {
+        [self.tlsSnooper clearLogs];
+        return [self okResponse:reqId result:[self.tlsSnooper status]];
+    }
+
+    if ([method isEqualToString:@"mdns.status"]) {
+        return [self okResponse:reqId result:[self.mdnsReflector status]];
+    }
+
+    if ([method isEqualToString:@"mdns.set"]) {
+        BOOL enabled = [params[@"enabled"] boolValue];
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"mdns_reflector_enabled": @(enabled) } });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self.mdnsReflector applyConfig:updated];
+        NSDictionary *st = [self.mdnsReflector status];
+        [self publishEvent:@"mdns.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"power.status"]) {
+        return [self okResponse:reqId result:[self.powerGuard status]];
+    }
+
+    if ([method isEqualToString:@"power.set"]) {
+        NSMutableDictionary *patch = [NSMutableDictionary dictionary];
+        if ([params[@"mode"] isKindOfClass:[NSString class]]) {
+            NSString *m = params[@"mode"];
+            patch[@"mode"] = [m isEqualToString:@"custom"] ? @"custom" : @"system";
+        }
+        if (params[@"low_battery_threshold"]) {
+            patch[@"low_battery_threshold"] = @([params[@"low_battery_threshold"] integerValue]);
+        }
+        if (params[@"pause_heavy_on_lpm"]) {
+            patch[@"pause_heavy_on_lpm"] = @([params[@"pause_heavy_on_lpm"] boolValue]);
+        }
+        if (params[@"disable_hotspot_on_lpm"]) {
+            patch[@"disable_hotspot_on_lpm"] = @([params[@"disable_hotspot_on_lpm"] boolValue]);
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"power": patch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self.powerGuard applyConfig:updated];
+        NSDictionary *st = [self.powerGuard status];
+        [self publishEvent:@"power.changed" data:st];
+        return [self okResponse:reqId result:st];
     }
 
     if ([method isEqualToString:@"config.get"]) {

@@ -16,6 +16,9 @@ static void AGPrintUsage(void) {
            "  dns        show | flush\n"
            "  dns-hijack set <server> [port] | clear\n"
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
+           "  tls-snoop  start [if] [sec] | stop | status | logs [limit] | clear\n"
+           "  mdns       on | off | status\n"
+           "  power      status | mode <system|custom> | threshold <pct> | pause-heavy <on|off> | disable-hotspot <on|off>\n"
            "  neigh      list [if]\n"
            "  ndp        list [if]\n"
            "  bridge     show | add <if> | del <if>\n"
@@ -422,6 +425,57 @@ int main(int argc, const char *argv[]) {
                 BOOL on = ([sub isEqualToString:@"on"] || [sub isEqualToString:@"1"] || [sub isEqualToString:@"true"]);
                 method = @"config.set";
                 params = @{ @"uplink": @{ @"failover_enabled": @(on) } };
+            }
+        } else if ([cmd isEqualToString:@"tls-snoop"] && args.count >= 2) {
+            if ([sub isEqualToString:@"start"]) {
+                method = @"tls_snoop.start";
+                params = @{
+                    @"interface": (args.count >= 3 ? args[2] : @"bridge100"),
+                    @"timeout_sec": (args.count >= 4 ? @(args[3].integerValue) : @300)
+                };
+            } else if ([sub isEqualToString:@"stop"]) {
+                method = @"tls_snoop.stop";
+            } else if ([sub isEqualToString:@"status"]) {
+                method = @"tls_snoop.status";
+            } else if ([sub isEqualToString:@"clear"]) {
+                method = @"tls_snoop.clear";
+            } else if ([sub isEqualToString:@"logs"]) {
+                method = @"tls_snoop.logs";
+                viewMode = @"tls_snoop.logs";
+                if (args.count >= 3) params = @{ @"limit": @(args[2].integerValue) };
+            }
+        } else if ([cmd isEqualToString:@"mdns"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"mdns.status";
+                viewMode = @"mdns.status";
+            } else {
+                BOOL on = ([sub isEqualToString:@"on"] || [sub isEqualToString:@"1"] || [sub isEqualToString:@"true"]);
+                method = @"mdns.set";
+                viewMode = @"mdns.status";
+                params = @{ @"enabled": @(on) };
+            }
+        } else if ([cmd isEqualToString:@"power"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"power.status";
+                viewMode = @"power.status";
+            } else if ([sub isEqualToString:@"mode"] && args.count >= 3) {
+                method = @"power.set";
+                viewMode = @"power.status";
+                params = @{ @"mode": args[2] };
+            } else if ([sub isEqualToString:@"threshold"] && args.count >= 3) {
+                method = @"power.set";
+                viewMode = @"power.status";
+                params = @{ @"low_battery_threshold": @(args[2].integerValue) };
+            } else if ([sub isEqualToString:@"pause-heavy"] && args.count >= 3) {
+                BOOL on = ([args[2] isEqualToString:@"on"] || [args[2] isEqualToString:@"1"] || [args[2] isEqualToString:@"true"]);
+                method = @"power.set";
+                viewMode = @"power.status";
+                params = @{ @"pause_heavy_on_lpm": @(on) };
+            } else if ([sub isEqualToString:@"disable-hotspot"] && args.count >= 3) {
+                BOOL on = ([args[2] isEqualToString:@"on"] || [args[2] isEqualToString:@"1"] || [args[2] isEqualToString:@"true"]);
+                method = @"power.set";
+                viewMode = @"power.status";
+                params = @{ @"disable_hotspot_on_lpm": @(on) };
             }
         } else if ([cmd isEqualToString:@"neigh"] || [cmd isEqualToString:@"arp"]) {
             if ([sub isEqualToString:@"static"]) {
@@ -991,6 +1045,49 @@ int main(int argc, const char *argv[]) {
                            ssid.UTF8String);
                 }
             }
+        } else if ([viewMode isEqualToString:@"tls_snoop.logs"]) {
+            NSArray *logs = res[@"logs"];
+            if (logs.count == 0) {
+                printf("No TLS SNI handshakes captured\n");
+            } else {
+                printf("%-15s %-22s %-8s %s\n", "CLIENT", "DEST", "TLS", "SNI");
+                for (NSDictionary *item in logs) {
+                    NSString *dest = [NSString stringWithFormat:@"%@:%@", item[@"dst_ip"] ?: @"", item[@"dst_port"] ?: @443];
+                    printf("%-15s %-22s %-8s %s\n",
+                           [item[@"client_ip"] UTF8String] ?: "-",
+                           dest.UTF8String,
+                           [item[@"tls_version"] UTF8String] ?: "TLS",
+                           [item[@"sni"] UTF8String] ?: "-");
+                }
+            }
+        } else if ([viewMode isEqualToString:@"mdns.status"]) {
+            printf("enabled:          %s\n", [res[@"enabled"] boolValue] ? "true" : "false");
+            printf("active:           %s%s\n",
+                   [res[@"active"] boolValue] ? "true" : "false",
+                   [res[@"paused"] boolValue] ? " (paused by power guard)" : "");
+            printf("bridge:           %s <-> %s\n",
+                   [res[@"lan_interface"] length] ? [res[@"lan_interface"] UTF8String] : "-",
+                   [res[@"wan_interface"] length] ? [res[@"wan_interface"] UTF8String] : "-");
+            printf("reflected:        lan->wan=%llu  wan->lan=%llu  dropped_loops=%llu\n",
+                   [res[@"lan_to_wan_packets"] unsignedLongLongValue],
+                   [res[@"wan_to_lan_packets"] unsignedLongLongValue],
+                   [res[@"dropped_loops"] unsignedLongLongValue]);
+        } else if ([viewMode isEqualToString:@"power.status"]) {
+            NSString *mode = res[@"mode"] ?: @"system";
+            NSInteger pct = [res[@"battery_percent"] integerValue];
+            NSInteger thr = [res[@"low_battery_threshold"] integerValue];
+            printf("mode:             %s\n", [mode isEqualToString:@"custom"] ? "custom" : "follow-system");
+            printf("battery:          %s%s\n",
+                   pct >= 0 ? [[NSString stringWithFormat:@"%ld%%", (long)pct] UTF8String] : "unknown",
+                   [res[@"charging"] boolValue] ? " (charging)" : "");
+            printf("low_power_mode:   %s\n", [res[@"low_power_mode"] boolValue] ? "on" : "off");
+            printf("threshold:        %s\n", thr > 0 ? [[NSString stringWithFormat:@"%ld%%", (long)thr] UTF8String] : "follow-system");
+            printf("pause_heavy:      %s\n", [res[@"pause_heavy_on_lpm"] boolValue] ? "true" : "false");
+            printf("disable_hotspot:  %s\n", [res[@"disable_hotspot_on_lpm"] boolValue] ? "true" : "false");
+            printf("guard_triggered:  %s%s%s\n",
+                   [res[@"triggered"] boolValue] ? "yes" : "no",
+                   [res[@"trigger_reason"] length] ? " (" : "",
+                   [res[@"trigger_reason"] length] ? [[NSString stringWithFormat:@"%@)", res[@"trigger_reason"]] UTF8String] : "");
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
             printf("password:         %s (%ld chars)\n",
                    [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",

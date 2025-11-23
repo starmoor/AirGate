@@ -203,7 +203,7 @@ Keep the Unix socket open after subscribing. `airgated` pushes NDJSON JSON-RPC n
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"type":"config.changed","ts":1764499200,"data":{"resolved_uplink":"en0"}}}
 ```
-Event types: `config.changed`, `hotspot.changed`, `clients.renamed`, `clients.block`, `clients.unblock`, `redirect.changed`, `dns_override.changed`, `forward.changed`, `capture.started`, `capture.stopped`, `dns_snoop.started`, `dns_snoop.stopped`, `dns_snoop.query`, `failover.triggered`, `system.reset`.
+Event types: `config.changed`, `hotspot.changed`, `clients.renamed`, `clients.block`, `clients.unblock`, `redirect.changed`, `dns_override.changed`, `forward.changed`, `capture.started`, `capture.stopped`, `dns_snoop.started`, `dns_snoop.stopped`, `dns_snoop.query`, `tls_snoop.started`, `tls_snoop.stopped`, `tls_snoop.hello`, `mdns.changed`, `power.changed`, `power.guard_triggered`, `power.guard_cleared`, `failover.triggered`, `system.reset`.
 - **Params**: `{ "ip": "172.20.10.4" }`
 - **Result**: `{ "blocked_ips": ["172.20.10.4"] }`
 
@@ -258,6 +258,19 @@ Inspect and control IPv4 DHCP client configuration via `SystemConfiguration` (wi
 
 ### `dhcp.static.list` / `dhcp.static.add` / `dhcp.static.delete`
 Manage hotspot static DHCP IP reservations (`bootpd` `/var/db/dhcpd_leases` + `SIGHUP`, persisted under `network.static_dhcp_leases`):
+
+### `tls_snoop.start` / `tls_snoop.stop` / `tls_snoop.status` / `tls_snoop.logs` / `tls_snoop.clear`
+Opt-in BPF TLS ClientHello SNI snooper (IPv4/IPv6, Ethernet/utun) with 200-entry ring buffer and auto-timeout (default 300s, max 1800s). Complements `dns_snoop` when clients use DoH/DoT.
+- `tls_snoop.start`: `{ "interface": "bridge100", "timeout_sec": 300 }`
+- `tls_snoop.logs`: `{ "limit": 100 }` -> `{ "status": {...}, "logs": [{ "ts", "client_ip", "dst_ip", "dst_port", "sni", "tls_version" }] }`
+
+### `mdns.status` / `mdns.set`
+Opt-in UDP `224.0.0.251:5353` mDNS/Bonjour reflector between `bridge100` and multicast-capable uplink (`en0` / USB Ethernet) with 500ms payload-hash loop dedup.
+- `mdns.set`: `{ "enabled": true | false }` (persisted under `network.mdns_reflector_enabled`)
+
+### `power.status` / `power.set`
+Event-driven battery & iOS Low Power Mode guard (`com.apple.system.lowpowermode` + `IOKit` power sources). Defaults to `mode: "system"` (Follow System, zero interference).
+- `power.set`: `{ "mode": "system" | "custom", "low_battery_threshold": 0 | 10..50, "pause_heavy_on_lpm": true, "disable_hotspot_on_lpm": false }`
 - `dhcp.static.add`: `{ "mac": "4c:49:e3:d7:f1:8b", "ip": "172.20.10.5", "name": "MI6" }`
 - `dhcp.static.delete`: `{ "mac": "4c:49:e3:d7:f1:8b" }` or `{ "ip": "172.20.10.5" }`
 

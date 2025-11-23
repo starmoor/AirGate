@@ -61,7 +61,14 @@ NSDictionary *AGConfigDefault(void) {
             @"static_routes": @[],
             @"static_arp": @[],
             @"static_dhcp_leases": @[],
-            @"mac_overrides": @{}
+            @"mac_overrides": @{},
+            @"mdns_reflector_enabled": @NO
+        },
+        @"power": @{
+            @"mode": @"system",
+            @"low_battery_threshold": @0,
+            @"pause_heavy_on_lpm": @YES,
+            @"disable_hotspot_on_lpm": @NO
         },
         @"capture": @{
             @"enabled": @NO

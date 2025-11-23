@@ -8,11 +8,14 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGLog.h"
+#import "AGMdnsReflector.h"
 #import "AGNetConfigManager.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
+#import "AGPowerGuard.h"
 #import "AGRpcServer.h"
 #import "AGTelemetry.h"
+#import "AGTlsSnooper.h"
 #import "AGWiFiRadio.h"
 
 static AGRpcServer *gServer = nil;
@@ -43,6 +46,12 @@ int main(int argc, const char *argv[]) {
         [failoverWatcher applyConfig:cfg];
 
         AGDnsSnooper *dnsSnooper = [[AGDnsSnooper alloc] init];
+        AGTlsSnooper *tlsSnooper = [[AGTlsSnooper alloc] init];
+
+        AGMdnsReflector *mdnsReflector = [[AGMdnsReflector alloc] init];
+        [mdnsReflector applyConfig:cfg];
+
+        AGPowerGuard *powerGuard = [[AGPowerGuard alloc] init];
 
         AGGatewayTuning *gatewayTuning = [[AGGatewayTuning alloc] init];
         [gatewayTuning applyConfig:cfg error:nil];
@@ -59,6 +68,9 @@ int main(int argc, const char *argv[]) {
         gServer.hotspotController = hotspotController;
         gServer.failoverWatcher = failoverWatcher;
         gServer.dnsSnooper = dnsSnooper;
+        gServer.tlsSnooper = tlsSnooper;
+        gServer.mdnsReflector = mdnsReflector;
+        gServer.powerGuard = powerGuard;
         gServer.gatewayTuning = gatewayTuning;
         gServer.bridgeManager = bridgeManager;
         gServer.wifiRadio = wifiRadio;
@@ -74,6 +86,33 @@ int main(int argc, const char *argv[]) {
         dnsSnooper.onQuery = ^(NSDictionary *entry) {
             [weakServer publishEvent:@"dns_snoop.query" data:entry];
         };
+        tlsSnooper.onHello = ^(NSDictionary *entry) {
+            [weakServer publishEvent:@"tls_snoop.hello" data:entry];
+        };
+        powerGuard.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        powerGuard.onTrigger = ^NSArray<NSString *> *(BOOL pauseHeavy, BOOL disableHotspot, NSString *reason) {
+            NSMutableArray<NSString *> *paused = [NSMutableArray array];
+            if (pauseHeavy) {
+                if (capture.active) { [capture stop]; [capture stopAllStreams]; [paused addObject:@"capture"]; }
+                if (dnsSnooper.active) { [dnsSnooper stop]; [paused addObject:@"dns_snoop"]; }
+                if (tlsSnooper.active) { [tlsSnooper stop]; [paused addObject:@"tls_snoop"]; }
+                if (telemetry.running) { [telemetry stop]; [paused addObject:@"telemetry"]; }
+                if (mdnsReflector.active) { [mdnsReflector pause]; [paused addObject:@"mdns_reflector"]; }
+            }
+            if (disableHotspot && [hotspotController hotspotServiceEnabled]) {
+                [hotspotController disableHotspot:nil];
+                [paused addObject:@"hotspot"];
+            }
+            return [paused copy];
+        };
+        powerGuard.onClear = ^{
+            NSDictionary *curCfg = AGConfigLoad();
+            [telemetry applyConfig:curCfg];
+            [mdnsReflector applyConfig:curCfg];
+        };
+        [powerGuard applyConfig:cfg];
 
         signal(SIGPIPE, SIG_IGN);
 
@@ -88,6 +127,9 @@ int main(int argc, const char *argv[]) {
         dispatch_source_t termSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
+            [powerGuard stop];
+            [mdnsReflector stop];
+            [tlsSnooper stop];
             [dnsSnooper stop];
             [failoverWatcher stop];
             [capture stop];

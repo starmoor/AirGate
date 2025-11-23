@@ -1,0 +1,363 @@
+#import "AGMdnsReflector.h"
+#import "AGConfig.h"
+#import "AGLog.h"
+#import <arpa/inet.h>
+#import <net/if.h>
+#import <net/if_dl.h>
+#import <netinet/in.h>
+#import <sys/socket.h>
+#import <sys/time.h>
+#import <unistd.h>
+
+static NSString *const kAGMdnsGroup = @"224.0.0.251";
+static const uint16_t kAGMdnsPort = 5353;
+static const NSUInteger kAGDedupSlots = 64;
+
+typedef struct {
+    uint64_t hash;
+    uint64_t tsMs;
+} AGMdnsDedupSlot;
+
+static uint64_t AGNowMs(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+}
+
+static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+@implementation AGMdnsReflector {
+    dispatch_queue_t _queue;
+    dispatch_source_t _readSource;
+    dispatch_source_t _healthTimer;
+    int _sockFd;
+    BOOL _enabled;
+    BOOL _paused;
+    NSDictionary *_lastConfig;
+
+    NSString *_lanIf;
+    NSString *_wanIf;
+    unsigned int _lanIndex;
+    unsigned int _wanIndex;
+    struct in_addr _lanAddr;
+    struct in_addr _wanAddr;
+
+    uint64_t _lanToWan;
+    uint64_t _wanToLan;
+    uint64_t _droppedLoops;
+
+    AGMdnsDedupSlot _dedup[kAGDedupSlots];
+    NSUInteger _dedupCursor;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _queue = dispatch_queue_create("com.starmoor.airgate.mdns", DISPATCH_QUEUE_SERIAL);
+        _sockFd = -1;
+    }
+    return self;
+}
+
+- (BOOL)enabled {
+    return _enabled;
+}
+
+- (BOOL)active {
+    return _sockFd >= 0 && _lanIndex > 0 && _wanIndex > 0;
+}
+
+- (NSDictionary *)status {
+    __block NSDictionary *st = nil;
+    dispatch_sync(_queue, ^{
+        st = @{
+            @"enabled": @(self->_enabled),
+            @"paused": @(self->_paused),
+            @"active": @(self->_sockFd >= 0 && self->_lanIndex > 0 && self->_wanIndex > 0),
+            @"lan_interface": self->_lanIf ?: @"",
+            @"wan_interface": self->_wanIf ?: @"",
+            @"lan_to_wan_packets": @(self->_lanToWan),
+            @"wan_to_lan_packets": @(self->_wanToLan),
+            @"dropped_loops": @(self->_droppedLoops)
+        };
+    });
+    return st;
+}
+
+- (void)applyConfig:(NSDictionary *)config {
+    dispatch_async(_queue, ^{
+        self->_lastConfig = [config copy];
+        self->_paused = NO;
+        BOOL globalOn = [config[@"enabled"] boolValue];
+        BOOL mdnsOn = [config[@"network"][@"mdns_reflector_enabled"] boolValue];
+        self->_enabled = (globalOn && mdnsOn);
+        if (!self->_enabled) {
+            [self stopLocked];
+            return;
+        }
+        [self reconcileLocked];
+        [self ensureHealthTimerLocked];
+    });
+}
+
+- (void)pause {
+    dispatch_async(_queue, ^{
+        self->_paused = YES;
+        [self stopLocked];
+    });
+}
+
+- (void)stop {
+    dispatch_sync(_queue, ^{
+        self->_enabled = NO;
+        self->_paused = NO;
+        [self stopLocked];
+    });
+}
+
+- (void)ensureHealthTimerLocked {
+    if (_healthTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _healthTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+    dispatch_source_set_timer(_healthTimer,
+                              dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC),
+                              15 * NSEC_PER_SEC,
+                              2 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(_healthTimer, ^{
+        [weakSelf reconcileLocked];
+    });
+    dispatch_resume(_healthTimer);
+}
+
+- (void)stopLocked {
+    if (_healthTimer) {
+        dispatch_source_cancel(_healthTimer);
+        _healthTimer = nil;
+    }
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+    }
+    if (_sockFd >= 0) {
+        close(_sockFd);
+        _sockFd = -1;
+    }
+    _lanIf = nil;
+    _wanIf = nil;
+    _lanIndex = 0;
+    _wanIndex = 0;
+    memset(&_lanAddr, 0, sizeof(_lanAddr));
+    memset(&_wanAddr, 0, sizeof(_wanAddr));
+}
+
+- (void)reconcileLocked {
+    if (!_enabled || _paused) return;
+
+    NSArray<NSDictionary *> *ifaces = AGListInterfaces();
+    NSString *resolvedWan = AGResolveUplinkInterface(_lastConfig ?: AGConfigLoad());
+
+    // Find active LAN (bridge100) and multicast-capable WAN (en0 or USB en*)
+    NSString *lanIf = nil, *wanIf = nil;
+    struct in_addr lanAddr = {0}, wanAddr = {0};
+
+    for (NSDictionary *info in ifaces) {
+        NSString *name = info[@"name"];
+        NSString *v4 = info[@"ipv4"];
+        if (![info[@"up"] boolValue] || ![info[@"running"] boolValue] || v4.length == 0) continue;
+
+        if ([name isEqualToString:@"bridge100"]) {
+            if (inet_pton(AF_INET, v4.UTF8String, &lanAddr) == 1) {
+                lanIf = name;
+            }
+        }
+    }
+
+    // Prefer resolved uplink if it's Ethernet/Wi-Fi (multicast capable), else fall back to en0
+    NSArray<NSString *> *wanCandidates = resolvedWan.length > 0 ? @[resolvedWan, @"en0"] : @[@"en0"];
+    for (NSString *cand in wanCandidates) {
+        if ([cand isEqualToString:@"bridge100"] || [cand hasPrefix:@"pdp_ip"] || [cand hasPrefix:@"utun"] || [cand hasPrefix:@"ipsec"]) {
+            continue;
+        }
+        for (NSDictionary *info in ifaces) {
+            if (![info[@"name"] isEqualToString:cand]) continue;
+            if (![info[@"up"] boolValue] || ![info[@"running"] boolValue]) continue;
+            NSString *v4 = info[@"ipv4"];
+            if (v4.length == 0 || [v4 hasPrefix:@"169.254."] || [v4 hasPrefix:@"127."]) continue;
+            if (inet_pton(AF_INET, v4.UTF8String, &wanAddr) == 1) {
+                wanIf = cand;
+                break;
+            }
+        }
+        if (wanIf) break;
+    }
+
+    if (!lanIf || !wanIf) {
+        // One side is not ready yet; tear down socket if open, wait for health timer.
+        if (_readSource) {
+            dispatch_source_cancel(_readSource);
+            _readSource = nil;
+        }
+        if (_sockFd >= 0) {
+            close(_sockFd);
+            _sockFd = -1;
+        }
+        _lanIf = lanIf;
+        _wanIf = wanIf;
+        _lanIndex = lanIf ? if_nametoindex(lanIf.UTF8String) : 0;
+        _wanIndex = wanIf ? if_nametoindex(wanIf.UTF8String) : 0;
+        return;
+    }
+
+    unsigned int lanIdx = if_nametoindex(lanIf.UTF8String);
+    unsigned int wanIdx = if_nametoindex(wanIf.UTF8String);
+    if (_sockFd >= 0
+        && lanIdx == _lanIndex && wanIdx == _wanIndex
+        && lanAddr.s_addr == _lanAddr.s_addr && wanAddr.s_addr == _wanAddr.s_addr) {
+        return; // Unchanged
+    }
+
+    // Rebuild socket with fresh multicast memberships
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+    }
+    if (_sockFd >= 0) {
+        close(_sockFd);
+        _sockFd = -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        AGLog(@"mDNS reflector socket() failed: %s", strerror(errno));
+        return;
+    }
+
+    int one = 1;
+    int zero = 0;
+    unsigned char ttl = 255;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IP, IP_RECVIF, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &zero, sizeof(zero));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+
+    struct sockaddr_in bindAddr;
+    memset(&bindAddr, 0, sizeof(bindAddr));
+    bindAddr.sin_family = AF_INET;
+    bindAddr.sin_port = htons(kAGMdnsPort);
+    bindAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&bindAddr, sizeof(bindAddr)) < 0) {
+        AGLog(@"mDNS reflector bind(:5353) failed: %s", strerror(errno));
+        close(fd);
+        return;
+    }
+
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    inet_pton(AF_INET, kAGMdnsGroup.UTF8String, &mreq.imr_multiaddr);
+
+    mreq.imr_interface = lanAddr;
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+        AGLog(@"mDNS reflector join %@ failed: %s", lanIf, strerror(errno));
+    }
+    mreq.imr_interface = wanAddr;
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+        AGLog(@"mDNS reflector join %@ failed: %s", wanIf, strerror(errno));
+    }
+
+    _sockFd = fd;
+    _lanIf = [lanIf copy];
+    _wanIf = [wanIf copy];
+    _lanIndex = lanIdx;
+    _wanIndex = wanIdx;
+    _lanAddr = lanAddr;
+    _wanAddr = wanAddr;
+
+    __weak typeof(self) weakSelf = self;
+    _readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _queue);
+    dispatch_source_set_event_handler(_readSource, ^{
+        [weakSelf handlePacketLocked];
+    });
+    dispatch_resume(_readSource);
+
+    AGLog(@"mDNS reflector active: %@ <-> %@", lanIf, wanIf);
+}
+
+- (BOOL)isRecentDuplicate:(uint64_t)hash nowMs:(uint64_t)nowMs {
+    for (NSUInteger i = 0; i < kAGDedupSlots; i++) {
+        if (_dedup[i].hash == hash && nowMs >= _dedup[i].tsMs && (nowMs - _dedup[i].tsMs) < 500) {
+            return YES;
+        }
+    }
+    _dedup[_dedupCursor].hash = hash;
+    _dedup[_dedupCursor].tsMs = nowMs;
+    _dedupCursor = (_dedupCursor + 1) % kAGDedupSlots;
+    return NO;
+}
+
+- (void)handlePacketLocked {
+    if (_sockFd < 0) return;
+
+    uint8_t buf[9000];
+    uint8_t cbuf[256];
+    struct sockaddr_in srcAddr;
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &srcAddr;
+    msg.msg_namelen = sizeof(srcAddr);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(_sockFd, &msg, MSG_DONTWAIT);
+    if (n <= 12) return; // Too short for a valid DNS/mDNS header
+
+    // Ignore packets originating from our own local interface IPs
+    if (srcAddr.sin_addr.s_addr == _lanAddr.s_addr || srcAddr.sin_addr.s_addr == _wanAddr.s_addr) {
+        return;
+    }
+
+    unsigned int inIfIdx = 0;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVIF) {
+            struct sockaddr_dl *sdl = (struct sockaddr_dl *)CMSG_DATA(cm);
+            inIfIdx = sdl->sdl_index;
+            break;
+        }
+    }
+
+    if (inIfIdx != _lanIndex && inIfIdx != _wanIndex) return;
+
+    uint64_t h = AGFnv1a64(buf, (size_t)n);
+    if ([self isRecentDuplicate:h nowMs:AGNowMs()]) {
+        _droppedLoops++;
+        return;
+    }
+
+    struct in_addr outAddr = (inIfIdx == _lanIndex) ? _wanAddr : _lanAddr;
+    if (setsockopt(_sockFd, IPPROTO_IP, IP_MULTICAST_IF, &outAddr, sizeof(outAddr)) < 0) {
+        return;
+    }
+
+    struct sockaddr_in dstAddr;
+    memset(&dstAddr, 0, sizeof(dstAddr));
+    dstAddr.sin_family = AF_INET;
+    dstAddr.sin_port = htons(kAGMdnsPort);
+    inet_pton(AF_INET, kAGMdnsGroup.UTF8String, &dstAddr.sin_addr);
+
+    if (sendto(_sockFd, buf, (size_t)n, MSG_DONTWAIT, (struct sockaddr *)&dstAddr, sizeof(dstAddr)) > 0) {
+        if (inIfIdx == _lanIndex) _lanToWan++;
+        else _wanToLan++;
+    }
+}
+
+@end

@@ -8,6 +8,9 @@
 @class AGHotspotController;
 @class AGFailoverWatcher;
 @class AGDnsSnooper;
+@class AGTlsSnooper;
+@class AGMdnsReflector;
+@class AGPowerGuard;
 @class AGGatewayTuning;
 @class AGBridgeManager;
 @class AGWiFiRadio;
@@ -21,6 +24,9 @@
 @property (nonatomic, strong) AGHotspotController *hotspotController;
 @property (nonatomic, strong) AGFailoverWatcher *failoverWatcher;
 @property (nonatomic, strong) AGDnsSnooper *dnsSnooper;
+@property (nonatomic, strong) AGTlsSnooper *tlsSnooper;
+@property (nonatomic, strong) AGMdnsReflector *mdnsReflector;
+@property (nonatomic, strong) AGPowerGuard *powerGuard;
 @property (nonatomic, strong) AGGatewayTuning *gatewayTuning;
 @property (nonatomic, strong) AGBridgeManager *bridgeManager;
 @property (nonatomic, strong) AGWiFiRadio *wifiRadio;

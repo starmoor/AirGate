@@ -26,6 +26,9 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap file capture and zero-disk live pcap streaming (`capture.stream`) | Daemon |
 | `src/daemon/AGFailoverWatcher.h,.m` | Opt-in uplink health watcher with debounced fallback to backup interface | Daemon |
 | `src/daemon/AGDnsSnooper.h,.m` | Opt-in lightweight BPF UDP/53 DNS query snooper (200-entry ring buffer, auto-timeout) | Daemon |
+| `src/daemon/AGTlsSnooper.h,.m` | Opt-in BPF TLS ClientHello SNI snooper (IPv4/IPv6, Ethernet/utun, 200-entry ring buffer, auto-timeout) | Daemon |
+| `src/daemon/AGMdnsReflector.h,.m` | Opt-in UDP `224.0.0.251:5353` mDNS/Bonjour reflector between `bridge100` and multicast-capable uplink (`en0`/USB) with loop prevention | Daemon |
+| `src/daemon/AGPowerGuard.h,.m` | Event-driven battery & iOS Low Power Mode guard (`IOKit` + Darwin notify); defaults to `system` (follow system) | Daemon |
 | `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
 | `src/daemon/AGBridgeManager.h,.m` | `bridge100` L2 MAC learning table, IPv6 NDP neighbors, and USB L2 bridge member attach/detach | Daemon |
 | `src/daemon/AGWiFiRadio.h,.m` | On-demand `CoreWiFi` RF telemetry (RSSI/Noise/SNR/CCA/per-antenna/PHY/MCS/MIMO/AWDL) & nearby AP/channel scan | Daemon |

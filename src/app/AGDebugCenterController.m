@@ -96,11 +96,109 @@
 
 @end
 
+#pragma mark - Live TLS SNI Log Viewer
+
+@interface AGTlsSnoopLogController : UITableViewController
+@end
+
+@implementation AGTlsSnoopLogController {
+    NSArray<NSDictionary *> *_logs;
+    NSDictionary *_status;
+    NSTimer *_timer;
+}
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = AGL(@"实时 TLS SNI 日志", @"Live TLS SNI");
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                                                           target:self
+                                                                                           action:@selector(refreshData)];
+    [self refreshData];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(refreshData) userInfo:nil repeats:YES];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_timer invalidate];
+    _timer = nil;
+}
+
+- (void)refreshData {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *res = AGRpcCall(@"tls_snoop.logs", @{ @"limit": @150 }, nil)[@"result"];
+        NSArray *raw = [res[@"logs"] isKindOfClass:[NSArray class]] ? res[@"logs"] : @[];
+        NSArray *rev = [[raw reverseObjectEnumerator] allObjects];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_status = res[@"status"] ?: @{};
+            self->_logs = rev;
+            [self.tableView reloadData];
+        });
+    });
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    BOOL on = [_status[@"active"] boolValue];
+    return [NSString stringWithFormat:@"%@ · %lu %@",
+            on ? AGL(@"嗅探中", @"Active") : AGL(@"已停止", @"Stopped"),
+            (unsigned long)_logs.count,
+            AGL(@"条握手", @"handshakes")];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return MAX((NSInteger)_logs.count, 1);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (_logs.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = AGL(@"暂无 TLS 握手记录", @"No TLS ClientHello captured yet");
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    NSDictionary *item = _logs[indexPath.row];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    cell.textLabel.text = item[@"sni"] ?: @"";
+    cell.textLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+    NSDate *dt = [NSDate dateWithTimeIntervalSince1970:[item[@"ts"] doubleValue]];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss";
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@ → :%@",
+                                 [df stringFromDate:dt],
+                                 item[@"tls_version"] ?: @"TLS",
+                                 item[@"client_ip"] ?: @"",
+                                 item[@"dst_port"] ?: @443];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (_logs.count == 0) return;
+    NSString *sni = _logs[indexPath.row][@"sni"];
+    if (sni.length) {
+        [UIPasteboard generalPasteboard].string = sni;
+    }
+}
+
+@end
+
 #pragma mark - Debug Center Controller
 
 typedef NS_ENUM(NSInteger, AGDbgSection) {
     AGDbgSectionRouting = 0,
     AGDbgSectionDnsSnoop,
+    AGDbgSectionTlsSnoop,
     AGDbgSectionCapture,
     AGDbgSectionFiles,
     AGDbgSectionCount
@@ -111,6 +209,7 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
     NSDictionary *_status;
     NSDictionary *_capture;
     NSDictionary *_dnsSnoop;
+    NSDictionary *_tlsSnoop;
     NSArray<NSDictionary *> *_files;
     NSTimer *_timer;
 }
@@ -145,12 +244,14 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         NSDictionary *st = AGRpcCall(@"gateway.status", @{}, nil)[@"result"];
         NSDictionary *cap = AGRpcCall(@"capture.status", @{}, nil)[@"result"];
         NSDictionary *snoop = AGRpcCall(@"dns_snoop.status", @{}, nil)[@"result"];
+        NSDictionary *tls = AGRpcCall(@"tls_snoop.status", @{}, nil)[@"result"];
         NSArray *files = AGRpcCall(@"capture.files", @{}, nil)[@"result"][@"files"];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_config = cfg ?: @{};
             self->_status = st ?: @{};
             self->_capture = cap ?: @{};
             self->_dnsSnoop = snoop ?: @{};
+            self->_tlsSnoop = tls ?: @{};
             self->_files = files ?: @[];
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
@@ -164,6 +265,7 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
     switch (section) {
         case AGDbgSectionRouting:  return AGL(@"透明转发与接管 (PF)", @"Transparent Forwarding (PF)");
         case AGDbgSectionDnsSnoop: return AGL(@"实时 DNS 查询监听", @"Live DNS Snooping");
+        case AGDbgSectionTlsSnoop: return AGL(@"实时 TLS SNI 嗅探", @"Live TLS SNI Snooping");
         case AGDbgSectionCapture:  return AGL(@"内核 BPF 抓包", @"BPF Packet Capture");
         case AGDbgSectionFiles:    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"抓包文件", @"Capture Files"), (unsigned long)_files.count];
         default: return nil;
@@ -174,6 +276,10 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
     if (section == AGDbgSectionRouting) {
         return AGL(@"全部通过 XNU PF 内核引擎零拷贝转发，关闭时不占用任何资源。",
                    @"All rules run in XNU PF kernel data plane with zero overhead when off.");
+    }
+    if (section == AGDbgSectionTlsSnoop) {
+        return AGL(@"直接从 TLS ClientHello 握手包提取域名，即便客户端启用了 DoH/DoT 仍可观测。",
+                   @"Extracts SNI directly from TLS ClientHello even when clients use DoH/DoT.");
     }
     if (section == AGDbgSectionFiles && _files.count > 0) {
         return AGL(@"点击文件可通过 AirDrop 或系统分享导出到电脑用 Wireshark 分析，左滑可删除。",
@@ -186,6 +292,7 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
     switch (section) {
         case AGDbgSectionRouting:  return 3;
         case AGDbgSectionDnsSnoop: return 2;
+        case AGDbgSectionTlsSnoop: return 2;
         case AGDbgSectionCapture:  return 2;
         case AGDbgSectionFiles:    return MAX((NSInteger)_files.count, 1);
         default: return 0;
@@ -240,6 +347,23 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
         } else {
             cell.textLabel.text = AGL(@"查看实时域名流", @"View Live Query Stream");
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%@", _dnsSnoop[@"buffered"] ?: @0];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
+
+    if (indexPath.section == AGDbgSectionTlsSnoop) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        BOOL on = [_tlsSnoop[@"active"] boolValue];
+        if (indexPath.row == 0) {
+            cell.textLabel.text = on ? AGL(@"停止 TLS SNI 嗅探", @"Stop TLS SNI Snooping") : AGL(@"开启 TLS SNI 嗅探 (bridge100)", @"Start TLS SNI Snooping (bridge100)");
+            cell.textLabel.textColor = on ? [UIColor systemRedColor] : [UIColor systemBlueColor];
+            if (on) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ %@", _tlsSnoop[@"total_hellos"], AGL(@"条", @"reqs")];
+            }
+        } else {
+            cell.textLabel.text = AGL(@"查看实时 SNI 流", @"View Live SNI Stream");
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@", _tlsSnoop[@"buffered"] ?: @0];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
@@ -317,6 +441,22 @@ typedef NS_ENUM(NSInteger, AGDbgSection) {
             });
         } else {
             AGDnsSnoopLogController *vc = [[AGDnsSnoopLogController alloc] init];
+            [self.navigationController pushViewController:vc animated:YES];
+        }
+    } else if (indexPath.section == AGDbgSectionTlsSnoop) {
+        if (indexPath.row == 0) {
+            BOOL on = [_tlsSnoop[@"active"] boolValue];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *err = nil;
+                NSDictionary *resp = on
+                    ? AGRpcCall(@"tls_snoop.stop", @{}, &err)
+                    : AGRpcCall(@"tls_snoop.start", @{ @"interface": @"bridge100", @"timeout_sec": @300 }, &err);
+                NSString *errMsg = AGExtractRpcError(resp, err);
+                if (errMsg) AGPresentErrorAlert(self, AGL(@"TLS SNI 嗅探失败", @"TLS Snoop Failed"), errMsg);
+                [self refreshData];
+            });
+        } else {
+            AGTlsSnoopLogController *vc = [[AGTlsSnoopLogController alloc] init];
             [self.navigationController pushViewController:vc animated:YES];
         }
     } else if (indexPath.section == AGDbgSectionCapture) {
