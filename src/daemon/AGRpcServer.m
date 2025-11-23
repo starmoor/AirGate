@@ -1,8 +1,11 @@
 #import "AGRpcServer.h"
 #import "AGBridgeManager.h"
 #import "AGCapture.h"
+#import "AGCellularRadio.h"
 #import "AGConfig.h"
+#import "AGDiagnostics.h"
 #import "AGDnsSnooper.h"
+#import "AGEgressInspector.h"
 #import "AGFailoverWatcher.h"
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
@@ -1116,6 +1119,57 @@ static void AGRestartMisdIfIdle(void) {
         NSDictionary *st = [self.powerGuard status];
         [self publishEvent:@"power.changed" data:st];
         return [self okResponse:reqId result:st];
+    }
+
+    // --- Stage 3: Cellular RF Telemetry, Egress/NAT Inspector, Ping, Traceroute, Wake-on-LAN ---
+
+    if ([method isEqualToString:@"cellular.radio"]) {
+        if (!self.cellularRadio) {
+            return [self errorResponse:reqId code:-32004 message:@"Cellular radio module unavailable"];
+        }
+        return [self okResponse:reqId result:[self.cellularRadio radioInfo]];
+    }
+
+    if ([method isEqualToString:@"network.egress"]) {
+        if (!self.egressInspector) {
+            return [self errorResponse:reqId code:-32004 message:@"Egress inspector unavailable"];
+        }
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        return [self okResponse:reqId result:[self.egressInspector inspectInterface:iface]];
+    }
+
+    if ([method isEqualToString:@"network.ping"]) {
+        if (!self.diagnostics) {
+            return [self errorResponse:reqId code:-32004 message:@"Diagnostics module unavailable"];
+        }
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        NSInteger count = params[@"count"] ? [params[@"count"] integerValue] : 4;
+        NSInteger intervalMs = params[@"interval_ms"] ? [params[@"interval_ms"] integerValue] : 250;
+        NSInteger timeoutMs = params[@"timeout_ms"] ? [params[@"timeout_ms"] integerValue] : 1500;
+        return [self okResponse:reqId result:[self.diagnostics pingHost:host interface:iface count:count intervalMs:intervalMs timeoutMs:timeoutMs]];
+    }
+
+    if ([method isEqualToString:@"network.traceroute"]) {
+        if (!self.diagnostics) {
+            return [self errorResponse:reqId code:-32004 message:@"Diagnostics module unavailable"];
+        }
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        NSInteger maxHops = params[@"max_hops"] ? [params[@"max_hops"] integerValue] : 20;
+        NSInteger timeoutMs = params[@"timeout_ms"] ? [params[@"timeout_ms"] integerValue] : 1000;
+        return [self okResponse:reqId result:[self.diagnostics tracerouteHost:host interface:iface maxHops:maxHops timeoutMs:timeoutMs]];
+    }
+
+    if ([method isEqualToString:@"network.wol"]) {
+        if (!self.diagnostics) {
+            return [self errorResponse:reqId code:-32004 message:@"Diagnostics module unavailable"];
+        }
+        NSString *mac = [params[@"mac"] isKindOfClass:[NSString class]] ? params[@"mac"] : @"";
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        NSString *broadcast = [params[@"broadcast"] isKindOfClass:[NSString class]] ? params[@"broadcast"] : nil;
+        NSInteger port = params[@"port"] ? [params[@"port"] integerValue] : 9;
+        return [self okResponse:reqId result:[self.diagnostics sendWakeOnLanMac:mac interface:iface broadcast:broadcast port:port]];
     }
 
     if ([method isEqualToString:@"config.get"]) {

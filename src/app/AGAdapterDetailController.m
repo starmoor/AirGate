@@ -6,6 +6,7 @@
 typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     AGAdapterDetailSectionInfo = 0,
     AGAdapterDetailSectionWiFiRF,
+    AGAdapterDetailSectionCellRF,
     AGAdapterDetailSectionAddressing,
     AGAdapterDetailSectionTraffic,
     AGAdapterDetailSectionBridge,
@@ -20,6 +21,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     BOOL _hotspotActive;
     void (^_onModified)(void);
     NSDictionary *_radioInfo;
+    NSDictionary *_cellRadioInfo;
     NSDictionary *_bridgeInfo;
     NSDictionary *_dhcpInfo;
     NSArray<NSDictionary *> *_ndpNeighbors;
@@ -53,15 +55,22 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     return [_adapter[@"name"] isEqualToString:@"en0"] || [_adapter[@"kind"] isEqualToString:@"wifi"];
 }
 
+- (BOOL)isCellularInterface {
+    NSString *n = _adapter[@"name"] ?: @"";
+    return [n hasPrefix:@"pdp_ip"] || [_adapter[@"kind"] isEqualToString:@"cellular"];
+}
+
 - (void)loadExtraInfo {
     NSString *name = _adapter[@"name"] ?: @"";
     NSString *kind = _adapter[@"kind"] ?: @"";
     BOOL isBridge = [name isEqualToString:@"bridge100"];
     BOOL isUsb = [kind isEqualToString:@"usb"];
     BOOL isWifi = [self isWifiInterface];
+    BOOL isCell = [self isCellularInterface];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *rInfo = nil;
+        NSDictionary *cInfo = nil;
         NSDictionary *bInfo = nil;
         NSDictionary *dInfo = nil;
         NSArray *ndp = nil;
@@ -72,6 +81,9 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }
         if (isWifi) {
             rInfo = AGRpcCall(@"wifi.radio", @{}, nil)[@"result"];
+        }
+        if (isCell) {
+            cInfo = AGRpcCall(@"cellular.radio", @{}, nil)[@"result"];
         }
         if (isBridge || isUsb) {
             bInfo = AGRpcCall(@"bridge.info", @{}, nil)[@"result"];
@@ -93,6 +105,7 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_radioInfo = [rInfo isKindOfClass:[NSDictionary class]] ? rInfo : nil;
+            self->_cellRadioInfo = [cInfo isKindOfClass:[NSDictionary class]] ? cInfo : nil;
             self->_bridgeInfo = bInfo;
             self->_dhcpInfo = [dInfo isKindOfClass:[NSDictionary class]] ? dInfo : nil;
             self->_ndpNeighbors = [ndp isKindOfClass:[NSArray class]] ? ndp : @[];
@@ -121,6 +134,10 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionWiFiRF:
             return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue])
                 ? AGL(@"Wi-Fi 射频遥测", @"Wi-Fi RF Telemetry")
+                : nil;
+        case AGAdapterDetailSectionCellRF:
+            return ([self isCellularInterface] && [_cellRadioInfo[@"primary"] isKindOfClass:[NSDictionary class]])
+                ? AGL(@"蜂窝 5G/LTE 射频遥测", @"Cellular 5G/LTE RF Telemetry")
                 : nil;
         case AGAdapterDetailSectionAddressing: return AGL(@"网络地址", @"Addressing");
         case AGAdapterDetailSectionTraffic:    return AGL(@"流量与包统计", @"Interface Counters");
@@ -182,6 +199,8 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionWiFiRF:
             return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue]) ? 7 : 0;
+        case AGAdapterDetailSectionCellRF:
+            return ([self isCellularInterface] && [_cellRadioInfo[@"primary"] isKindOfClass:[NSDictionary class]]) ? 5 : 0;
         case AGAdapterDetailSectionAddressing: return [self hasDhcpSummary] ? 4 : 3;
         case AGAdapterDetailSectionTraffic:    return 3;
         case AGAdapterDetailSectionBridge: {
@@ -289,6 +308,46 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.textLabel.text = AGL(@"扫描周边信道与 Wi-Fi", @"Scan Nearby Channels & APs");
             cell.textLabel.textColor = [UIColor systemBlueColor];
+        }
+        return cell;
+    }
+
+    if (indexPath.section == AGAdapterDetailSectionCellRF) {
+        NSDictionary *sim = _cellRadioInfo[@"primary"] ?: @{};
+        NSDictionary *sc = [sim[@"serving_cell"] isKindOfClass:[NSDictionary class]] ? sim[@"serving_cell"] : @{};
+        if (indexPath.row == 0) {
+            cell.textLabel.text = AGL(@"运营商 / PLMN", @"Carrier / PLMN");
+            NSString *carrier = [sim[@"carrier"] length] ? sim[@"carrier"] : @"-";
+            NSString *plmn = ([sim[@"mcc"] length] && [sim[@"mnc"] length])
+                ? [NSString stringWithFormat:@"%@-%@", sim[@"mcc"], sim[@"mnc"]] : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", carrier, plmn];
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"制式 / VoLTE", @"RAT / IMS");
+            NSString *rat = [sim[@"rat"] length] ? sim[@"rat"] : (sim[@"indicator"] ?: @"-");
+            NSString *ims = [sim[@"ims_voice"] boolValue] ? @"IMS" : @"CS";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", rat, ims];
+        } else if (indexPath.row == 2) {
+            cell.textLabel.text = AGL(@"信号 / RSRP / SNR", @"Signal / RSRP / SNR");
+            NSString *rsrpStr = sim[@"rsrp"] ? [NSString stringWithFormat:@"%@ dBm", sim[@"rsrp"]] : @"-";
+            NSString *snrStr = sim[@"snr"] ? [NSString stringWithFormat:@"%@ dB", sim[@"snr"]] : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@/%@ · %@ · %@",
+                                         sim[@"bars"] ?: @0, sim[@"max_bars"] ?: @4, rsrpStr, snrStr];
+            if (sim[@"rsrp"]) {
+                NSInteger rsrp = [sim[@"rsrp"] integerValue];
+                if (rsrp >= -90) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+                else if (rsrp >= -105) cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+                else cell.detailTextLabel.textColor = [UIColor systemRedColor];
+            }
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = AGL(@"频段 / 频点 / 带宽", @"Band / EARFCN / BW");
+            NSString *band = sc[@"band"] ? [NSString stringWithFormat:@"B%@", sc[@"band"]] : @"-";
+            NSString *arfcn = sc[@"earfcn"] ? [NSString stringWithFormat:@"%@", sc[@"earfcn"]] : @"-";
+            NSString *bw = sc[@"bandwidth_mhz"] ? [NSString stringWithFormat:@"%.0f MHz", [sc[@"bandwidth_mhz"] doubleValue]] : @"-";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", band, arfcn, bw];
+        } else {
+            cell.textLabel.text = @"PCI / TAC / CellID";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ / %@ / %@",
+                                         sc[@"pci"] ?: @"-", sc[@"tac"] ?: @"-", sc[@"cell_id"] ?: @"-"];
         }
         return cell;
     }

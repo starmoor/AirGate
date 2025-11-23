@@ -24,6 +24,11 @@ static void AGPrintUsage(void) {
            "  bridge     show | add <if> | del <if>\n"
            "  tuning     show | set <key> <val> | reset\n"
            "  wifi       radio | scan\n"
+           "  cellular   radio\n"
+           "  egress     [if]\n"
+           "  ping       [host] [count] [if]   (no args = daemon health check)\n"
+           "  traceroute <host> [max_hops] [if]\n"
+           "  wol        <mac> [if] [broadcast] [port]\n"
            "  probe      <if> [host] [port] | --all [host] [port]\n"
            "  states     [--iface <if>] [--proto <tcp|udp>] [--ip <ip>] [--nat] [--limit N]\n"
            "  hotspot    on | off | info | password [new] | band <2.4ghz|5ghz> | max-hosts <N> | auto-off <sec>\n"
@@ -281,7 +286,42 @@ int main(int argc, const char *argv[]) {
         } else if ([cmd isEqualToString:@"reset"]) {
             method = @"system.reset";
         } else if ([cmd isEqualToString:@"ping"]) {
-            method = @"system.ping";
+            if (args.count == 1) {
+                method = @"system.ping";
+            } else {
+                method = @"network.ping";
+                viewMode = @"network.ping";
+                NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:args[1] forKey:@"host"];
+                if (args.count >= 3) p[@"count"] = @(args[2].integerValue);
+                if (args.count >= 4) p[@"interface"] = args[3];
+                params = p;
+            }
+        } else if ([cmd isEqualToString:@"traceroute"] || [cmd isEqualToString:@"trace"]) {
+            if (args.count >= 2) {
+                method = @"network.traceroute";
+                viewMode = @"network.traceroute";
+                NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:args[1] forKey:@"host"];
+                if (args.count >= 3) p[@"max_hops"] = @(args[2].integerValue);
+                if (args.count >= 4) p[@"interface"] = args[3];
+                params = p;
+            }
+        } else if ([cmd isEqualToString:@"egress"]) {
+            method = @"network.egress";
+            viewMode = @"network.egress";
+            if (args.count >= 2) params = @{ @"interface": args[1] };
+        } else if ([cmd isEqualToString:@"cellular"] || [cmd isEqualToString:@"cell"]) {
+            method = @"cellular.radio";
+            viewMode = @"cellular.radio";
+        } else if ([cmd isEqualToString:@"wol"]) {
+            if (args.count >= 2) {
+                method = @"network.wol";
+                viewMode = @"network.wol";
+                NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:args[1] forKey:@"mac"];
+                if (args.count >= 3) p[@"interface"] = args[2];
+                if (args.count >= 4) p[@"broadcast"] = args[3];
+                if (args.count >= 5) p[@"port"] = @(args[4].integerValue);
+                params = p;
+            }
         } else if ([cmd isEqualToString:@"status"]) {
             method = @"gateway.status";
         } else if ([cmd isEqualToString:@"enable"]) {
@@ -1088,6 +1128,125 @@ int main(int argc, const char *argv[]) {
                    [res[@"triggered"] boolValue] ? "yes" : "no",
                    [res[@"trigger_reason"] length] ? " (" : "",
                    [res[@"trigger_reason"] length] ? [[NSString stringWithFormat:@"%@)", res[@"trigger_reason"]] UTF8String] : "");
+        } else if ([viewMode isEqualToString:@"cellular.radio"]) {
+            NSArray *sims = [res[@"sims"] isKindOfClass:[NSArray class]] ? res[@"sims"] : @[];
+            if (sims.count == 0) {
+                printf("No active SIM / cellular service\n");
+            } else {
+                for (NSDictionary *s in sims) {
+                    printf("SIM %ld%s%s:\n",
+                           (long)[s[@"slot"] integerValue],
+                           [s[@"label"] length] ? [[NSString stringWithFormat:@" (%@)", s[@"label"]] UTF8String] : "",
+                           [s[@"data_preferred"] boolValue] ? " [DATA]" : "");
+                    printf("  carrier:    %s  (MCC=%s MNC=%s)\n",
+                           [s[@"carrier"] length] ? [s[@"carrier"] UTF8String] : "-",
+                           [s[@"mcc"] length] ? [s[@"mcc"] UTF8String] : "-",
+                           [s[@"mnc"] length] ? [s[@"mnc"] UTF8String] : "-");
+                    printf("  rat:        %s  indicator=%s  attached=%s  ims_voice=%s\n",
+                           [s[@"rat"] length] ? [s[@"rat"] UTF8String] : "-",
+                           [s[@"indicator"] length] ? [s[@"indicator"] UTF8String] : "-",
+                           [s[@"attached"] boolValue] ? "yes" : "no",
+                           [s[@"ims_voice"] boolValue] ? "yes" : "no");
+                    printf("  signal:     bars=%ld/%ld  RSRP=%s  SNR=%s\n",
+                           (long)[s[@"bars"] integerValue],
+                           (long)[s[@"max_bars"] integerValue],
+                           s[@"rsrp"] ? [[NSString stringWithFormat:@"%@ dBm", s[@"rsrp"]] UTF8String] : "-",
+                           s[@"snr"] ? [[NSString stringWithFormat:@"%@ dB", s[@"snr"]] UTF8String] : "-");
+                    NSDictionary *cell = [s[@"serving_cell"] isKindOfClass:[NSDictionary class]] ? s[@"serving_cell"] : nil;
+                    if (cell) {
+                        NSString *bwStr = cell[@"bandwidth_mhz"] ? [NSString stringWithFormat:@"%.0f MHz (%@ RB)", [cell[@"bandwidth_mhz"] doubleValue], cell[@"bandwidth_rb"]] : @"-";
+                        printf("  cell:       Band %s  EARFCN=%s  BW=%s  PCI=%s  TAC=%s  CellID=%s\n",
+                               cell[@"band"] ? [cell[@"band"] stringValue].UTF8String : "-",
+                               cell[@"earfcn"] ? [cell[@"earfcn"] stringValue].UTF8String : "-",
+                               bwStr.UTF8String,
+                               cell[@"pci"] ? [cell[@"pci"] stringValue].UTF8String : "-",
+                               cell[@"tac"] ? [cell[@"tac"] stringValue].UTF8String : "-",
+                               cell[@"cell_id"] ? [cell[@"cell_id"] stringValue].UTF8String : "-");
+                    }
+                }
+            }
+        } else if ([viewMode isEqualToString:@"network.egress"]) {
+            printf("interface:        %s (local=%s)\n",
+                   [res[@"interface"] UTF8String] ?: "-",
+                   [res[@"local_ip"] length] ? [res[@"local_ip"] UTF8String] : "-");
+            printf("public_ip:        %s\n", [res[@"public_ip"] length] ? [res[@"public_ip"] UTF8String] : "-");
+            if ([res[@"isp"] length] || [res[@"asn"] length]) {
+                printf("isp / asn:        %s (%s)\n",
+                       [res[@"isp"] UTF8String] ?: "-",
+                       [res[@"asn"] UTF8String] ?: "-");
+            }
+            if ([res[@"country"] length] || [res[@"city"] length]) {
+                printf("location:         %s %s %s\n",
+                       [res[@"country"] UTF8String] ?: "",
+                       [res[@"region"] UTF8String] ?: "",
+                       [res[@"city"] UTF8String] ?: "");
+            }
+            printf("nat_type:         %s\n", [res[@"nat_type"] UTF8String] ?: "-");
+            if ([res[@"stun_mapped_ip"] length]) {
+                printf("stun_mapped:      %s:%ld (%ld servers)\n",
+                       [res[@"stun_mapped_ip"] UTF8String],
+                       (long)[res[@"stun_mapped_port"] integerValue],
+                       (long)[res[@"stun_servers_ok"] integerValue]);
+            }
+            printf("elapsed:          %.1f ms\n", [res[@"elapsed_ms"] doubleValue]);
+        } else if ([viewMode isEqualToString:@"network.ping"]) {
+            if (![res[@"ok"] boolValue] && [res[@"error"] length]) {
+                printf("ping error: %s\n", [res[@"error"] UTF8String]);
+            } else {
+                printf("PING %s (%s) via %s:\n",
+                       [res[@"host"] UTF8String] ?: "-",
+                       [res[@"resolved_ip"] UTF8String] ?: "-",
+                       [res[@"interface"] UTF8String] ?: "default");
+                for (NSDictionary *r in res[@"replies"]) {
+                    if ([r[@"ok"] boolValue]) {
+                        printf("  seq=%ld  ttl=%ld  time=%.2f ms\n",
+                               (long)[r[@"seq"] integerValue],
+                               (long)[r[@"ttl"] integerValue],
+                               [r[@"rtt_ms"] doubleValue]);
+                    } else {
+                        printf("  seq=%ld  timeout\n", (long)[r[@"seq"] integerValue]);
+                    }
+                }
+                printf("--- %ld sent, %ld received, %.1f%% loss | min/avg/max/jitter = %.2f/%.2f/%.2f/%.2f ms\n",
+                       (long)[res[@"sent"] integerValue],
+                       (long)[res[@"received"] integerValue],
+                       [res[@"loss_pct"] doubleValue],
+                       [res[@"min_ms"] doubleValue],
+                       [res[@"avg_ms"] doubleValue],
+                       [res[@"max_ms"] doubleValue],
+                       [res[@"jitter_ms"] doubleValue]);
+            }
+        } else if ([viewMode isEqualToString:@"network.traceroute"]) {
+            if (![res[@"ok"] boolValue] && [res[@"error"] length]) {
+                printf("traceroute error: %s\n", [res[@"error"] UTF8String]);
+            } else {
+                printf("TRACEROUTE to %s (%s) via %s (%s):\n",
+                       [res[@"host"] UTF8String] ?: "-",
+                       [res[@"resolved_ip"] UTF8String] ?: "-",
+                       [res[@"interface"] UTF8String] ?: "default",
+                       [res[@"reached"] boolValue] ? "reached" : "incomplete");
+                for (NSDictionary *h in res[@"hops"]) {
+                    if ([h[@"timeout"] boolValue]) {
+                        printf("  %2ld  *\n", (long)[h[@"hop"] integerValue]);
+                    } else {
+                        printf("  %2ld  %-16s  %.2f ms\n",
+                               (long)[h[@"hop"] integerValue],
+                               [h[@"ip"] UTF8String] ?: "-",
+                               [h[@"rtt_ms"] doubleValue]);
+                    }
+                }
+            }
+        } else if ([viewMode isEqualToString:@"network.wol"]) {
+            if ([res[@"ok"] boolValue]) {
+                printf("WoL magic packet sent to %s via %s (%s:%ld, %ld bytes)\n",
+                       [res[@"mac"] UTF8String] ?: "-",
+                       [res[@"interface"] UTF8String] ?: "default",
+                       [res[@"broadcast"] UTF8String] ?: "-",
+                       (long)[res[@"port"] integerValue],
+                       (long)[res[@"bytes"] integerValue]);
+            } else {
+                printf("wol error: %s\n", [res[@"error"] UTF8String] ?: "failed");
+            }
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
             printf("password:         %s (%ld chars)\n",
                    [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",

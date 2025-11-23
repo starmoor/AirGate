@@ -12,9 +12,19 @@ NSDictionary *AGRpcCall(NSString *method, NSDictionary *params, NSError **error)
         return nil;
     }
 
-    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int rcvSec = 3;
+    if ([method isEqualToString:@"network.egress"] ||
+        [method isEqualToString:@"network.ping"] ||
+        [method isEqualToString:@"network.traceroute"] ||
+        [method isEqualToString:@"network.probe_all"] ||
+        [method isEqualToString:@"wifi.scan"] ||
+        [method isEqualToString:@"cellular.radio"]) {
+        rcvSec = 30;
+    }
+    struct timeval rcvTv = { .tv_sec = rcvSec, .tv_usec = 0 };
+    struct timeval sndTv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, sizeof(rcvTv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));

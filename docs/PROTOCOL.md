@@ -271,8 +271,21 @@ Opt-in UDP `224.0.0.251:5353` mDNS/Bonjour reflector between `bridge100` and mul
 ### `power.status` / `power.set`
 Event-driven battery & iOS Low Power Mode guard (`com.apple.system.lowpowermode` + `IOKit` power sources). Defaults to `mode: "system"` (Follow System, zero interference).
 - `power.set`: `{ "mode": "system" | "custom", "low_battery_threshold": 0 | 10..50, "pause_heavy_on_lpm": true, "disable_hotspot_on_lpm": false }`
-- `dhcp.static.add`: `{ "mac": "4c:49:e3:d7:f1:8b", "ip": "172.20.10.5", "name": "MI6" }`
-- `dhcp.static.delete`: `{ "mac": "4c:49:e3:d7:f1:8b" }` or `{ "ip": "172.20.10.5" }`
+
+### `cellular.radio`
+On-demand `CoreTelephony` 5G/LTE RF telemetry snapshot (zero background polling, supports Dual-SIM):
+- **Result**: `{ "available": true, "sim_count": 2, "primary": {...}, "sims": [{ "slot", "label", "data_preferred", "carrier", "mcc", "mnc", "rat", "indicator", "attached", "ims_voice", "bars", "max_bars", "rsrp", "snr", "serving_cell": { "band", "earfcn", "bandwidth_rb", "bandwidth_mhz", "pci", "tac", "cell_id" } }] }`
+
+### `network.egress`
+On-demand interface-bound WAN egress & RFC 5389 STUN NAT type inspector (uses direct interface-bound UDP DNS when `interface` is specified to bypass VPN Fake-IP):
+- **Params**: `{ "interface": "en0" }` (optional; omit for current default route)
+- **Result**: `{ "ok": true, "interface", "local_ip", "public_ip", "isp", "org", "asn", "country", "region", "city", "nat_type", "stun_mapped_ip", "stun_mapped_port", "stun_servers_ok", "elapsed_ms" }`
+
+### `network.ping` / `network.traceroute` / `network.wol`
+Interface-bound classic diagnostic tools:
+- `network.ping`: `{ "host": "223.5.5.5", "interface": "en0", "count": 4, "interval_ms": 250, "timeout_ms": 1500 }` -> `{ "sent", "received", "loss_pct", "min_ms", "avg_ms", "max_ms", "jitter_ms", "replies": [...] }`
+- `network.traceroute`: `{ "host": "223.5.5.5", "interface": "en0", "max_hops": 20, "timeout_ms": 1000 }` -> `{ "reached", "hops": [{ "hop", "ip", "rtt_ms", "timeout" }] }`
+- `network.wol`: `{ "mac": "aa:bb:cc:dd:ee:ff", "interface": "en0", "broadcast": "", "port": 9 }` -> `{ "ok": true, "sent": true, "broadcast": "192.168.2.255", "bytes": 102 }`
 
 ## Error Codes
 

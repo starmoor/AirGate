@@ -18,5 +18,19 @@
 	<true/>
 	<key>com.apple.wifi.manager-access</key>
 	<true/>
+	<key>com.apple.CommCenter.fine-grained</key>
+	<array>
+		<string>spi</string>
+		<string>public-signal-strength</string>
+		<string>public-cell-id</string>
+		<string>public-data-bearer</string>
+		<string>public-nr-frequency-range</string>
+		<string>public-subscriber-info</string>
+		<string>internal</string>
+		<string>data-allowed</string>
+		<string>identity</string>
+	</array>
+	<key>com.apple.coretelephony.Identity.get</key>
+	<true/>
 </dict>
 </plist>

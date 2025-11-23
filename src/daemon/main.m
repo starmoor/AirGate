@@ -2,8 +2,11 @@
 #import <signal.h>
 #import "AGBridgeManager.h"
 #import "AGCapture.h"
+#import "AGCellularRadio.h"
 #import "AGConfig.h"
+#import "AGDiagnostics.h"
 #import "AGDnsSnooper.h"
+#import "AGEgressInspector.h"
 #import "AGFailoverWatcher.h"
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
@@ -58,6 +61,9 @@ int main(int argc, const char *argv[]) {
 
         AGBridgeManager *bridgeManager = [[AGBridgeManager alloc] init];
         AGWiFiRadio *wifiRadio = [[AGWiFiRadio alloc] init];
+        AGCellularRadio *cellularRadio = [[AGCellularRadio alloc] init];
+        AGEgressInspector *egressInspector = [[AGEgressInspector alloc] init];
+        AGDiagnostics *diagnostics = [[AGDiagnostics alloc] init];
         AGNetConfigManager *netConfig = [[AGNetConfigManager alloc] init];
         [netConfig applyConfig:cfg];
 
@@ -74,6 +80,9 @@ int main(int argc, const char *argv[]) {
         gServer.gatewayTuning = gatewayTuning;
         gServer.bridgeManager = bridgeManager;
         gServer.wifiRadio = wifiRadio;
+        gServer.cellularRadio = cellularRadio;
+        gServer.egressInspector = egressInspector;
+        gServer.diagnostics = diagnostics;
         gServer.netConfig = netConfig;
 
         __weak AGRpcServer *weakServer = gServer;

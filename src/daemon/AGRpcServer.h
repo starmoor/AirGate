@@ -14,6 +14,9 @@
 @class AGGatewayTuning;
 @class AGBridgeManager;
 @class AGWiFiRadio;
+@class AGCellularRadio;
+@class AGEgressInspector;
+@class AGDiagnostics;
 @class AGNetConfigManager;
 
 @interface AGRpcServer : NSObject
@@ -30,6 +33,9 @@
 @property (nonatomic, strong) AGGatewayTuning *gatewayTuning;
 @property (nonatomic, strong) AGBridgeManager *bridgeManager;
 @property (nonatomic, strong) AGWiFiRadio *wifiRadio;
+@property (nonatomic, strong) AGCellularRadio *cellularRadio;
+@property (nonatomic, strong) AGEgressInspector *egressInspector;
+@property (nonatomic, strong) AGDiagnostics *diagnostics;
 @property (nonatomic, strong) AGNetConfigManager *netConfig;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;

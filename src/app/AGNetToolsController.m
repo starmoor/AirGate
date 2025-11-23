@@ -4,6 +4,7 @@
 
 typedef NS_ENUM(NSInteger, AGToolsSection) {
     AGToolsSectionProbe = 0,
+    AGToolsSectionClassicTools,
     AGToolsSectionDnsRoute,
     AGToolsSectionStaticRoutes,
     AGToolsSectionStaticArp,
@@ -74,6 +75,7 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
         case AGToolsSectionProbe:        return AGL(@"多出口延迟对比 (TCP 223.5.5.5:443)", @"Multi-Uplink Latency");
+        case AGToolsSectionClassicTools: return AGL(@"出口透视与经典工具", @"Egress & Classic Tools");
         case AGToolsSectionDnsRoute:     return AGL(@"DNS 与路由查询", @"DNS & Route Lookup");
         case AGToolsSectionStaticRoutes: return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"持久化静态路由", @"Persistent Static Routes"), (unsigned long)_staticRoutes.count];
         case AGToolsSectionStaticArp:    return [NSString stringWithFormat:@"%@ (%lu)", AGL(@"静态 ARP 绑定", @"Static ARP Bindings"), (unsigned long)_staticArp.count];
@@ -88,6 +90,8 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
     switch (section) {
         case AGToolsSectionProbe:
             return MAX((NSInteger)_probes.count, 1) + 1;
+        case AGToolsSectionClassicTools:
+            return 4;
         case AGToolsSectionDnsRoute:
             return 3;
         case AGToolsSectionStaticRoutes:
@@ -131,6 +135,26 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
             ? [NSString stringWithFormat:@"%@ ms", p[@"rtt_ms"]]
             : (p[@"error"] ?: AGL(@"不可达", @"Failed"));
         cell.detailTextLabel.textColor = ok ? [UIColor systemGreenColor] : [UIColor systemRedColor];
+        return cell;
+    }
+
+    if (indexPath.section == AGToolsSectionClassicTools) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        if (indexPath.row == 0) {
+            cell.textLabel.text = AGL(@"出口公网 IP 与 NAT 类型", @"WAN Egress & NAT Type");
+            cell.detailTextLabel.text = @"STUN / ASN";
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"ICMP Ping 测速", @"ICMP Ping");
+            cell.detailTextLabel.text = @"RTT / Jitter";
+        } else if (indexPath.row == 2) {
+            cell.textLabel.text = AGL(@"路由追踪 (Traceroute)", @"Traceroute");
+            cell.detailTextLabel.text = @"Hop-by-Hop";
+        } else {
+            cell.textLabel.text = AGL(@"局域网唤醒 (Wake-on-LAN)", @"Wake-on-LAN");
+            cell.detailTextLabel.text = @"Magic Packet";
+        }
         return cell;
     }
 
@@ -248,6 +272,14 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
 
     if (indexPath.section == AGToolsSectionProbe && indexPath.row == MAX((NSInteger)_probes.count, 1)) {
         if (!_probing) [self reloadAll];
+        return;
+    }
+
+    if (indexPath.section == AGToolsSectionClassicTools) {
+        if (indexPath.row == 0) [self presentEgressPrompt];
+        else if (indexPath.row == 1) [self presentPingPrompt];
+        else if (indexPath.row == 2) [self presentTraceroutePrompt];
+        else [self presentWolPrompt];
         return;
     }
 
@@ -467,6 +499,165 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (errMsg) AGPresentErrorAlert(self, AGL(@"添加失败", @"Add Failed"), errMsg);
                 [self reloadAll];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentResultAlertTitle:(NSString *)title message:(NSString *)msg {
+    UIAlertController *res = [UIAlertController alertControllerWithTitle:title
+                                                                 message:msg
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+    [res addAction:[UIAlertAction actionWithTitle:AGL(@"复制", @"Copy") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [UIPasteboard generalPasteboard].string = msg ?: @"";
+    }]];
+    [res addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:res animated:YES completion:nil];
+}
+
+- (void)presentEgressPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"出口公网 IP 与 NAT 类型", @"WAN Egress & NAT Type")
+                                                                message:AGL(@"留空使用当前默认路由，或填写网卡名如 en0 / pdp_ip0", @"Leave blank for default route, or specify interface (e.g. en0 / pdp_ip0)")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"网卡名（可选，默认当前出口）", @"Interface (optional)");
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"检测", @"Inspect") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *iface = ac.textFields.firstObject.text ?: @"";
+        NSDictionary *p = iface.length ? @{ @"interface": iface } : @{};
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *r = AGRpcCall(@"network.egress", p, nil)[@"result"];
+            NSMutableArray *lines = [NSMutableArray array];
+            [lines addObject:[NSString stringWithFormat:@"%@: %@ (%@)", AGL(@"接口", @"Interface"), r[@"interface"] ?: @"-", [r[@"local_ip"] length] ? r[@"local_ip"] : @"-"]];
+            [lines addObject:[NSString stringWithFormat:@"%@: %@", AGL(@"公网 IP", @"Public IP"), [r[@"public_ip"] length] ? r[@"public_ip"] : @"-"]];
+            if ([r[@"isp"] length] || [r[@"asn"] length]) {
+                [lines addObject:[NSString stringWithFormat:@"ISP: %@ (%@)", r[@"isp"] ?: @"-", r[@"asn"] ?: @"-"]];
+            }
+            if ([r[@"country"] length] || [r[@"city"] length]) {
+                [lines addObject:[NSString stringWithFormat:@"%@: %@ %@ %@", AGL(@"归属", @"Geo"), r[@"country"] ?: @"", r[@"region"] ?: @"", r[@"city"] ?: @""]];
+            }
+            [lines addObject:[NSString stringWithFormat:@"NAT: %@", r[@"nat_type"] ?: @"-"]];
+            if ([r[@"stun_mapped_ip"] length]) {
+                [lines addObject:[NSString stringWithFormat:@"STUN: %@:%@", r[@"stun_mapped_ip"], r[@"stun_mapped_port"] ?: @0]];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self presentResultAlertTitle:AGL(@"出口透视结果", @"Egress Result") message:[lines componentsJoinedByString:@"\n"]];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentPingPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ICMP Ping"
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"223.5.5.5";
+        tf.placeholder = @"Host / IP";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"绑定网卡（可选，如 en0 / pdp_ip0）", @"Interface (optional)");
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Ping" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *host = ac.textFields[0].text ?: @"223.5.5.5";
+        NSString *iface = ac.textFields[1].text ?: @"";
+        NSMutableDictionary *p = [NSMutableDictionary dictionaryWithDictionary:@{ @"host": host, @"count": @4 }];
+        if (iface.length) p[@"interface"] = iface;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *r = AGRpcCall(@"network.ping", p, nil)[@"result"];
+            NSString *msg = nil;
+            if (![r[@"ok"] boolValue] && [r[@"error"] length]) {
+                msg = r[@"error"];
+            } else {
+                msg = [NSString stringWithFormat:@"%@ (%@) via %@\n%@: %@/%@ (%.1f%% loss)\nMin/Avg/Max: %.2f / %.2f / %.2f ms\nJitter: %.2f ms",
+                       r[@"host"] ?: host, r[@"resolved_ip"] ?: @"-", r[@"interface"] ?: @"default",
+                       AGL(@"收发", @"Recv/Sent"), r[@"received"] ?: @0, r[@"sent"] ?: @0, [r[@"loss_pct"] doubleValue],
+                       [r[@"min_ms"] doubleValue], [r[@"avg_ms"] doubleValue], [r[@"max_ms"] doubleValue],
+                       [r[@"jitter_ms"] doubleValue]];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self presentResultAlertTitle:@"ICMP Ping" message:msg];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentTraceroutePrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"路由追踪 (Traceroute)", @"Traceroute")
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"223.5.5.5";
+        tf.placeholder = @"Host / IP";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"绑定网卡（可选，如 en0 / pdp_ip0）", @"Interface (optional)");
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"开始追踪", @"Trace") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *host = ac.textFields[0].text ?: @"223.5.5.5";
+        NSString *iface = ac.textFields[1].text ?: @"";
+        NSMutableDictionary *p = [NSMutableDictionary dictionaryWithDictionary:@{ @"host": host, @"max_hops": @16 }];
+        if (iface.length) p[@"interface"] = iface;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *r = AGRpcCall(@"network.traceroute", p, nil)[@"result"];
+            NSMutableArray *lines = [NSMutableArray array];
+            if (![r[@"ok"] boolValue] && [r[@"error"] length]) {
+                [lines addObject:r[@"error"]];
+            } else {
+                [lines addObject:[NSString stringWithFormat:@"%@ (%@)", r[@"host"] ?: host, r[@"resolved_ip"] ?: @"-"]];
+                for (NSDictionary *h in r[@"hops"]) {
+                    if ([h[@"timeout"] boolValue]) {
+                        [lines addObject:[NSString stringWithFormat:@"%2ld  *", (long)[h[@"hop"] integerValue]]];
+                    } else {
+                        [lines addObject:[NSString stringWithFormat:@"%2ld  %@  %.1f ms", (long)[h[@"hop"] integerValue], h[@"ip"] ?: @"-", [h[@"rtt_ms"] doubleValue]]];
+                    }
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self presentResultAlertTitle:@"Traceroute" message:[lines componentsJoinedByString:@"\n"]];
+            });
+        });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentWolPrompt {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Wake-on-LAN"
+                                                                message:AGL(@"发送 102 字节魔术包唤醒局域网设备", @"Send 102-byte UDP magic packet")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"MAC (e.g. AA:BB:CC:DD:EE:FF)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"en0";
+        tf.placeholder = @"Interface (e.g. en0 / bridge100)";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"发送", @"Send") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *mac = ac.textFields[0].text ?: @"";
+        NSString *iface = ac.textFields[1].text ?: @"";
+        NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:mac forKey:@"mac"];
+        if (iface.length) p[@"interface"] = iface;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *r = AGRpcCall(@"network.wol", p, nil)[@"result"];
+            NSString *msg = [r[@"ok"] boolValue]
+                ? [NSString stringWithFormat:@"%@ %@\n%@:%@ (%@)", AGL(@"已发送魔术包至", @"Magic packet sent to"), r[@"mac"], r[@"broadcast"], r[@"port"], r[@"interface"]]
+                : (r[@"error"] ?: @"Failed");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self presentResultAlertTitle:@"Wake-on-LAN" message:msg];
             });
         });
     }]];

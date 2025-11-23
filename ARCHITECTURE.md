@@ -32,13 +32,16 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
 | `src/daemon/AGBridgeManager.h,.m` | `bridge100` L2 MAC learning table, IPv6 NDP neighbors, and USB L2 bridge member attach/detach | Daemon |
 | `src/daemon/AGWiFiRadio.h,.m` | On-demand `CoreWiFi` RF telemetry (RSSI/Noise/SNR/CCA/per-antenna/PHY/MCS/MIMO/AWDL) & nearby AP/channel scan | Daemon |
+| `src/daemon/AGCellularRadio.h,.m` | On-demand `CoreTelephony` 5G/LTE RF telemetry (Dual-SIM, RAT, RSRP/SNR, Band/EARFCN/BW/PCI/TAC/CellID, IMS VoLTE) | Daemon |
+| `src/daemon/AGEgressInspector.h,.m` | On-demand interface-bound (`IP_BOUND_IF`) WAN egress inspector (public IP, ISP/ASN, Geo, RFC 5389 STUN Cone vs Symmetric NAT, direct DNS bypassing VPN Fake-IP) | Daemon |
+| `src/daemon/AGDiagnostics.h,.m` | Interface-bound ICMP Ping (RTT/jitter/loss), TTL-incrementing Traceroute, and Wake-on-LAN UDP magic packet | Daemon |
 | `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
 | `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (hero metrics card, clients, options, reset) | UI |
 | `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
-| `src/app/AGAdapterDetailController.h,.m` | Adapter properties, `en0` Wi-Fi RF telemetry, probe/MTU/link toggle, `bridge100` L2 MAC table, IPv6 NDP, USB L2 bridge, grouped All Interfaces | UI |
+| `src/app/AGAdapterDetailController.h,.m` | Adapter properties, `en0` Wi-Fi & `pdp_ip*` 5G/LTE RF telemetry, probe/MTU/link toggle, `bridge100` L2 MAC table, IPv6 NDP, USB L2 bridge, grouped All Interfaces | UI |
 | `src/app/AGWiFiScanController.h,.m` | On-demand nearby Wi-Fi AP & channel congestion scanner UI | UI |
-| `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, DNS/flush, `route get`, ARP, routing table) | UI |
+| `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, WAN egress & NAT type, Ping, Traceroute, WoL, DNS/flush, `route get`, static routes/ARP/DHCP, ARP, routing table) | UI |
 | `src/app/AGDebugCenterController.h,.m` | Traffic & Capture Center UI (MITM redirect, DNS hijack, DNAT, live DNS stream, pcap share) | UI |
 | `src/app/AGActiveConnectionsController.h,.m` | Kernel PF active connection / NAT session table UI | UI |
 | `src/app/AGHotspotWirelessController.h,.m` | Hotspot wireless radio & security UI (password, 2.4/5 GHz band, max clients, CarPlay yield, auto-off) | UI |
