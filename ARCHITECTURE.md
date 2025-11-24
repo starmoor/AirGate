@@ -21,7 +21,7 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGNetConfigManager.h,.m` | Persistent static IPv4 routes (`PF_ROUTE`), static ARP, interface MAC override (`SIOCSIFLLADDR`), DHCP client control (`SystemConfiguration`), hotspot static DHCP leases (`bootpd`) | Daemon |
 | `src/daemon/AGHotspotController.h,.m` | Personal Hotspot toggle (`Netrb` + `MobileWiFi`) and idle auto-off watcher | Daemon |
 | `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
-| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, port forwarding) | Daemon |
+| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, static & NAT-PMP port forwarding, VPN inbound subnet router pass + masquerade) | Daemon |
 | `src/daemon/AGTelemetry.h,.m` | DHCP lease parser, OUI vendor lookup, client aliases, opt-in bridge & per-client BPF telemetry | Daemon |
 | `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap file capture and zero-disk live pcap streaming (`capture.stream`) | Daemon |
 | `src/daemon/AGFailoverWatcher.h,.m` | Opt-in uplink health watcher with debounced fallback to backup interface | Daemon |
@@ -35,6 +35,8 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGCellularRadio.h,.m` | On-demand `CoreTelephony` 5G/LTE RF telemetry (Dual-SIM, RAT, RSRP/SNR, Band/EARFCN/BW/PCI/TAC/CellID, IMS VoLTE) | Daemon |
 | `src/daemon/AGEgressInspector.h,.m` | On-demand interface-bound (`IP_BOUND_IF`) WAN egress inspector (public IP, ISP/ASN, Geo, RFC 5389 STUN Cone vs Symmetric NAT, direct DNS bypassing VPN Fake-IP) | Daemon |
 | `src/daemon/AGDiagnostics.h,.m` | Interface-bound ICMP Ping (RTT/jitter/loss), TTL-incrementing Traceroute, and Wake-on-LAN UDP magic packet | Daemon |
+| `src/daemon/AGNatPmpServer.h,.m` | Opt-in RFC 6886 (NAT-PMP v0) & RFC 6887 (PCP v2 MAP) UDP :5351 automatic port-mapping server backed by `AGPfEngine` dynamic rules | Daemon |
+| `src/daemon/AGUsbWanWatcher.h,.m` | Opt-in event-driven (`SCDynamicStore`) USB Ethernet WAN takeover watcher (NAT or L2 bridge portable router mode, auto-restore on unplug) | Daemon |
 | `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
 | `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (hero metrics card, clients, options, reset) | UI |

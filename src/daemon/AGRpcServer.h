@@ -18,6 +18,8 @@
 @class AGEgressInspector;
 @class AGDiagnostics;
 @class AGNetConfigManager;
+@class AGNatPmpServer;
+@class AGUsbWanWatcher;
 
 @interface AGRpcServer : NSObject
 
@@ -37,8 +39,11 @@
 @property (nonatomic, strong) AGEgressInspector *egressInspector;
 @property (nonatomic, strong) AGDiagnostics *diagnostics;
 @property (nonatomic, strong) AGNetConfigManager *netConfig;
+@property (nonatomic, strong) AGNatPmpServer *natPmpServer;
+@property (nonatomic, strong) AGUsbWanWatcher *usbWanWatcher;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
+- (void)applyRuntimeConfig:(NSDictionary *)cfg;
 - (void)publishEvent:(NSString *)type data:(NSDictionary *)data;
 - (void)stop;
 

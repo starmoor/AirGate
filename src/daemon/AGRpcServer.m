@@ -11,6 +11,7 @@
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
+#import "AGNatPmpServer.h"
 #import "AGNetConfigManager.h"
 #import "AGNetTools.h"
 #import "AGNetworkMonitor.h"
@@ -19,6 +20,7 @@
 #import "AGPowerGuard.h"
 #import "AGTelemetry.h"
 #import "AGTlsSnooper.h"
+#import "AGUsbWanWatcher.h"
 #import "AGWiFiRadio.h"
 #import <fcntl.h>
 #import <net/if.h>
@@ -259,6 +261,8 @@ static void AGRestartMisdIfIdle(void) {
     [self.netConfig applyConfig:cfg];
     [self.mdnsReflector applyConfig:cfg];
     [self.powerGuard applyConfig:cfg];
+    [self.natPmpServer applyConfig:cfg];
+    [self.usbWanWatcher applyConfig:cfg];
     if (!enabled) {
         AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, mDNS reflector, and snoopers released");
     }
@@ -309,6 +313,8 @@ static void AGRestartMisdIfIdle(void) {
         [self.tlsSnooper stop];
         [self.tlsSnooper clearLogs];
         [self.mdnsReflector stop];
+        [self.natPmpServer stop];
+        [self.usbWanWatcher stop];
         [self.failoverWatcher resetState];
         [self.gatewayTuning restoreDefaults];
         [self.netConfig restoreDefaults];
@@ -1170,6 +1176,89 @@ static void AGRestartMisdIfIdle(void) {
         NSString *broadcast = [params[@"broadcast"] isKindOfClass:[NSString class]] ? params[@"broadcast"] : nil;
         NSInteger port = params[@"port"] ? [params[@"port"] integerValue] : 9;
         return [self okResponse:reqId result:[self.diagnostics sendWakeOnLanMac:mac interface:iface broadcast:broadcast port:port]];
+    }
+
+    if ([method isEqualToString:@"subnet_router.status"]) {
+        NSDictionary *cfg = AGConfigLoad();
+        NSMutableDictionary *st = [(self.pfEngine ? [self.pfEngine subnetRouterStatus] : @{}) mutableCopy];
+        st[@"utuns"] = AGListUtunInterfaces(cfg);
+        st[@"excluded_utuns"] = cfg[@"uplink"][@"excluded_utuns"] ?: @[];
+        return [self okResponse:reqId result:[st copy]];
+    }
+
+    if ([method isEqualToString:@"subnet_router.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *srPatch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) srPatch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"inbound_if"] isKindOfClass:[NSString class]]) srPatch[@"inbound_if"] = params[@"inbound_if"];
+        if ([params[@"targets"] isKindOfClass:[NSArray class]]) srPatch[@"targets"] = params[@"targets"];
+        if (params[@"masquerade"] != nil) srPatch[@"masquerade"] = @([params[@"masquerade"] boolValue]);
+
+        NSMutableDictionary *patch = [NSMutableDictionary dictionary];
+        if (srPatch.count > 0) patch[@"subnet_router"] = srPatch;
+        if ([params[@"excluded_utuns"] isKindOfClass:[NSArray class]]) {
+            patch[@"uplink"] = @{ @"excluded_utuns": params[@"excluded_utuns"] };
+        }
+        NSDictionary *updated = AGConfigMerge(cur, patch);
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSMutableDictionary *st = [(self.pfEngine ? [self.pfEngine subnetRouterStatus] : @{}) mutableCopy];
+        st[@"utuns"] = AGListUtunInterfaces(updated);
+        st[@"excluded_utuns"] = updated[@"uplink"][@"excluded_utuns"] ?: @[];
+        [self publishEvent:@"subnet_router.changed" data:st];
+        return [self okResponse:reqId result:[st copy]];
+    }
+
+    if ([method isEqualToString:@"natpmp.status"]) {
+        return [self okResponse:reqId result:(self.natPmpServer ? [self.natPmpServer status] : @{})];
+    }
+
+    if ([method isEqualToString:@"natpmp.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *npPatch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) npPatch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"listen_if"] isKindOfClass:[NSString class]]) npPatch[@"listen_if"] = params[@"listen_if"];
+        if ([params[@"external_if"] isKindOfClass:[NSString class]]) npPatch[@"external_if"] = params[@"external_if"];
+        if (params[@"max_leases"] != nil) npPatch[@"max_leases"] = params[@"max_leases"];
+        if (params[@"max_lifetime_sec"] != nil) npPatch[@"max_lifetime_sec"] = params[@"max_lifetime_sec"];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"natpmp": npPatch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.natPmpServer ? [self.natPmpServer status] : @{};
+        [self publishEvent:@"natpmp.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"natpmp.clear"]) {
+        [self.natPmpServer clearLeases];
+        return [self okResponse:reqId result:(self.natPmpServer ? [self.natPmpServer status] : @{})];
+    }
+
+    if ([method isEqualToString:@"usb_wan.status"]) {
+        return [self okResponse:reqId result:(self.usbWanWatcher ? [self.usbWanWatcher status] : @{})];
+    }
+
+    if ([method isEqualToString:@"usb_wan.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *uwPatch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) uwPatch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"mode"] isKindOfClass:[NSString class]]) uwPatch[@"mode"] = params[@"mode"];
+        if (params[@"auto_hotspot"] != nil) uwPatch[@"auto_hotspot"] = @([params[@"auto_hotspot"] boolValue]);
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"usb_wan": uwPatch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.usbWanWatcher ? [self.usbWanWatcher status] : @{};
+        [self publishEvent:@"usb_wan.changed" data:st];
+        return [self okResponse:reqId result:st];
     }
 
     if ([method isEqualToString:@"config.get"]) {

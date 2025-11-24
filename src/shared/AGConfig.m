@@ -19,7 +19,8 @@ NSDictionary *AGConfigDefault(void) {
             @"interface": @"",
             @"allow_offline_cellular": @NO,
             @"failover_enabled": @NO,
-            @"fallback_interface": @"pdp_ip0"
+            @"fallback_interface": @"pdp_ip0",
+            @"excluded_utuns": @[]
         },
         @"hotspot": @{
             @"max_hosts": @0,
@@ -69,6 +70,24 @@ NSDictionary *AGConfigDefault(void) {
             @"low_battery_threshold": @0,
             @"pause_heavy_on_lpm": @YES,
             @"disable_hotspot_on_lpm": @NO
+        },
+        @"subnet_router": @{
+            @"enabled": @NO,
+            @"inbound_if": @"auto",
+            @"targets": @[@"en0"],
+            @"masquerade": @YES
+        },
+        @"natpmp": @{
+            @"enabled": @NO,
+            @"listen_if": @"bridge100",
+            @"external_if": @"auto",
+            @"max_leases": @64,
+            @"max_lifetime_sec": @7200
+        },
+        @"usb_wan": @{
+            @"enabled": @NO,
+            @"mode": @"nat",
+            @"auto_hotspot": @YES
         },
         @"capture": @{
             @"enabled": @NO
@@ -261,14 +280,19 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
     if ([mode isEqualToString:@"wifi"]) {
         return AGFindActiveByKind(ifaces, @"wifi", YES);
     }
+    NSArray *rawExcluded = uplink[@"excluded_utuns"];
+    NSSet<NSString *> *excludedUtuns = [rawExcluded isKindOfClass:[NSArray class]]
+        ? [NSSet setWithArray:rawExcluded] : [NSSet set];
+
     if ([mode isEqualToString:@"vpn"]) {
         if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
             return explicitIf;
         }
-        // Prefer utun* with an assigned IPv4 (e.g. Shadowrocket, WireGuard, Tailscale)
+        // Prefer utun* with an assigned IPv4 not in excluded_utuns (reserves role separation for managed tunnels)
         for (NSDictionary *info in ifaces) {
             NSString *name = info[@"name"];
             if (![name hasPrefix:@"utun"]) continue;
+            if ([excludedUtuns containsObject:name]) continue;
             if (![info[@"up"] boolValue] || ![info[@"running"] boolValue]) continue;
             if ([info[@"ipv4"] length] > 0) return name;
         }
@@ -285,7 +309,8 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
         if (usb) return usb;
         for (NSDictionary *info in ifaces) {
             NSString *name = info[@"name"];
-            if ([name hasPrefix:@"utun"] && [info[@"up"] boolValue] && [info[@"running"] boolValue] && [info[@"ipv4"] length] > 0) {
+            if ([name hasPrefix:@"utun"] && ![excludedUtuns containsObject:name] &&
+                [info[@"up"] boolValue] && [info[@"running"] boolValue] && [info[@"ipv4"] length] > 0) {
                 return name;
             }
         }
@@ -294,4 +319,36 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
         return nil;
     }
     return nil;
+}
+
+NSArray<NSDictionary *> *AGListUtunInterfaces(NSDictionary *config) {
+    NSArray *rawExcluded = config[@"uplink"][@"excluded_utuns"];
+    NSSet<NSString *> *excludedUtuns = [rawExcluded isKindOfClass:[NSArray class]]
+        ? [NSSet setWithArray:rawExcluded] : [NSSet set];
+    NSString *srInbound = config[@"subnet_router"][@"inbound_if"] ?: @"auto";
+
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    for (NSDictionary *info in AGListInterfaces()) {
+        NSString *name = info[@"name"];
+        if (![name hasPrefix:@"utun"]) continue;
+        if (![info[@"up"] boolValue] || ![info[@"running"] boolValue]) continue;
+        NSString *v4 = info[@"ipv4"] ?: @"";
+        NSString *v6 = info[@"ipv6"] ?: @"";
+        BOOL hasGlobalV6 = (v6.length > 0 && ![v6 hasPrefix:@"fe80:"]);
+        if (v4.length == 0 && !hasGlobalV6) continue;
+
+        BOOL excluded = [excludedUtuns containsObject:name];
+        NSString *role = excluded ? @"excluded" : @"external_vpn";
+        if ([srInbound isEqualToString:name]) {
+            role = excluded ? @"subnet_inbound_only" : @"subnet_inbound";
+        }
+        [out addObject:@{
+            @"name": name,
+            @"ipv4": v4,
+            @"ipv6": v6,
+            @"role": role,
+            @"excluded_from_uplink": @(excluded)
+        }];
+    }
+    return [out copy];
 }

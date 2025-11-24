@@ -13,3 +13,6 @@ FOUNDATION_EXPORT NSArray<NSDictionary *> *AGListInterfaces(void);
 // Resolve effective uplink BSD interface name (e.g. "en0", "utun11", "en2"),
 // or nil when mode is "native" / disabled / no candidate available.
 FOUNDATION_EXPORT NSString *AGResolveUplinkInterface(NSDictionary *config);
+
+// Enumerate active utun* interfaces with role annotation ("external_vpn" vs "excluded").
+FOUNDATION_EXPORT NSArray<NSDictionary *> *AGListUtunInterfaces(NSDictionary *config);

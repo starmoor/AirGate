@@ -1,4 +1,5 @@
 #import "AGPfEngine.h"
+#import "AGConfig.h"
 #import "AGLog.h"
 #import <arpa/inet.h>
 #import <dlfcn.h>
@@ -6,6 +7,7 @@
 #import <net/if.h>
 #import <netinet/in.h>
 #import <sys/ioctl.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 // XNU 10002 (iOS 17) /dev/pf DIOCGETSTATES ABI (verified 297 bytes on arm64e)
@@ -153,6 +155,7 @@ typedef void (*PFUserRelease_t)(PFUserRef user);
 enum {
     AG_PF_PASS = 0,
     AG_PF_DROP = 1,
+    AG_PF_NAT  = 4,
     AG_PF_RDR  = 8,
 };
 enum {
@@ -193,6 +196,13 @@ enum {
     PFUserRef _filterUser;
     PFUserRef _mapUser;
     dispatch_queue_t _queue;
+
+    NSDictionary *_lastConfig;
+    NSArray<NSDictionary *> *_dynamicPortForwards;
+    NSString *_activeSubnetInboundIf;
+    NSArray<NSDictionary *> *_activeSubnetTargets;
+    BOOL _subnetMasquerade;
+    BOOL _flippedIpForwarding;
 }
 
 static const char *AGLoadCStrSym(void *h, const char *name) {
@@ -256,7 +266,68 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     }
 }
 
+static NSString *AGComputeSubnetCIDR(NSString *ipv4, int prefix) {
+    if (ipv4.length == 0 || prefix <= 0 || prefix > 32) return nil;
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ipv4.UTF8String, &addr) != 1) return nil;
+    uint32_t host = ntohl(addr.s_addr);
+    uint32_t mask = (prefix == 32) ? 0xFFFFFFFFu : (~0u << (32 - prefix));
+    struct in_addr net;
+    net.s_addr = htonl(host & mask);
+    char buf[INET_ADDRSTRLEN] = {0};
+    if (!inet_ntop(AF_INET, &net, buf, sizeof(buf))) return nil;
+    return [NSString stringWithFormat:@"%s/%d", buf, prefix];
+}
+
+static BOOL AGReadIpForwarding(void) {
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("net.inet.ip.forwarding", &val, &len, NULL, 0) == 0) {
+        return val != 0;
+    }
+    return NO;
+}
+
+- (void)ensureIpForwarding:(BOOL)wantEnabled {
+    if (wantEnabled) {
+        if (!AGReadIpForwarding()) {
+            int one = 1;
+            if (sysctlbyname("net.inet.ip.forwarding", NULL, NULL, &one, sizeof(one)) == 0) {
+                _flippedIpForwarding = YES;
+                AGLog(@"PFEngine: enabled net.inet.ip.forwarding=1 for subnet_router");
+            }
+        }
+    } else if (_flippedIpForwarding) {
+        int zero = 0;
+        sysctlbyname("net.inet.ip.forwarding", NULL, NULL, &zero, sizeof(zero));
+        _flippedIpForwarding = NO;
+        AGLog(@"PFEngine: restored net.inet.ip.forwarding=0");
+    }
+}
+
+- (void)setDynamicPortForwards:(NSArray<NSDictionary *> *)forwards {
+    _dynamicPortForwards = [forwards isKindOfClass:[NSArray class]] ? [forwards copy] : @[];
+    if (_lastConfig) {
+        [self applyConfig:_lastConfig error:nil];
+    }
+}
+
+- (NSDictionary *)subnetRouterStatus {
+    NSDictionary *sr = _lastConfig[@"subnet_router"];
+    return @{
+        @"enabled": @([sr isKindOfClass:[NSDictionary class]] && [sr[@"enabled"] boolValue]),
+        @"inbound_if": _activeSubnetInboundIf ?: @"",
+        @"configured_inbound_if": ([sr isKindOfClass:[NSDictionary class]] && sr[@"inbound_if"]) ? sr[@"inbound_if"] : @"auto",
+        @"masquerade": @(_subnetMasquerade),
+        @"active_routes": @(_activeSubnetRouteCount),
+        @"targets": _activeSubnetTargets ?: @[],
+        @"ip_forwarding": @(AGReadIpForwarding()),
+        @"ip_forwarding_managed": @(_flippedIpForwarding)
+    };
+}
+
 - (BOOL)applyConfig:(NSDictionary *)config error:(NSError **)error {
+    _lastConfig = [config copy];
     if (!_available) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGatePF" code:-32003 userInfo:@{ NSLocalizedDescriptionKey: @"PacketFilter unavailable" }];
@@ -274,12 +345,86 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
                         && [dnsOv[@"server"] isKindOfClass:[NSString class]] && [dnsOv[@"server"] length] > 0;
     NSArray<NSDictionary *> *portForwards = (enabled && [config[@"port_forwards"] isKindOfClass:[NSArray class]])
                                             ? config[@"port_forwards"] : @[];
+    NSArray<NSDictionary *> *dynForwards = (enabled && _dynamicPortForwards.count > 0) ? _dynamicPortForwards : @[];
 
-    // 1. Apply client block rules on bridge100
+    // Resolve VPN inbound subnet router targets
+    NSDictionary *sr = config[@"subnet_router"];
+    BOOL srEnabled = enabled && [sr isKindOfClass:[NSDictionary class]] && [sr[@"enabled"] boolValue];
+    BOOL srMasquerade = !sr[@"masquerade"] || [sr[@"masquerade"] boolValue];
+    NSString *srInbound = nil;
+    NSMutableArray<NSDictionary *> *resolvedSrTargets = [NSMutableArray array];
+
+    if (srEnabled) {
+        NSArray<NSDictionary *> *ifaces = AGListInterfaces();
+        NSMutableDictionary<NSString *, NSDictionary *> *byName = [NSMutableDictionary dictionary];
+        for (NSDictionary *info in ifaces) {
+            if (info[@"name"]) byName[info[@"name"]] = info;
+        }
+
+        NSString *cfgIn = [sr[@"inbound_if"] isKindOfClass:[NSString class]] ? sr[@"inbound_if"] : @"auto";
+        if ([cfgIn isEqualToString:@"auto"] || cfgIn.length == 0) {
+            for (NSDictionary *info in ifaces) {
+                NSString *name = info[@"name"];
+                if ([name hasPrefix:@"utun"] && [info[@"up"] boolValue] && [info[@"running"] boolValue] && [info[@"ipv4"] length] > 0) {
+                    srInbound = name;
+                    break;
+                }
+            }
+        } else if (if_nametoindex(cfgIn.UTF8String) != 0) {
+            srInbound = cfgIn;
+        }
+
+        NSArray *targets = [sr[@"targets"] isKindOfClass:[NSArray class]] ? sr[@"targets"] : @[@"en0"];
+        if (srInbound.length > 0) {
+            for (id item in targets) {
+                if (![item isKindOfClass:[NSString class]] || [item length] == 0) continue;
+                NSString *t = (NSString *)item;
+                NSString *cidr = nil;
+                NSString *outIf = nil;
+                NSString *outIp = nil;
+
+                if ([t containsString:@"/"]) {
+                    cidr = t;
+                    NSDictionary *en0 = byName[@"en0"];
+                    if (en0 && [en0[@"ipv4"] length] > 0) {
+                        outIf = @"en0";
+                        outIp = en0[@"ipv4"];
+                    }
+                } else {
+                    NSDictionary *info = byName[t];
+                    if (info && [info[@"ipv4"] length] > 0) {
+                        int prefix = [info[@"ipv4_prefix"] intValue];
+                        if (prefix <= 0) prefix = 24;
+                        cidr = AGComputeSubnetCIDR(info[@"ipv4"], prefix);
+                        outIf = t;
+                        outIp = info[@"ipv4"];
+                    }
+                }
+                if (cidr.length > 0 && outIf.length > 0) {
+                    [resolvedSrTargets addObject:@{
+                        @"target": t,
+                        @"cidr": cidr,
+                        @"out_if": outIf,
+                        @"out_ip": outIp ?: @""
+                    }];
+                }
+            }
+        }
+        [self ensureIpForwarding:(resolvedSrTargets.count > 0)];
+    } else {
+        [self ensureIpForwarding:NO];
+    }
+    _activeSubnetInboundIf = srInbound;
+    _activeSubnetTargets = [resolvedSrTargets copy];
+    _subnetMasquerade = srMasquerade;
+
+    // 1. Apply client block rules on bridge100 + subnet router pass rules
     NSUInteger blockApplied = 0;
+    NSUInteger srApplied = 0;
+    BOOL hasFilterRules = (blockedIps.count > 0 || resolvedSrTargets.count > 0);
     if (_filterUser) {
         _PFUserClearRules(_filterUser);
-        if (blockedIps.count > 0 && _PFUserBeginRules(_filterUser)) {
+        if (hasFilterRules && _PFUserBeginRules(_filterUser)) {
             for (NSString *ip in blockedIps) {
                 if (![ip isKindOfClass:[NSString class]] || ip.length == 0) continue;
                 ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
@@ -297,16 +442,37 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
                 xpc_release(rule);
                 blockApplied++;
             }
+
+            for (NSDictionary *rt in resolvedSrTargets) {
+                NSString *cidr = rt[@"cidr"];
+                ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_uint64(rule, _kPFAction, AG_PF_PASS);
+                xpc_dictionary_set_uint64(rule, _kPFDirection, AG_PF_IN);
+                xpc_dictionary_set_string(rule, _kPFInterface, srInbound.UTF8String);
+                xpc_dictionary_set_uint64(rule, _kPFFamily, AF_INET);
+
+                ag_xpc_object_t to = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_string(to, _kPFSubAddress, cidr.UTF8String);
+                xpc_dictionary_set_value(rule, _kPFTo, to);
+                xpc_release(to);
+
+                _PFUserAddRule(_filterUser, rule, NULL);
+                xpc_release(rule);
+                srApplied++;
+            }
             _PFUserCommitRules(_filterUser);
         }
     }
     _activeBlockCount = blockApplied;
+    _activeSubnetRouteCount = srApplied;
 
-    // 2. Apply NAT/RDR rules: transparent redirect, DNS override, and port forwarding
+    // 2. Apply NAT/RDR rules: transparent redirect, DNS override, static+NAT-PMP port forwarding, and subnet router masquerade
     NSUInteger rdrApplied = 0;
     NSUInteger dnsApplied = 0;
-    NSUInteger fwdApplied = 0;
-    BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || portForwards.count > 0);
+    __block NSUInteger fwdApplied = 0;
+    __block NSUInteger natpmpApplied = 0;
+    BOOL hasSrNat = (srMasquerade && resolvedSrTargets.count > 0);
+    BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || portForwards.count > 0 || dynForwards.count > 0 || hasSrNat);
     if (_mapUser) {
         _PFUserClearRules(_mapUser);
         if (hasAnyMapRules && _PFUserBeginRules(_mapUser)) {
@@ -390,16 +556,16 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
                 }
             }
 
-            // 2c. Port forwarding (DNAT from uplink/specified interface -> LAN client)
-            for (NSDictionary *f in portForwards) {
-                if (![f isKindOfClass:[NSDictionary class]]) continue;
-                if (f[@"enabled"] && ![f[@"enabled"] boolValue]) continue;
+            // 2c. Static port forwarding + dynamic NAT-PMP/PCP port forwards
+            void (^addForwardRule)(NSDictionary *, BOOL) = ^(NSDictionary *f, BOOL isDynamic) {
+                if (![f isKindOfClass:[NSDictionary class]]) return;
+                if (f[@"enabled"] && ![f[@"enabled"] boolValue]) return;
                 NSString *inIf = [f[@"in_iface"] isKindOfClass:[NSString class]] && [f[@"in_iface"] length] > 0
                                  ? f[@"in_iface"] : @"en0";
                 uint16_t listenPort = (uint16_t)[f[@"listen_port"] unsignedShortValue];
                 NSString *targetIp = [f[@"target_ip"] isKindOfClass:[NSString class]] ? f[@"target_ip"] : @"";
                 uint16_t targetPort = (uint16_t)[f[@"target_port"] unsignedShortValue];
-                if (listenPort == 0 || targetIp.length == 0 || targetPort == 0) continue;
+                if (listenPort == 0 || targetIp.length == 0 || targetPort == 0) return;
 
                 NSString *proto = [f[@"proto"] isKindOfClass:[NSString class]] ? f[@"proto"] : @"tcp";
                 uint64_t ipProto = [proto isEqualToString:@"udp"] ? IPPROTO_UDP : IPPROTO_TCP;
@@ -425,7 +591,42 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
 
                 _PFUserAddRule(_mapUser, rule, NULL);
                 xpc_release(rule);
-                fwdApplied++;
+                if (isDynamic) {
+                    natpmpApplied++;
+                } else {
+                    fwdApplied++;
+                }
+            };
+            for (NSDictionary *f in portForwards) addForwardRule(f, NO);
+            for (NSDictionary *f in dynForwards) addForwardRule(f, YES);
+
+            // 2d. VPN inbound subnet router source masquerade (NAT OUT on target interface)
+            if (hasSrNat) {
+                for (NSDictionary *rt in resolvedSrTargets) {
+                    NSString *outIf = rt[@"out_if"];
+                    NSString *outIp = rt[@"out_ip"];
+                    NSString *cidr = rt[@"cidr"];
+                    if (outIf.length == 0 || outIp.length == 0 || cidr.length == 0) continue;
+
+                    ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_uint64(rule, _kPFAction, AG_PF_NAT);
+                    xpc_dictionary_set_uint64(rule, _kPFDirection, AG_PF_OUT);
+                    xpc_dictionary_set_string(rule, _kPFInterface, outIf.UTF8String);
+                    xpc_dictionary_set_uint64(rule, _kPFFamily, AF_INET);
+
+                    ag_xpc_object_t to = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_string(to, _kPFSubAddress, cidr.UTF8String);
+                    xpc_dictionary_set_value(rule, _kPFTo, to);
+                    xpc_release(to);
+
+                    ag_xpc_object_t nat = xpc_dictionary_create(NULL, NULL, 0);
+                    xpc_dictionary_set_string(nat, _kPFSubAddress, outIp.UTF8String);
+                    xpc_dictionary_set_value(rule, _kPFNATRDRAddress, nat);
+                    xpc_release(nat);
+
+                    _PFUserAddRule(_mapUser, rule, NULL);
+                    xpc_release(rule);
+                }
             }
 
             _PFUserCommitRules(_mapUser);
@@ -434,20 +635,27 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     _activeRedirectCount = rdrApplied;
     _activeDnsOverrideCount = dnsApplied;
     _activePortForwardCount = fwdApplied;
+    _activeNatPmpForwardCount = natpmpApplied;
 
-    AGLog(@"PFEngine applied: blocked=%lu redirects=%lu dns=%lu forwards=%lu",
+    AGLog(@"PFEngine applied: blocked=%lu redirects=%lu dns=%lu forwards=%lu natpmp=%lu subnet_routes=%lu",
           (unsigned long)_activeBlockCount, (unsigned long)_activeRedirectCount,
-          (unsigned long)_activeDnsOverrideCount, (unsigned long)_activePortForwardCount);
+          (unsigned long)_activeDnsOverrideCount, (unsigned long)_activePortForwardCount,
+          (unsigned long)_activeNatPmpForwardCount, (unsigned long)_activeSubnetRouteCount);
     return YES;
 }
 
 - (void)clearAll {
     if (_filterUser && _PFUserClearRules) _PFUserClearRules(_filterUser);
     if (_mapUser && _PFUserClearRules) _PFUserClearRules(_mapUser);
+    [self ensureIpForwarding:NO];
     _activeBlockCount = 0;
     _activeRedirectCount = 0;
     _activeDnsOverrideCount = 0;
     _activePortForwardCount = 0;
+    _activeNatPmpForwardCount = 0;
+    _activeSubnetRouteCount = 0;
+    _activeSubnetInboundIf = nil;
+    _activeSubnetTargets = nil;
 }
 
 - (NSArray<NSDictionary *> *)snapshotStatesWithFilter:(NSDictionary *)filter error:(NSError **)error {

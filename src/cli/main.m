@@ -18,6 +18,9 @@ static void AGPrintUsage(void) {
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
            "  tls-snoop  start [if] [sec] | stop | status | logs [limit] | clear\n"
            "  mdns       on | off | status\n"
+           "  subnet-router on | off | status | inbound <auto|utunX> | targets <t1,t2> | masquerade <on|off> | exclude-utun <utunX|clear>\n"
+           "  natpmp     on | off | status | clear | external <auto|if>\n"
+           "  usb-wan    on | off | status | mode <nat|bridge> | auto-hotspot <on|off>\n"
            "  power      status | mode <system|custom> | threshold <pct> | pause-heavy <on|off> | disable-hotspot <on|off>\n"
            "  neigh      list [if]\n"
            "  ndp        list [if]\n"
@@ -764,6 +767,66 @@ int main(int argc, const char *argv[]) {
                 method = @"wifi.scan";
                 viewMode = @"wifi.scan";
             }
+        } else if ([cmd isEqualToString:@"subnet-router"] && args.count >= 2) {
+            if ([sub isEqualToString:@"status"]) {
+                method = @"subnet_router.status";
+                viewMode = @"subnet_router";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"subnet_router.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"subnet_router";
+            } else if ([sub isEqualToString:@"inbound"] && args.count >= 3) {
+                method = @"subnet_router.set";
+                params = @{ @"inbound_if": args[2] };
+                viewMode = @"subnet_router";
+            } else if ([sub isEqualToString:@"targets"] && args.count >= 3) {
+                NSArray *t = [args[2] componentsSeparatedByString:@","];
+                method = @"subnet_router.set";
+                params = @{ @"targets": t };
+                viewMode = @"subnet_router";
+            } else if ([sub isEqualToString:@"masquerade"] && args.count >= 3) {
+                method = @"subnet_router.set";
+                params = @{ @"masquerade": @([args[2] isEqualToString:@"on"] || [args[2] isEqualToString:@"true"] || [args[2] isEqualToString:@"1"]) };
+                viewMode = @"subnet_router";
+            } else if ([sub isEqualToString:@"exclude-utun"] && args.count >= 3) {
+                method = @"subnet_router.set";
+                NSArray *ex = [args[2] isEqualToString:@"clear"] ? @[] : [args[2] componentsSeparatedByString:@","];
+                params = @{ @"excluded_utuns": ex };
+                viewMode = @"subnet_router";
+            }
+        } else if ([cmd isEqualToString:@"natpmp"] && args.count >= 2) {
+            if ([sub isEqualToString:@"status"]) {
+                method = @"natpmp.status";
+                viewMode = @"natpmp";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"natpmp.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"natpmp";
+            } else if ([sub isEqualToString:@"clear"]) {
+                method = @"natpmp.clear";
+                viewMode = @"natpmp";
+            } else if ([sub isEqualToString:@"external"] && args.count >= 3) {
+                method = @"natpmp.set";
+                params = @{ @"external_if": args[2] };
+                viewMode = @"natpmp";
+            }
+        } else if ([cmd isEqualToString:@"usb-wan"] && args.count >= 2) {
+            if ([sub isEqualToString:@"status"]) {
+                method = @"usb_wan.status";
+                viewMode = @"usb_wan";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"usb_wan.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"usb_wan";
+            } else if ([sub isEqualToString:@"mode"] && args.count >= 3) {
+                method = @"usb_wan.set";
+                params = @{ @"mode": args[2] };
+                viewMode = @"usb_wan";
+            } else if ([sub isEqualToString:@"auto-hotspot"] && args.count >= 3) {
+                method = @"usb_wan.set";
+                params = @{ @"auto_hotspot": @([args[2] isEqualToString:@"on"] || [args[2] isEqualToString:@"true"] || [args[2] isEqualToString:@"1"]) };
+                viewMode = @"usb_wan";
+            }
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([sub isEqualToString:@"get"]) {
                 method = @"config.get";
@@ -1247,6 +1310,66 @@ int main(int argc, const char *argv[]) {
             } else {
                 printf("wol error: %s\n", [res[@"error"] UTF8String] ?: "failed");
             }
+        } else if ([viewMode isEqualToString:@"subnet_router"]) {
+            printf("subnet_router:    %s\n", [res[@"enabled"] boolValue] ? "ON" : "OFF");
+            printf("inbound_if:       %s (configured=%s)\n",
+                   [res[@"inbound_if"] length] ? [res[@"inbound_if"] UTF8String] : "(none)",
+                   [res[@"configured_inbound_if"] UTF8String] ?: "auto");
+            printf("masquerade:       %s  (ip.forwarding=%s)\n",
+                   [res[@"masquerade"] boolValue] ? "ON" : "OFF",
+                   [res[@"ip_forwarding"] boolValue] ? "1" : "0");
+            NSArray *targets = res[@"targets"];
+            if (targets.count > 0) {
+                printf("active_targets (%lu):\n", (unsigned long)targets.count);
+                for (NSDictionary *t in targets) {
+                    printf("  %-12s -> %-18s via %s (%s)\n",
+                           [t[@"target"] UTF8String] ?: "-",
+                           [t[@"cidr"] UTF8String] ?: "-",
+                           [t[@"out_if"] UTF8String] ?: "-",
+                           [t[@"out_ip"] UTF8String] ?: "-");
+                }
+            }
+            NSArray *utuns = res[@"utuns"];
+            if (utuns.count > 0) {
+                printf("active_utuns (%lu):\n", (unsigned long)utuns.count);
+                for (NSDictionary *u in utuns) {
+                    printf("  %-10s %-16s role=%s%s\n",
+                           [u[@"name"] UTF8String] ?: "-",
+                           [u[@"ipv4"] length] ? [u[@"ipv4"] UTF8String] : ([u[@"ipv6"] UTF8String] ?: "-"),
+                           [u[@"role"] UTF8String] ?: "-",
+                           [u[@"excluded_from_uplink"] boolValue] ? " [excluded]" : "");
+                }
+            }
+        } else if ([viewMode isEqualToString:@"natpmp"]) {
+            printf("natpmp/pcp:       %s (UDP :%ld, listen_if=%s)\n",
+                   [res[@"enabled"] boolValue] ? "ON" : "OFF",
+                   (long)[res[@"port"] integerValue],
+                   [res[@"listen_if"] UTF8String] ?: "bridge100");
+            printf("external:         %s (%s)\n",
+                   [res[@"external_if"] UTF8String] ?: "-",
+                   [res[@"external_ip"] UTF8String] ?: "-");
+            NSArray *leases = res[@"leases"];
+            printf("active_leases:    %lu / %ld\n", (unsigned long)leases.count, (long)[res[@"max_leases"] integerValue]);
+            for (NSDictionary *l in leases) {
+                printf("  [%s] %-4s %s:%ld -> %s:%ld (%lds left)\n",
+                       [l[@"protocol"] UTF8String] ?: "natpmp",
+                       [l[@"proto"] UTF8String] ?: "tcp",
+                       [l[@"external_if"] UTF8String] ?: "-",
+                       (long)[l[@"external_port"] integerValue],
+                       [l[@"client_ip"] UTF8String] ?: "-",
+                       (long)[l[@"internal_port"] integerValue],
+                       (long)[l[@"remaining_sec"] integerValue]);
+            }
+        } else if ([viewMode isEqualToString:@"usb_wan"]) {
+            printf("usb_wan:          %s (mode=%s, auto_hotspot=%s)\n",
+                   [res[@"enabled"] boolValue] ? "ON" : "OFF",
+                   [res[@"mode"] UTF8String] ?: "nat",
+                   [res[@"auto_hotspot"] boolValue] ? "ON" : "OFF");
+            printf("engaged:          %s", [res[@"engaged"] boolValue] ? "YES" : "NO");
+            if ([res[@"usb_iface"] length]) {
+                printf(" (%s, %s)", [res[@"usb_iface"] UTF8String], [res[@"usb_ipv4"] UTF8String] ?: "-");
+            }
+            printf("\n");
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
             printf("password:         %s (%ld chars)\n",
                    [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",

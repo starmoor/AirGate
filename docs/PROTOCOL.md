@@ -287,6 +287,21 @@ Interface-bound classic diagnostic tools:
 - `network.traceroute`: `{ "host": "223.5.5.5", "interface": "en0", "max_hops": 20, "timeout_ms": 1000 }` -> `{ "reached", "hops": [{ "hop", "ip", "rtt_ms", "timeout" }] }`
 - `network.wol`: `{ "mac": "aa:bb:cc:dd:ee:ff", "interface": "en0", "broadcast": "", "port": 9 }` -> `{ "ok": true, "sent": true, "broadcast": "192.168.2.255", "bytes": 102 }`
 
+### `subnet_router.status` / `subnet_router.set`
+VPN inbound subnet routing (`utun*` -> local `en0`/`bridge100` or custom CIDR via PF pass + source masquerade NAT + `net.inet.ip.forwarding=1`) and multi-`utun` uplink exclusion (`uplink.excluded_utuns`):
+- `subnet_router.set`: `{ "enabled": true, "inbound_if": "auto", "targets": ["en0"], "masquerade": true, "excluded_utuns": [] }`
+- **Result**: `{ "enabled", "inbound_if", "configured_inbound_if", "masquerade", "active_routes", "targets": [...], "ip_forwarding", "utuns": [...] }`
+
+### `natpmp.status` / `natpmp.set` / `natpmp.clear`
+Opt-in RFC 6886 (NAT-PMP v0) and RFC 6887 (PCP v2 MAP) UDP `:5351` automatic port-mapping server backed by dynamic `AGPfEngine` DNAT rules:
+- `natpmp.set`: `{ "enabled": true, "listen_if": "bridge100", "external_if": "auto", "max_leases": 64, "max_lifetime_sec": 7200 }`
+- **Result**: `{ "enabled", "port": 5351, "listen_if", "external_if", "external_ip", "active_leases", "leases": [...] }`
+
+### `usb_wan.status` / `usb_wan.set`
+Opt-in event-driven (`SCDynamicStore`) USB Ethernet WAN takeover watcher (portable travel-router mode):
+- `usb_wan.set`: `{ "enabled": true, "mode": "nat" | "bridge", "auto_hotspot": true }`
+- **Result**: `{ "enabled", "engaged", "mode", "auto_hotspot", "usb_iface", "usb_ipv4", "saved_uplink_mode" }`
+
 ## Error Codes
 
 | Code | Meaning |

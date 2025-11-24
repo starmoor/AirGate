@@ -12,6 +12,7 @@
 #import "AGHotspotController.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
+#import "AGNatPmpServer.h"
 #import "AGNetConfigManager.h"
 #import "AGPaths.h"
 #import "AGPfEngine.h"
@@ -19,6 +20,7 @@
 #import "AGRpcServer.h"
 #import "AGTelemetry.h"
 #import "AGTlsSnooper.h"
+#import "AGUsbWanWatcher.h"
 #import "AGWiFiRadio.h"
 
 static AGRpcServer *gServer = nil;
@@ -67,6 +69,16 @@ int main(int argc, const char *argv[]) {
         AGNetConfigManager *netConfig = [[AGNetConfigManager alloc] init];
         [netConfig applyConfig:cfg];
 
+        AGNatPmpServer *natPmpServer = [[AGNatPmpServer alloc] init];
+        natPmpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
+            [pfEngine setDynamicPortForwards:pfForwards];
+        };
+        [natPmpServer applyConfig:cfg];
+
+        AGUsbWanWatcher *usbWanWatcher = [[AGUsbWanWatcher alloc] init];
+        usbWanWatcher.bridgeManager = bridgeManager;
+        usbWanWatcher.hotspotController = hotspotController;
+
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
         gServer.pfEngine = pfEngine;
@@ -84,8 +96,20 @@ int main(int argc, const char *argv[]) {
         gServer.egressInspector = egressInspector;
         gServer.diagnostics = diagnostics;
         gServer.netConfig = netConfig;
+        gServer.natPmpServer = natPmpServer;
+        gServer.usbWanWatcher = usbWanWatcher;
 
         __weak AGRpcServer *weakServer = gServer;
+        natPmpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        usbWanWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        usbWanWatcher.onConfigMutated = ^(NSDictionary *updatedConfig) {
+            [weakServer applyRuntimeConfig:updatedConfig];
+        };
+        [usbWanWatcher applyConfig:cfg];
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };
@@ -137,6 +161,8 @@ int main(int argc, const char *argv[]) {
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
             [powerGuard stop];
+            [usbWanWatcher stop];
+            [natPmpServer stop];
             [mdnsReflector stop];
             [tlsSnooper stop];
             [dnsSnooper stop];

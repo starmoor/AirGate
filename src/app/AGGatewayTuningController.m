@@ -3,7 +3,8 @@
 #import "AGRpcClient.h"
 
 typedef NS_ENUM(NSInteger, AGTuningSection) {
-    AGTuningSectionKnobs = 0,
+    AGTuningSectionServices = 0,
+    AGTuningSectionKnobs,
     AGTuningSectionStats,
     AGTuningSectionReset,
     AGTuningSectionCount
@@ -11,6 +12,9 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 @implementation AGGatewayTuningController {
     NSDictionary *_snap;
+    NSDictionary *_natpmp;
+    NSDictionary *_subnetRouter;
+    NSDictionary *_usbWan;
 }
 
 - (instancetype)init {
@@ -31,8 +35,14 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 - (void)refreshData {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *res = AGRpcCall(@"gateway.tuning", @{}, nil)[@"result"];
+        NSDictionary *np  = AGRpcCall(@"natpmp.status", @{}, nil)[@"result"];
+        NSDictionary *sr  = AGRpcCall(@"subnet_router.status", @{}, nil)[@"result"];
+        NSDictionary *uw  = AGRpcCall(@"usb_wan.status", @{}, nil)[@"result"];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_snap = res ?: @{};
+            self->_natpmp = np ?: @{};
+            self->_subnetRouter = sr ?: @{};
+            self->_usbWan = uw ?: @{};
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
@@ -82,6 +92,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
+        case AGTuningSectionServices: return AGL(@"边缘网关服务", @"Edge Gateway Services");
         case AGTuningSectionKnobs: return AGL(@"XNU 内核转发与 TCP 参数", @"XNU Kernel TCP/IP Parameters");
         case AGTuningSectionStats: return AGL(@"内核协议栈实时状态", @"XNU Stack Telemetry");
         default: return nil;
@@ -89,6 +100,10 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == AGTuningSectionServices) {
+        return AGL(@"按需开启：NAT-PMP/PCP 自动端口映射、VPN 入站子网路由、USB 有线便携路由。",
+                   @"Opt-in gateway services: NAT-PMP/PCP port mapping, VPN inbound subnet router, USB wired travel router.");
+    }
     if (section == AGTuningSectionKnobs) {
         return AGL(@"直接读写 XNU 内核 sysctl，重启 daemon 或恢复默认设置时自动还原系统初始值。",
                    @"Reads and writes XNU kernel sysctls directly; original system defaults are restored on reset.");
@@ -98,6 +113,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
+        case AGTuningSectionServices: return 3;
         case AGTuningSectionKnobs: return 7;
         case AGTuningSectionStats: return 4;
         case AGTuningSectionReset: return 1;
@@ -119,6 +135,42 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
     }
 
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+
+    if (indexPath.section == AGTuningSectionServices) {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        if (indexPath.row == 0) {
+            cell.textLabel.text = @"NAT-PMP / PCP";
+            BOOL on = [_natpmp[@"enabled"] boolValue];
+            NSInteger leases = [_natpmp[@"active_leases"] integerValue];
+            cell.detailTextLabel.text = on
+                ? [NSString stringWithFormat:AGL(@"运行中 · %ld 条映射", @"ON · %ld leases"), (long)leases]
+                : AGL(@"已关闭", @"Off");
+            if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+        } else if (indexPath.row == 1) {
+            cell.textLabel.text = AGL(@"VPN 入站子网路由", @"VPN Subnet Router");
+            BOOL on = [_subnetRouter[@"enabled"] boolValue];
+            NSString *inIf = [_subnetRouter[@"inbound_if"] length] ? _subnetRouter[@"inbound_if"] : (_subnetRouter[@"configured_inbound_if"] ?: @"auto");
+            NSInteger routes = [_subnetRouter[@"active_routes"] integerValue];
+            cell.detailTextLabel.text = on
+                ? [NSString stringWithFormat:@"%@ · %ld %@", inIf, (long)routes, AGL(@"条", @"routes")]
+                : AGL(@"已关闭", @"Off");
+            if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+        } else {
+            cell.textLabel.text = AGL(@"USB 有线便携路由", @"USB Wired Travel Router");
+            BOOL on = [_usbWan[@"enabled"] boolValue];
+            BOOL eng = [_usbWan[@"engaged"] boolValue];
+            NSString *mode = [_usbWan[@"mode"] isEqualToString:@"bridge"] ? @"L2" : @"NAT";
+            if (eng) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", _usbWan[@"usb_iface"] ?: @"USB", mode];
+                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            } else {
+                cell.detailTextLabel.text = on
+                    ? [NSString stringWithFormat:AGL(@"待命 (%@)", @"Armed (%@)"), mode]
+                    : AGL(@"已关闭", @"Off");
+            }
+        }
+        return cell;
+    }
 
     if (indexPath.section == AGTuningSectionKnobs) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -191,6 +243,12 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
             @"tcp_autorcvbufmax": @0,
             @"tcp_autosndbufmax": @0
         }];
+        return;
+    }
+    if (indexPath.section == AGTuningSectionServices) {
+        if (indexPath.row == 0) [self presentNatPmpSheet];
+        else if (indexPath.row == 1) [self presentSubnetRouterSheet];
+        else [self presentUsbWanSheet];
         return;
     }
     if (indexPath.section != AGTuningSectionKnobs) return;
@@ -312,6 +370,107 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         if (txt.length > 0) {
             [self applyPatch:@{ key: @(txt.integerValue) }];
         }
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)callServiceRpc:(NSString *)method params:(NSDictionary *)params {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AGRpcCall(method, params, nil);
+        [self refreshData];
+    });
+}
+
+- (void)presentNatPmpSheet {
+    BOOL on = [_natpmp[@"enabled"] boolValue];
+    NSArray *leases = [_natpmp[@"leases"] isKindOfClass:[NSArray class]] ? _natpmp[@"leases"] : @[];
+    NSString *msg = [NSString stringWithFormat:@"UDP :5351 · %@ (%@) · %lu %@",
+                     _natpmp[@"external_if"] ?: @"auto",
+                     _natpmp[@"external_ip"] ?: @"-",
+                     (unsigned long)leases.count,
+                     AGL(@"条动态映射", @"active leases")];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"NAT-PMP / PCP"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭服务", @"Disable") : AGL(@"开启服务", @"Enable"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"natpmp.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    if (leases.count > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空动态映射", @"Clear Dynamic Leases")
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(UIAlertAction *a) {
+            [self callServiceRpc:@"natpmp.clear" params:@{}];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentSubnetRouterSheet {
+    BOOL on = [_subnetRouter[@"enabled"] boolValue];
+    BOOL masq = !_subnetRouter[@"masquerade"] || [_subnetRouter[@"masquerade"] boolValue];
+    NSString *msg = [NSString stringWithFormat:@"Inbound: %@ · Masquerade: %@ · ip.forwarding=%@",
+                     [_subnetRouter[@"inbound_if"] length] ? _subnetRouter[@"inbound_if"] : (_subnetRouter[@"configured_inbound_if"] ?: @"auto"),
+                     masq ? @"ON" : @"OFF",
+                     [_subnetRouter[@"ip_forwarding"] boolValue] ? @"1" : @"0"];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"VPN 入站子网路由", @"VPN Subnet Router")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭子网路由", @"Disable") : AGL(@"开启子网路由", @"Enable"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"subnet_router.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"目标网段：仅 Wi-Fi (en0)", @"Target: Wi-Fi LAN (en0)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"subnet_router.set" params:@{ @"targets": @[@"en0"] }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"目标网段：Wi-Fi + 热点 (en0, bridge100)", @"Target: en0 + bridge100")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"subnet_router.set" params:@{ @"targets": @[@"en0", @"bridge100"] }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(masq ? AGL(@"关闭源地址伪装 (NAT)", @"Disable Masquerade") : AGL(@"开启源地址伪装 (NAT)", @"Enable Masquerade"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"subnet_router.set" params:@{ @"masquerade": @(!masq) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentUsbWanSheet {
+    BOOL on = [_usbWan[@"enabled"] boolValue];
+    BOOL isBridge = [_usbWan[@"mode"] isEqualToString:@"bridge"];
+    BOOL autoHs = !_usbWan[@"auto_hotspot"] || [_usbWan[@"auto_hotspot"] boolValue];
+    NSString *msg = [NSString stringWithFormat:AGL(@"插入 USB 网卡自动切为上联。模式: %@ · 自动开热点: %@", @"Auto-takeover USB Ethernet as WAN. Mode: %@ · Auto-Hotspot: %@"),
+                     isBridge ? @"L2 Bridge" : @"NAT", autoHs ? @"ON" : @"OFF"];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"USB 有线便携路由", @"USB Wired Travel Router")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭自动接管", @"Disable") : AGL(@"开启自动接管", @"Enable"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"usb_wan.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"NAT 路由模式", @"NAT Router Mode")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"usb_wan.set" params:@{ @"mode": @"nat" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"L2 透明桥接模式", @"L2 Transparent Bridge")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"usb_wan.set" params:@{ @"mode": @"bridge" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(autoHs ? AGL(@"关闭插线自动开热点", @"Disable Auto-Hotspot") : AGL(@"开启插线自动开热点", @"Enable Auto-Hotspot"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"usb_wan.set" params:@{ @"auto_hotspot": @(!autoHs) }];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
