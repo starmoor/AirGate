@@ -89,6 +89,18 @@ NSDictionary *AGConfigDefault(void) {
             @"mode": @"nat",
             @"auto_hotspot": @YES
         },
+        @"local_dns": @{
+            @"enabled": @NO,
+            @"domain": @"lan",
+            @"listen_port": @5354,
+            @"upstream": @"223.5.5.5",
+            @"auto_dhcp_hosts": @YES,
+            @"hosts": @{}
+        },
+        @"ipv6_gateway": @{
+            @"enabled": @NO,
+            @"upstream_if": @"auto"
+        },
         @"capture": @{
             @"enabled": @NO
         }

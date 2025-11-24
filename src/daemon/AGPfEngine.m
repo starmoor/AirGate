@@ -343,6 +343,10 @@ static BOOL AGReadIpForwarding(void) {
     NSDictionary *dnsOv = config[@"dns_override"];
     BOOL dnsOvEnabled = enabled && [dnsOv isKindOfClass:[NSDictionary class]] && [dnsOv[@"enabled"] boolValue]
                         && [dnsOv[@"server"] isKindOfClass:[NSString class]] && [dnsOv[@"server"] length] > 0;
+    NSDictionary *localDns = config[@"local_dns"];
+    BOOL localDnsEnabled = enabled && [localDns isKindOfClass:[NSDictionary class]] && [localDns[@"enabled"] boolValue];
+    NSInteger localDnsPort = [localDns[@"listen_port"] integerValue];
+    if (localDnsPort < 1024 || localDnsPort > 65535) localDnsPort = 5354;
     NSArray<NSDictionary *> *portForwards = (enabled && [config[@"port_forwards"] isKindOfClass:[NSArray class]])
                                             ? config[@"port_forwards"] : @[];
     NSArray<NSDictionary *> *dynForwards = (enabled && _dynamicPortForwards.count > 0) ? _dynamicPortForwards : @[];
@@ -472,7 +476,7 @@ static BOOL AGReadIpForwarding(void) {
     __block NSUInteger fwdApplied = 0;
     __block NSUInteger natpmpApplied = 0;
     BOOL hasSrNat = (srMasquerade && resolvedSrTargets.count > 0);
-    BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || portForwards.count > 0 || dynForwards.count > 0 || hasSrNat);
+    BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || localDnsEnabled || portForwards.count > 0 || dynForwards.count > 0 || hasSrNat);
     if (_mapUser) {
         _PFUserClearRules(_mapUser);
         if (hasAnyMapRules && _PFUserBeginRules(_mapUser)) {
@@ -524,8 +528,38 @@ static BOOL AGReadIpForwarding(void) {
                 }
             }
 
-            // 2b. Transparent DNS hijack on bridge100 (UDP + TCP 53 -> custom DNS)
-            if (dnsOvEnabled) {
+            // 2b. Transparent DNS hijack on bridge100 (local_dns takes priority over dns_override)
+            if (localDnsEnabled) {
+                NSString *targetIp = @"127.0.0.1";
+                for (NSDictionary *info in AGListInterfaces()) {
+                    if ([info[@"name"] isEqualToString:@"bridge100"] && [info[@"ipv4"] length] > 0) {
+                        targetIp = info[@"ipv4"];
+                        break;
+                    }
+                }
+                ag_xpc_object_t rule = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_uint64(rule, _kPFAction, AG_PF_RDR);
+                xpc_dictionary_set_uint64(rule, _kPFDirection, AG_PF_IN);
+                xpc_dictionary_set_string(rule, _kPFInterface, "bridge100");
+                xpc_dictionary_set_uint64(rule, _kPFFamily, AF_INET);
+                xpc_dictionary_set_uint64(rule, _kPFProtocol, IPPROTO_UDP);
+
+                ag_xpc_object_t to = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_uint64(to, _kPFSubLowPort, 53);
+                xpc_dictionary_set_uint64(to, _kPFSubPortOperator, AG_PF_OP_EQ);
+                xpc_dictionary_set_value(rule, _kPFTo, to);
+                xpc_release(to);
+
+                ag_xpc_object_t nat = xpc_dictionary_create(NULL, NULL, 0);
+                xpc_dictionary_set_string(nat, _kPFSubAddress, targetIp.UTF8String);
+                xpc_dictionary_set_uint64(nat, _kPFSubLowPort, (uint64_t)localDnsPort);
+                xpc_dictionary_set_value(rule, _kPFNATRDRAddress, nat);
+                xpc_release(nat);
+
+                _PFUserAddRule(_mapUser, rule, NULL);
+                xpc_release(rule);
+                dnsApplied++;
+            } else if (dnsOvEnabled) {
                 NSString *dnsServer = dnsOv[@"server"];
                 uint16_t dnsPort = (uint16_t)[dnsOv[@"port"] unsignedShortValue];
                 if (dnsPort == 0) dnsPort = 53;

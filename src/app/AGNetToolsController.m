@@ -91,7 +91,7 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         case AGToolsSectionProbe:
             return MAX((NSInteger)_probes.count, 1) + 1;
         case AGToolsSectionClassicTools:
-            return 4;
+            return 5;
         case AGToolsSectionDnsRoute:
             return 3;
         case AGToolsSectionStaticRoutes:
@@ -151,9 +151,12 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         } else if (indexPath.row == 2) {
             cell.textLabel.text = AGL(@"路由追踪 (Traceroute)", @"Traceroute");
             cell.detailTextLabel.text = @"Hop-by-Hop";
-        } else {
+        } else if (indexPath.row == 3) {
             cell.textLabel.text = AGL(@"局域网唤醒 (Wake-on-LAN)", @"Wake-on-LAN");
             cell.detailTextLabel.text = @"Magic Packet";
+        } else {
+            cell.textLabel.text = AGL(@"局域网 Bonjour 服务发现", @"Bonjour Service Browser");
+            cell.detailTextLabel.text = @"AirPlay / HomeKit / SMB";
         }
         return cell;
     }
@@ -279,7 +282,8 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         if (indexPath.row == 0) [self presentEgressPrompt];
         else if (indexPath.row == 1) [self presentPingPrompt];
         else if (indexPath.row == 2) [self presentTraceroutePrompt];
-        else [self presentWolPrompt];
+        else if (indexPath.row == 3) [self presentWolPrompt];
+        else [self presentBonjourBrowse];
         return;
     }
 
@@ -663,6 +667,34 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentBonjourBrowse {
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:AGL(@"正在扫描局域网服务...", @"Scanning Bonjour Services...")
+                                                                     message:AGL(@"探测 AirPlay / HomeKit / Matter / SMB / SSH", @"Probing AirPlay / HomeKit / Matter / SMB / SSH")
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:loading animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = AGRpcCall(@"mdns.browse", @{ @"timeout_ms": @1500 }, nil)[@"result"];
+            NSArray *svcs = [res[@"services"] isKindOfClass:[NSArray class]] ? res[@"services"] : @[];
+            NSMutableString *lines = [NSMutableString string];
+            if (svcs.count == 0) {
+                [lines appendString:AGL(@"未发现局域网 Bonjour 服务。", @"No Bonjour services discovered.")];
+            } else {
+                for (NSDictionary *s in svcs) {
+                    NSString *ip = [s[@"ipv4"] length] ? s[@"ipv4"] : ([s[@"ipv6"] length] ? s[@"ipv6"] : @"-");
+                    [lines appendFormat:@"• %@ (%@)\n  %@:%@\n",
+                     s[@"name"] ?: @"-", s[@"type"] ?: @"", ip, s[@"port"] ?: @0];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [loading dismissViewControllerAnimated:YES completion:^{
+                    NSString *title = [NSString stringWithFormat:@"%@ (%lu)", AGL(@"Bonjour 服务", @"Bonjour Services"), (unsigned long)svcs.count];
+                    [self presentResultAlertTitle:title message:lines];
+                }];
+            });
+        });
+    }];
 }
 
 @end

@@ -1,4 +1,5 @@
 #import "AGRpcServer.h"
+#import "AGBonjourBrowser.h"
 #import "AGBridgeManager.h"
 #import "AGCapture.h"
 #import "AGCellularRadio.h"
@@ -9,6 +10,8 @@
 #import "AGFailoverWatcher.h"
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
+#import "AGIpv6Gateway.h"
+#import "AGLocalDnsServer.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
 #import "AGNatPmpServer.h"
@@ -263,6 +266,8 @@ static void AGRestartMisdIfIdle(void) {
     [self.powerGuard applyConfig:cfg];
     [self.natPmpServer applyConfig:cfg];
     [self.usbWanWatcher applyConfig:cfg];
+    [self.localDnsServer applyConfig:cfg];
+    [self.ipv6Gateway applyConfig:cfg];
     if (!enabled) {
         AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, mDNS reflector, and snoopers released");
     }
@@ -313,6 +318,8 @@ static void AGRestartMisdIfIdle(void) {
         [self.tlsSnooper stop];
         [self.tlsSnooper clearLogs];
         [self.mdnsReflector stop];
+        [self.localDnsServer stop];
+        [self.ipv6Gateway stop];
         [self.natPmpServer stop];
         [self.usbWanWatcher stop];
         [self.failoverWatcher resetState];
@@ -1015,7 +1022,9 @@ static void AGRestartMisdIfIdle(void) {
         if (![self.netConfig syncStaticDhcpLeases:filtered error:&sErr]) {
             return [self errorResponse:reqId code:-32004 message:sErr.localizedDescription ?: @"Failed to sync static DHCP leases"];
         }
-        AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } }), nil);
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } });
+        AGConfigSave(updated, nil);
+        [self.localDnsServer applyConfig:updated];
         return [self okResponse:reqId result:@{ @"lease": entry, @"leases": filtered }];
     }
 
@@ -1035,7 +1044,9 @@ static void AGRestartMisdIfIdle(void) {
         if (![self.netConfig syncStaticDhcpLeases:filtered error:&sErr]) {
             return [self errorResponse:reqId code:-32004 message:sErr.localizedDescription ?: @"Failed to sync static DHCP leases"];
         }
-        AGConfigSave(AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } }), nil);
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"network": @{ @"static_dhcp_leases": filtered } });
+        AGConfigSave(updated, nil);
+        [self.localDnsServer applyConfig:updated];
         return [self okResponse:reqId result:@{ @"leases": filtered }];
     }
 
@@ -1258,6 +1269,104 @@ static void AGRestartMisdIfIdle(void) {
         [self applyRuntimeConfig:updated];
         NSDictionary *st = self.usbWanWatcher ? [self.usbWanWatcher status] : @{};
         [self publishEvent:@"usb_wan.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"mdns.browse"]) {
+        if (!self.bonjourBrowser) {
+            return [self errorResponse:reqId code:-32004 message:@"Bonjour browser unavailable"];
+        }
+        NSArray<NSString *> *types = [params[@"types"] isKindOfClass:[NSArray class]] ? params[@"types"] : nil;
+        NSInteger timeoutMs = params[@"timeout_ms"] ? [params[@"timeout_ms"] integerValue] : 1500;
+        return [self okResponse:reqId result:[self.bonjourBrowser browseWithTypes:types timeoutMs:timeoutMs]];
+    }
+
+    if ([method isEqualToString:@"local_dns.status"]) {
+        return [self okResponse:reqId result:(self.localDnsServer ? [self.localDnsServer status] : @{})];
+    }
+
+    if ([method isEqualToString:@"local_dns.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *ldPatch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) ldPatch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"domain"] isKindOfClass:[NSString class]]) ldPatch[@"domain"] = params[@"domain"];
+        if (params[@"listen_port"] != nil) ldPatch[@"listen_port"] = params[@"listen_port"];
+        if ([params[@"upstream"] isKindOfClass:[NSString class]]) ldPatch[@"upstream"] = params[@"upstream"];
+        if (params[@"auto_dhcp_hosts"] != nil) ldPatch[@"auto_dhcp_hosts"] = @([params[@"auto_dhcp_hosts"] boolValue]);
+        if ([params[@"hosts"] isKindOfClass:[NSDictionary class]]) ldPatch[@"hosts"] = params[@"hosts"];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"local_dns": ldPatch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.localDnsServer ? [self.localDnsServer status] : @{};
+        [self publishEvent:@"local_dns.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"local_dns.host_set"]) {
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"";
+        NSString *ip = [params[@"ip"] isKindOfClass:[NSString class]] ? params[@"ip"] : @"";
+        if (host.length == 0 || ip.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Required: host and ip"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *hosts = [([cur[@"local_dns"][@"hosts"] isKindOfClass:[NSDictionary class]] ? cur[@"local_dns"][@"hosts"] : @{}) mutableCopy];
+        hosts[host] = ip;
+        NSMutableDictionary *ld = [([cur[@"local_dns"] isKindOfClass:[NSDictionary class]] ? cur[@"local_dns"] : @{}) mutableCopy];
+        ld[@"hosts"] = hosts;
+        NSMutableDictionary *updated = [cur mutableCopy];
+        updated[@"local_dns"] = ld;
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self.localDnsServer applyConfig:updated];
+        NSDictionary *st = self.localDnsServer ? [self.localDnsServer status] : @{};
+        [self publishEvent:@"local_dns.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"local_dns.host_delete"]) {
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"";
+        if (host.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Required: host"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *hosts = [([cur[@"local_dns"][@"hosts"] isKindOfClass:[NSDictionary class]] ? cur[@"local_dns"][@"hosts"] : @{}) mutableCopy];
+        [hosts removeObjectForKey:host];
+        NSMutableDictionary *ld = [([cur[@"local_dns"] isKindOfClass:[NSDictionary class]] ? cur[@"local_dns"] : @{}) mutableCopy];
+        ld[@"hosts"] = hosts;
+        NSMutableDictionary *updated = [cur mutableCopy];
+        updated[@"local_dns"] = ld;
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self.localDnsServer applyConfig:updated];
+        NSDictionary *st = self.localDnsServer ? [self.localDnsServer status] : @{};
+        [self publishEvent:@"local_dns.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"ipv6_gateway.status"]) {
+        return [self okResponse:reqId result:(self.ipv6Gateway ? [self.ipv6Gateway status] : @{})];
+    }
+
+    if ([method isEqualToString:@"ipv6_gateway.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *v6Patch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) v6Patch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"upstream_if"] isKindOfClass:[NSString class]]) v6Patch[@"upstream_if"] = params[@"upstream_if"];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"ipv6_gateway": v6Patch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.ipv6Gateway ? [self.ipv6Gateway status] : @{};
+        [self publishEvent:@"ipv6_gateway.changed" data:st];
         return [self okResponse:reqId result:st];
     }
 

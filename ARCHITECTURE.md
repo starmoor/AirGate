@@ -28,6 +28,9 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGDnsSnooper.h,.m` | Opt-in lightweight BPF UDP/53 DNS query snooper (200-entry ring buffer, auto-timeout) | Daemon |
 | `src/daemon/AGTlsSnooper.h,.m` | Opt-in BPF TLS ClientHello SNI snooper (IPv4/IPv6, Ethernet/utun, 200-entry ring buffer, auto-timeout) | Daemon |
 | `src/daemon/AGMdnsReflector.h,.m` | Opt-in UDP `224.0.0.251:5353` mDNS/Bonjour reflector between `bridge100` and multicast-capable uplink (`en0`/USB) with loop prevention | Daemon |
+| `src/daemon/AGBonjourBrowser.h,.m` | On-demand DNS-SD / mDNS LAN service scanner (`_airplay._tcp`, `_hap._tcp`, `_matter._tcp`, `_smb._tcp`, `_ssh._tcp`, etc.) with zero idle overhead | Daemon |
+| `src/daemon/AGLocalDnsServer.h,.m` | Opt-in local LAN DNS resolver (`.lan` static hosts + auto-registered static DHCP leases + upstream forwarding, wired via PF `rdr` on `bridge100:53`) | Daemon |
+| `src/daemon/AGIpv6Gateway.h,.m` | Opt-in IPv6 gateway passthrough (upstream `/64` prefix SLAAC Router Advertisements on `bridge100`, NDP proxy, `net.inet6.ip6.forwarding` lifecycle) | Daemon |
 | `src/daemon/AGPowerGuard.h,.m` | Event-driven battery & iOS Low Power Mode guard (`IOKit` + Darwin notify); defaults to `system` (follow system) | Daemon |
 | `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
 | `src/daemon/AGBridgeManager.h,.m` | `bridge100` L2 MAC learning table, IPv6 NDP neighbors, and USB L2 bridge member attach/detach | Daemon |

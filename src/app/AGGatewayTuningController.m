@@ -15,6 +15,8 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
     NSDictionary *_natpmp;
     NSDictionary *_subnetRouter;
     NSDictionary *_usbWan;
+    NSDictionary *_localDns;
+    NSDictionary *_ipv6Gw;
 }
 
 - (instancetype)init {
@@ -38,11 +40,15 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         NSDictionary *np  = AGRpcCall(@"natpmp.status", @{}, nil)[@"result"];
         NSDictionary *sr  = AGRpcCall(@"subnet_router.status", @{}, nil)[@"result"];
         NSDictionary *uw  = AGRpcCall(@"usb_wan.status", @{}, nil)[@"result"];
+        NSDictionary *ld  = AGRpcCall(@"local_dns.status", @{}, nil)[@"result"];
+        NSDictionary *v6  = AGRpcCall(@"ipv6_gateway.status", @{}, nil)[@"result"];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_snap = res ?: @{};
             self->_natpmp = np ?: @{};
             self->_subnetRouter = sr ?: @{};
             self->_usbWan = uw ?: @{};
+            self->_localDns = ld ?: @{};
+            self->_ipv6Gw = v6 ?: @{};
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
@@ -101,8 +107,8 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == AGTuningSectionServices) {
-        return AGL(@"按需开启：NAT-PMP/PCP 自动端口映射、VPN 入站子网路由、USB 有线便携路由。",
-                   @"Opt-in gateway services: NAT-PMP/PCP port mapping, VPN inbound subnet router, USB wired travel router.");
+        return AGL(@"按需开启：NAT-PMP/PCP、VPN 入站子网路由、USB 便携路由、本地域名解析、IPv6 透传。",
+                   @"Opt-in gateway services: NAT-PMP/PCP, VPN subnet router, USB travel router, local DNS, IPv6 passthrough.");
     }
     if (section == AGTuningSectionKnobs) {
         return AGL(@"直接读写 XNU 内核 sysctl，重启 daemon 或恢复默认设置时自动还原系统初始值。",
@@ -113,7 +119,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGTuningSectionServices: return 3;
+        case AGTuningSectionServices: return 5;
         case AGTuningSectionKnobs: return 7;
         case AGTuningSectionStats: return 4;
         case AGTuningSectionReset: return 1;
@@ -155,7 +161,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                 ? [NSString stringWithFormat:@"%@ · %ld %@", inIf, (long)routes, AGL(@"条", @"routes")]
                 : AGL(@"已关闭", @"Off");
             if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-        } else {
+        } else if (indexPath.row == 2) {
             cell.textLabel.text = AGL(@"USB 有线便携路由", @"USB Wired Travel Router");
             BOOL on = [_usbWan[@"enabled"] boolValue];
             BOOL eng = [_usbWan[@"engaged"] boolValue];
@@ -167,6 +173,24 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                 cell.detailTextLabel.text = on
                     ? [NSString stringWithFormat:AGL(@"待命 (%@)", @"Armed (%@)"), mode]
                     : AGL(@"已关闭", @"Off");
+            }
+        } else if (indexPath.row == 3) {
+            cell.textLabel.text = AGL(@"本地域名解析 (.lan)", @"Local LAN DNS (.lan)");
+            BOOL on = [_localDns[@"enabled"] boolValue];
+            NSInteger cnt = [_localDns[@"host_count"] integerValue];
+            cell.detailTextLabel.text = on
+                ? [NSString stringWithFormat:@".%@ · %ld %@", _localDns[@"domain"] ?: @"lan", (long)cnt, AGL(@"条", @"hosts")]
+                : AGL(@"已关闭", @"Off");
+            if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+        } else {
+            cell.textLabel.text = AGL(@"IPv6 网关透传", @"IPv6 Gateway Passthrough");
+            BOOL on = [_ipv6Gw[@"enabled"] boolValue];
+            BOOL act = [_ipv6Gw[@"active"] boolValue];
+            if (act) {
+                cell.detailTextLabel.text = [_ipv6Gw[@"prefix"] length] ? _ipv6Gw[@"prefix"] : @"Active";
+                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            } else {
+                cell.detailTextLabel.text = on ? AGL(@"等待 IPv6 前缀", @"Waiting Prefix") : AGL(@"已关闭", @"Off");
             }
         }
         return cell;
@@ -248,7 +272,9 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
     if (indexPath.section == AGTuningSectionServices) {
         if (indexPath.row == 0) [self presentNatPmpSheet];
         else if (indexPath.row == 1) [self presentSubnetRouterSheet];
-        else [self presentUsbWanSheet];
+        else if (indexPath.row == 2) [self presentUsbWanSheet];
+        else if (indexPath.row == 3) [self presentLocalDnsSheet];
+        else [self presentIpv6GwSheet];
         return;
     }
     if (indexPath.section != AGTuningSectionKnobs) return;
@@ -471,6 +497,80 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
         [self callServiceRpc:@"usb_wan.set" params:@{ @"auto_hotspot": @(!autoHs) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentLocalDnsSheet {
+    BOOL on = [_localDns[@"enabled"] boolValue];
+    NSString *dom = _localDns[@"domain"] ?: @"lan";
+    NSString *up = _localDns[@"upstream"] ?: @"223.5.5.5";
+    NSString *msg = [NSString stringWithFormat:AGL(@"后缀: .%@ · 上游: %@ · 命中: %@ 次", @"Domain: .%@ · Upstream: %@ · Local hits: %@"),
+                     dom, up, _localDns[@"local_hits"] ?: @0];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"本地域名解析", @"Local LAN DNS")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭本地 DNS", @"Disable") : AGL(@"开启本地 DNS", @"Enable"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"local_dns.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"添加主机记录...", @"Add Host Record...")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        UIAlertController *p = [UIAlertController alertControllerWithTitle:AGL(@"添加本地域名记录", @"Add Local DNS Record")
+                                                                   message:AGL(@"例如 nas -> 192.168.2.10", @"e.g. nas -> 192.168.2.10")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [p addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"hostname (e.g. nas)";
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        [p addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"IPv4 / IPv6";
+            tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        }];
+        [p addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a2) {
+            NSString *h = p.textFields[0].text ?: @"";
+            NSString *ip = p.textFields[1].text ?: @"";
+            if (h.length && ip.length) {
+                [self callServiceRpc:@"local_dns.host_set" params:@{ @"host": h, @"ip": ip }];
+            }
+        }]];
+        [p addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:p animated:YES completion:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentIpv6GwSheet {
+    BOOL on = [_ipv6Gw[@"enabled"] boolValue];
+    NSString *prefix = [_ipv6Gw[@"prefix"] length] ? _ipv6Gw[@"prefix"] : AGL(@"无公网前缀", @"No global prefix");
+    NSString *msg = [NSString stringWithFormat:AGL(@"前缀: %@ · RA: %@ · NDP 代理: %@", @"Prefix: %@ · RA: %@ · NDP Proxied: %@"),
+                     prefix, _ipv6Gw[@"ra_sent"] ?: @0, _ipv6Gw[@"ndp_proxied"] ?: @0];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"IPv6 网关透传", @"IPv6 Gateway Passthrough")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭 IPv6 透传", @"Disable") : AGL(@"开启 IPv6 透传", @"Enable"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"ipv6_gateway.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"上游：自动探测 (auto)", @"Upstream: auto")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"ipv6_gateway.set" params:@{ @"upstream_if": @"auto" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"上游：仅 Wi-Fi (en0)", @"Upstream: en0")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"ipv6_gateway.set" params:@{ @"upstream_if": @"en0" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"上游：仅蜂窝 (pdp_ip0)", @"Upstream: pdp_ip0")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"ipv6_gateway.set" params:@{ @"upstream_if": @"pdp_ip0" }];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];

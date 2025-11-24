@@ -17,7 +17,9 @@ static void AGPrintUsage(void) {
            "  dns-hijack set <server> [port] | clear\n"
            "  dns-snoop  start [if] [sec] | stop | status | logs [limit]\n"
            "  tls-snoop  start [if] [sec] | stop | status | logs [limit] | clear\n"
-           "  mdns       on | off | status\n"
+           "  mdns       on | off | status | browse [types] [--timeout ms]\n"
+           "  local-dns  on | off | status | domain <d> | upstream <ip> | add <host> <ip> | del <host>\n"
+           "  ipv6-gw    on | off | status | upstream <auto|if>\n"
            "  subnet-router on | off | status | inbound <auto|utunX> | targets <t1,t2> | masquerade <on|off> | exclude-utun <utunX|clear>\n"
            "  natpmp     on | off | status | clear | external <auto|if>\n"
            "  usb-wan    on | off | status | mode <nat|bridge> | auto-hotspot <on|off>\n"
@@ -491,6 +493,19 @@ int main(int argc, const char *argv[]) {
             if (args.count == 1 || [sub isEqualToString:@"status"]) {
                 method = @"mdns.status";
                 viewMode = @"mdns.status";
+            } else if ([sub isEqualToString:@"browse"] || [sub isEqualToString:@"services"]) {
+                method = @"mdns.browse";
+                viewMode = @"mdns.browse";
+                NSMutableDictionary *p = [NSMutableDictionary dictionary];
+                if (args.count >= 3 && ![args[2] hasPrefix:@"--"]) {
+                    p[@"types"] = [args[2] componentsSeparatedByString:@","];
+                }
+                for (NSUInteger i = 2; i < args.count; i++) {
+                    if ([args[i] isEqualToString:@"--timeout"] && i + 1 < args.count) {
+                        p[@"timeout_ms"] = @(args[++i].integerValue);
+                    }
+                }
+                params = p;
             } else {
                 BOOL on = ([sub isEqualToString:@"on"] || [sub isEqualToString:@"1"] || [sub isEqualToString:@"true"]);
                 method = @"mdns.set";
@@ -826,6 +841,44 @@ int main(int argc, const char *argv[]) {
                 method = @"usb_wan.set";
                 params = @{ @"auto_hotspot": @([args[2] isEqualToString:@"on"] || [args[2] isEqualToString:@"true"] || [args[2] isEqualToString:@"1"]) };
                 viewMode = @"usb_wan";
+            }
+        } else if ([cmd isEqualToString:@"local-dns"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"local_dns.status";
+                viewMode = @"local_dns";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"local_dns.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"local_dns";
+            } else if ([sub isEqualToString:@"domain"] && args.count >= 3) {
+                method = @"local_dns.set";
+                params = @{ @"domain": args[2] };
+                viewMode = @"local_dns";
+            } else if ([sub isEqualToString:@"upstream"] && args.count >= 3) {
+                method = @"local_dns.set";
+                params = @{ @"upstream": args[2] };
+                viewMode = @"local_dns";
+            } else if ([sub isEqualToString:@"add"] && args.count >= 4) {
+                method = @"local_dns.host_set";
+                params = @{ @"host": args[2], @"ip": args[3] };
+                viewMode = @"local_dns";
+            } else if (([sub isEqualToString:@"del"] || [sub isEqualToString:@"rm"]) && args.count >= 3) {
+                method = @"local_dns.host_delete";
+                params = @{ @"host": args[2] };
+                viewMode = @"local_dns";
+            }
+        } else if ([cmd isEqualToString:@"ipv6-gw"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"ipv6_gateway.status";
+                viewMode = @"ipv6_gw";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"ipv6_gateway.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"ipv6_gw";
+            } else if ([sub isEqualToString:@"upstream"] && args.count >= 3) {
+                method = @"ipv6_gateway.set";
+                params = @{ @"upstream_if": args[2] };
+                viewMode = @"ipv6_gw";
             }
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([sub isEqualToString:@"get"]) {
@@ -1370,6 +1423,56 @@ int main(int argc, const char *argv[]) {
                 printf(" (%s, %s)", [res[@"usb_iface"] UTF8String], [res[@"usb_ipv4"] UTF8String] ?: "-");
             }
             printf("\n");
+        } else if ([viewMode isEqualToString:@"mdns.browse"]) {
+            NSArray *svcs = res[@"services"];
+            printf("Bonjour services (%lu found in %lld ms across [%s]):\n",
+                   (unsigned long)svcs.count,
+                   [res[@"duration_ms"] longLongValue],
+                   [[res[@"interfaces"] componentsJoinedByString:@", "] UTF8String] ?: "");
+            if (svcs.count > 0) {
+                printf("  %-22s %-24s %-16s %-6s %s\n", "TYPE", "NAME", "IP", "PORT", "HOST");
+                for (NSDictionary *s in svcs) {
+                    NSString *ip = [s[@"ipv4"] length] ? s[@"ipv4"] : ([s[@"ipv6"] length] ? s[@"ipv6"] : @"-");
+                    printf("  %-22s %-24s %-16s %-6ld %s\n",
+                           [s[@"type"] UTF8String] ?: "-",
+                           [s[@"name"] UTF8String] ?: "-",
+                           ip.UTF8String,
+                           (long)[s[@"port"] integerValue],
+                           [s[@"host"] UTF8String] ?: "-");
+                }
+            }
+        } else if ([viewMode isEqualToString:@"local_dns"]) {
+            printf("local_dns:        %s (UDP :%ld, domain=.%s)\n",
+                   [res[@"enabled"] boolValue] ? "ON" : "OFF",
+                   (long)[res[@"listen_port"] integerValue],
+                   [res[@"domain"] UTF8String] ?: "lan");
+            printf("upstream:         %s  (auto_dhcp_hosts=%s)\n",
+                   [res[@"upstream"] UTF8String] ?: "-",
+                   [res[@"auto_dhcp_hosts"] boolValue] ? "ON" : "OFF");
+            printf("stats:            local_hits=%llu  forwarded=%llu  nxdomain_local=%llu\n",
+                   [res[@"local_hits"] unsignedLongLongValue],
+                   [res[@"forwarded_queries"] unsignedLongLongValue],
+                   [res[@"nxdomain_local"] unsignedLongLongValue]);
+            NSDictionary *eff = res[@"effective_hosts"];
+            if ([eff isKindOfClass:[NSDictionary class]] && eff.count > 0) {
+                printf("hosts (%lu):\n", (unsigned long)eff.count);
+                for (NSString *k in [eff.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                    printf("  %-28s -> %s\n", k.UTF8String, [eff[k] UTF8String] ?: "-");
+                }
+            }
+        } else if ([viewMode isEqualToString:@"ipv6_gw"]) {
+            printf("ipv6_gateway:     %s (active=%s)\n",
+                   [res[@"enabled"] boolValue] ? "ON" : "OFF",
+                   [res[@"active"] boolValue] ? "YES" : "NO");
+            printf("path:             %s -> %s\n",
+                   [res[@"upstream_if"] length] ? [res[@"upstream_if"] UTF8String] : ([res[@"configured_upstream_if"] UTF8String] ?: "auto"),
+                   [res[@"lan_if"] length] ? [res[@"lan_if"] UTF8String] : "bridge100");
+            printf("prefix:           %s  (ip6.forwarding=%s)\n",
+                   [res[@"prefix"] length] ? [res[@"prefix"] UTF8String] : "(no global v6)",
+                   [res[@"ip6_forwarding"] boolValue] ? "1" : "0");
+            printf("counters:         ra_sent=%llu  ndp_proxied=%llu\n",
+                   [res[@"ra_sent"] unsignedLongLongValue],
+                   [res[@"ndp_proxied"] unsignedLongLongValue]);
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
             printf("password:         %s (%ld chars)\n",
                    [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",

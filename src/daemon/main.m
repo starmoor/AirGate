@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <signal.h>
+#import "AGBonjourBrowser.h"
 #import "AGBridgeManager.h"
 #import "AGCapture.h"
 #import "AGCellularRadio.h"
@@ -10,6 +11,8 @@
 #import "AGFailoverWatcher.h"
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
+#import "AGIpv6Gateway.h"
+#import "AGLocalDnsServer.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
 #import "AGNatPmpServer.h"
@@ -79,6 +82,12 @@ int main(int argc, const char *argv[]) {
         usbWanWatcher.bridgeManager = bridgeManager;
         usbWanWatcher.hotspotController = hotspotController;
 
+        AGBonjourBrowser *bonjourBrowser = [[AGBonjourBrowser alloc] init];
+        AGLocalDnsServer *localDnsServer = [[AGLocalDnsServer alloc] init];
+        [localDnsServer applyConfig:cfg];
+        AGIpv6Gateway *ipv6Gateway = [[AGIpv6Gateway alloc] init];
+        [ipv6Gateway applyConfig:cfg];
+
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
         gServer.pfEngine = pfEngine;
@@ -98,6 +107,9 @@ int main(int argc, const char *argv[]) {
         gServer.netConfig = netConfig;
         gServer.natPmpServer = natPmpServer;
         gServer.usbWanWatcher = usbWanWatcher;
+        gServer.bonjourBrowser = bonjourBrowser;
+        gServer.localDnsServer = localDnsServer;
+        gServer.ipv6Gateway = ipv6Gateway;
 
         __weak AGRpcServer *weakServer = gServer;
         natPmpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
@@ -163,6 +175,8 @@ int main(int argc, const char *argv[]) {
             [powerGuard stop];
             [usbWanWatcher stop];
             [natPmpServer stop];
+            [ipv6Gateway stop];
+            [localDnsServer stop];
             [mdnsReflector stop];
             [tlsSnooper stop];
             [dnsSnooper stop];

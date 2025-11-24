@@ -302,6 +302,23 @@ Opt-in event-driven (`SCDynamicStore`) USB Ethernet WAN takeover watcher (portab
 - `usb_wan.set`: `{ "enabled": true, "mode": "nat" | "bridge", "auto_hotspot": true }`
 - **Result**: `{ "enabled", "engaged", "mode", "auto_hotspot", "usb_iface", "usb_ipv4", "saved_uplink_mode" }`
 
+### `mdns.browse`
+On-demand DNS-SD / mDNS LAN service browser across active Wi-Fi/hotspot/USB interfaces (zero background overhead):
+- **Params**: `{ "types": ["_airplay._tcp.local", "_hap._tcp.local"], "timeout_ms": 1500 }` (both optional)
+- **Result**: `{ "count", "duration_ms", "interfaces": [...], "services": [{ "name", "type", "host", "port", "ipv4", "ipv6", "interface", "txt": [...] }] }`
+
+### `local_dns.status` / `local_dns.set` / `local_dns.host_set` / `local_dns.host_delete`
+Opt-in local LAN DNS resolver (`.lan` custom hosts + automatic static DHCP lease hostnames + upstream forwarding, paired with PF `rdr` on `bridge100:53`):
+- `local_dns.set`: `{ "enabled": true, "domain": "lan", "listen_port": 5354, "upstream": "223.5.5.5", "auto_dhcp_hosts": true }`
+- `local_dns.host_set`: `{ "host": "nas", "ip": "192.168.2.10" }`
+- `local_dns.host_delete`: `{ "host": "nas" }`
+- **Result**: `{ "enabled", "active", "domain", "listen_port", "upstream", "auto_dhcp_hosts", "host_count", "hosts", "effective_hosts", "local_hits", "forwarded_queries", "nxdomain_local" }`
+
+### `ipv6_gateway.status` / `ipv6_gateway.set`
+Opt-in IPv6 gateway passthrough (SLAAC Router Advertisements on `bridge100` + NDP Proxy on upstream + automatic `net.inet6.ip6.forwarding` management):
+- `ipv6_gateway.set`: `{ "enabled": true, "upstream_if": "auto" }`
+- **Result**: `{ "enabled", "active", "configured_upstream_if", "upstream_if", "lan_if", "prefix", "ip6_forwarding", "ip6_forwarding_managed", "ra_sent", "ndp_proxied" }`
+
 ## Error Codes
 
 | Code | Meaning |
