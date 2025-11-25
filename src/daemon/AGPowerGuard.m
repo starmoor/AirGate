@@ -55,7 +55,6 @@ static void AGLoadIOKitPower(void) {
         _batteryPercent = -1;
         _pausedModules = @[];
         AGLoadIOKitPower();
-        [self registerNotifications];
     }
     return self;
 }
@@ -70,15 +69,24 @@ static void AGLoadIOKitPower(void) {
 
 - (void)registerNotifications {
     __weak typeof(self) weakSelf = self;
-    notify_register_dispatch("com.apple.system.lowpowermode", &_lpmToken, _queue, ^(int token) {
-        [weakSelf sampleAndEvaluateLocked];
-    });
-    notify_register_dispatch("com.apple.system.powersources.percent", &_pctToken, _queue, ^(int token) {
-        [weakSelf sampleAndEvaluateLocked];
-    });
-    notify_register_dispatch("com.apple.system.powersources.source", &_srcToken, _queue, ^(int token) {
-        [weakSelf sampleAndEvaluateLocked];
-    });
+    if (_lpmToken == NOTIFY_TOKEN_INVALID) {
+        notify_register_dispatch("com.apple.system.lowpowermode", &_lpmToken, _queue, ^(int token) {
+            (void)token;
+            [weakSelf sampleAndEvaluateLocked];
+        });
+    }
+    if (_pctToken == NOTIFY_TOKEN_INVALID) {
+        notify_register_dispatch("com.apple.system.powersources.percent", &_pctToken, _queue, ^(int token) {
+            (void)token;
+            [weakSelf sampleAndEvaluateLocked];
+        });
+    }
+    if (_srcToken == NOTIFY_TOKEN_INVALID) {
+        notify_register_dispatch("com.apple.system.powersources.source", &_srcToken, _queue, ^(int token) {
+            (void)token;
+            [weakSelf sampleAndEvaluateLocked];
+        });
+    }
 }
 
 - (void)unregisterNotifications {
@@ -152,7 +160,33 @@ static void AGLoadIOKitPower(void) {
         if (self->_lowBatteryThreshold > 50) self->_lowBatteryThreshold = 50;
         self->_pauseHeavyOnLpm = p[@"pause_heavy_on_lpm"] ? [p[@"pause_heavy_on_lpm"] boolValue] : YES;
         self->_disableHotspotOnLpm = p[@"disable_hotspot_on_lpm"] ? [p[@"disable_hotspot_on_lpm"] boolValue] : NO;
-        [self sampleAndEvaluateLocked];
+
+        BOOL wantWatch = self->_globalEnabled
+                         && [self->_mode isEqualToString:@"custom"]
+                         && (self->_pauseHeavyOnLpm || self->_disableHotspotOnLpm);
+        if (wantWatch) {
+            [self registerNotifications];
+            [self sampleAndEvaluateLocked];
+        } else {
+            [self unregisterNotifications];
+            if (self->_triggered) {
+                self->_triggered = NO;
+                self->_triggerReason = nil;
+                self->_pausedModules = @[];
+                self->_lastActionTs = time(NULL);
+                AGLog(@"PowerGuard disarmed and cleared");
+                if (self.onClear) {
+                    self.onClear();
+                }
+                if (self.onEvent) {
+                    self.onEvent(@"power.guard_cleared", @{
+                        @"battery_percent": @(self->_batteryPercent),
+                        @"charging": @(self->_charging),
+                        @"low_power_mode": @(self->_lowPowerMode)
+                    });
+                }
+            }
+        }
     });
 }
 

@@ -36,6 +36,18 @@ static BOOL gHotspotRequested = NO;
 static BOOL gCtEverActive = NO;
 static BOOL gSyntheticActive = NO;
 
+static void AGResetOfflineStateLocked(void) {
+    gHotspotRequested = NO;
+    gCtEverActive = NO;
+    gSyntheticActive = NO;
+}
+
+static void AGResetOfflineState(void) {
+    os_unfair_lock_lock(&gStateLock);
+    AGResetOfflineStateLocked();
+    os_unfair_lock_unlock(&gStateLock);
+}
+
 static NSString *AGResolveOfflineNonCellularUplink(NSDictionary *cfg) {
     if (!gStatusAbiValid) return nil;
     if (![cfg[@"enabled"] boolValue] || ![cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
@@ -120,12 +132,17 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 
 - (int)getTetheringInterfaceName:(char *)ifname {
     int origRet = %orig;
+    NSDictionary *cfg = AGConfigLoad();
+    if (![cfg[@"enabled"] boolValue]) {
+        AGResetOfflineState();
+        return origRet;
+    }
+
     char origName[IFNAMSIZ] = {0};
     if (origRet == 0 && ifname) {
         strlcpy(origName, ifname, sizeof(origName));
     }
 
-    NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveUplinkInterface(cfg);
     if (ifname && resolved.length > 0 && if_nametoindex(resolved.UTF8String) != 0) {
         strlcpy(ifname, resolved.UTF8String, IFNAMSIZ);
@@ -169,6 +186,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
     int ret = %orig;
     if (!status) return ret;
 
+    NSDictionary *cfg = AGConfigLoad();
+    if (![cfg[@"enabled"] boolValue]) {
+        AGResetOfflineState();
+        return ret;
+    }
+
     os_unfair_lock_lock(&gStateLock);
     BOOL synth = gSyntheticActive;
     os_unfair_lock_unlock(&gStateLock);
@@ -178,7 +201,6 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
         return ret;
     }
 
-    NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved) {
         AGPatchTetheringStatus(status, cfg, resolved, synth);
@@ -191,6 +213,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 - (void)convertTetheringStatus:(ag_mis_tethering_status_t *)status CTStatus:(id)ctStatus {
     %orig;
     if (!status) return;
+
+    NSDictionary *cfg = AGConfigLoad();
+    if (![cfg[@"enabled"] boolValue]) {
+        AGResetOfflineState();
+        return;
+    }
 
     os_unfair_lock_lock(&gStateLock);
     BOOL req = gHotspotRequested;
@@ -207,7 +235,6 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
         return;
     }
 
-    NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved) {
         if (!synth && req && ctDropped) {
@@ -224,6 +251,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
     %orig;
     if (!outStatus) return;
 
+    NSDictionary *cfg = AGConfigLoad();
+    if (![cfg[@"enabled"] boolValue]) {
+        AGResetOfflineState();
+        return;
+    }
+
     os_unfair_lock_lock(&gStateLock);
     BOOL req = gHotspotRequested;
     BOOL everActive = gCtEverActive;
@@ -239,7 +272,6 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
         return;
     }
 
-    NSDictionary *cfg = AGConfigLoad();
     NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
     if (resolved) {
         if (!synth && req && ctDropped) {
@@ -254,6 +286,12 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 }
 
 - (int)activateTethering:(BOOL)active {
+    NSDictionary *cfg = AGConfigLoad();
+    if (![cfg[@"enabled"] boolValue]) {
+        AGResetOfflineState();
+        return %orig;
+    }
+
     os_unfair_lock_lock(&gStateLock);
     gHotspotRequested = active;
     if (!active) {
@@ -264,7 +302,6 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
 
     int ret = %orig;
     if (ret != 0) {
-        NSDictionary *cfg = AGConfigLoad();
         NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
         if (resolved) {
             AGLog(@"Offline-cellular bypass: activateTethering:%d CT failed (%d) -> 0 (uplink=%@)", active, ret, resolved);

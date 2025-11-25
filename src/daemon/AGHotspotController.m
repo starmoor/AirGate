@@ -79,18 +79,12 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         _queue = dispatch_queue_create("com.starmoor.airgate.hotspot", DISPATCH_QUEUE_SERIAL);
         _carPlayNotifyToken = -1;
         [self loadFrameworks];
-        [self setupCarPlayObserver];
     }
     return self;
 }
 
 - (void)dealloc {
     [self stop];
-    if (_carPlayNotifyToken != -1) {
-        notify_cancel(_carPlayNotifyToken);
-        _carPlayNotifyToken = -1;
-    }
-    _carSessionStatus = nil;
     if (_netrbHandle) { dlclose(_netrbHandle); _netrbHandle = NULL; }
     if (_wifiHandle) { dlclose(_wifiHandle); _wifiHandle = NULL; }
     if (_coreWifiHandle) { dlclose(_coreWifiHandle); _coreWifiHandle = NULL; }
@@ -127,22 +121,39 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 
 #pragma mark - Wireless CarPlay Observer (Event-Driven, Zero Polling)
 
-- (void)setupCarPlayObserver {
-    Class carCls = NSClassFromString(@"CARSessionStatus");
-    if (carCls) {
-        _carSessionStatus = [[carCls alloc] init];
-        if ([_carSessionStatus respondsToSelector:@selector(addSessionObserver:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(_carSessionStatus, @selector(addSessionObserver:), self);
+- (void)setupCarPlayObserverLocked {
+    if (!_carSessionStatus) {
+        Class carCls = NSClassFromString(@"CARSessionStatus");
+        if (carCls) {
+            _carSessionStatus = [[carCls alloc] init];
+            if ([_carSessionStatus respondsToSelector:@selector(addSessionObserver:)]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(_carSessionStatus, @selector(addSessionObserver:), self);
+            }
+            _carPlayActive = [self queryCarPlayActiveLocked];
         }
-        _carPlayActive = [self queryCarPlayActiveLocked];
     }
 
-    // Fallback Darwin notification for CarPlay connection state changes
-    __weak typeof(self) weakSelf = self;
-    notify_register_dispatch("com.apple.carkit.connectionchanged", &_carPlayNotifyToken, _queue, ^(int token) {
-        (void)token;
-        [weakSelf handleCarPlayStateChangedLocked];
-    });
+    if (_carPlayNotifyToken == -1) {
+        __weak typeof(self) weakSelf = self;
+        notify_register_dispatch("com.apple.carkit.connectionchanged", &_carPlayNotifyToken, _queue, ^(int token) {
+            (void)token;
+            [weakSelf handleCarPlayStateChangedLocked];
+        });
+    }
+}
+
+- (void)teardownCarPlayObserverLocked {
+    if (_carPlayNotifyToken != -1) {
+        notify_cancel(_carPlayNotifyToken);
+        _carPlayNotifyToken = -1;
+    }
+    if (_carSessionStatus) {
+        if ([_carSessionStatus respondsToSelector:@selector(removeSessionObserver:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(_carSessionStatus, @selector(removeSessionObserver:), self);
+        }
+        _carSessionStatus = nil;
+    }
+    _carPlayActive = NO;
 }
 
 - (BOOL)queryCarPlayActiveLocked {
@@ -230,6 +241,12 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         self->_idleSince = 0;
         self->_carPlayYieldEnabled = enabled && [config[@"hotspot"][@"carplay_yield"] boolValue];
 
+        if (self->_carPlayYieldEnabled) {
+            [self setupCarPlayObserverLocked];
+        } else {
+            [self teardownCarPlayObserverLocked];
+        }
+
         if (idleSec == 0) {
             [self stopTimerLocked];
         } else {
@@ -238,10 +255,10 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 
         // Sync SoftAP band with CoreWiFi:
         // - When enabled, apply explicit 2.4ghz/5ghz selection if changed.
-        // - When disabled, restore system default (5ghz) if AirGate had switched SoftAP to 2.4ghz.
+        // - When disabled, only restore 5ghz if AirGate itself switched SoftAP to 2.4ghz.
         NSString *band = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
         if (!enabled) {
-            if ([self->_lastAppliedBand isEqualToString:@"2.4ghz"] || [band isEqualToString:@"2.4ghz"]) {
+            if ([self->_lastAppliedBand isEqualToString:@"2.4ghz"]) {
                 if ([self setSoftAPBandLocked:@"5ghz" error:nil]) {
                     AGLog(@"AirGate disabled: restored SoftAP band to system default (5ghz)");
                 }
@@ -258,6 +275,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 - (void)stop {
     dispatch_sync(_queue, ^{
         [self stopTimerLocked];
+        [self teardownCarPlayObserverLocked];
         self->_idleSince = 0;
     });
 }

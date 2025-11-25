@@ -203,6 +203,8 @@ enum {
     NSArray<NSDictionary *> *_activeSubnetTargets;
     BOOL _subnetMasquerade;
     BOOL _flippedIpForwarding;
+    BOOL _filterDirty;
+    BOOL _mapDirty;
 }
 
 static const char *AGLoadCStrSym(void *h, const char *name) {
@@ -336,6 +338,18 @@ static BOOL AGReadIpForwarding(void) {
     }
 
     BOOL enabled = [config[@"enabled"] boolValue];
+    if (!enabled && !_filterDirty && !_mapDirty && !_flippedIpForwarding) {
+        _activeBlockCount = 0;
+        _activeRedirectCount = 0;
+        _activeDnsOverrideCount = 0;
+        _activePortForwardCount = 0;
+        _activeNatPmpForwardCount = 0;
+        _activeSubnetRouteCount = 0;
+        _activeSubnetInboundIf = nil;
+        _activeSubnetTargets = nil;
+        return YES;
+    }
+
     NSArray<NSString *> *blockedIps = enabled ? (config[@"firewall"][@"blocked_ips"] ?: @[]) : @[];
     BOOL redirectEnabled = enabled && [config[@"redirect"][@"enabled"] boolValue];
     NSArray<NSDictionary *> *redirectRules = redirectEnabled ? (config[@"redirect"][@"rules"] ?: @[]) : @[];
@@ -426,8 +440,9 @@ static BOOL AGReadIpForwarding(void) {
     NSUInteger blockApplied = 0;
     NSUInteger srApplied = 0;
     BOOL hasFilterRules = (blockedIps.count > 0 || resolvedSrTargets.count > 0);
-    if (_filterUser) {
+    if (_filterUser && (hasFilterRules || _filterDirty)) {
         _PFUserClearRules(_filterUser);
+        _filterDirty = NO;
         if (hasFilterRules && _PFUserBeginRules(_filterUser)) {
             for (NSString *ip in blockedIps) {
                 if (![ip isKindOfClass:[NSString class]] || ip.length == 0) continue;
@@ -465,6 +480,7 @@ static BOOL AGReadIpForwarding(void) {
                 srApplied++;
             }
             _PFUserCommitRules(_filterUser);
+            _filterDirty = (blockApplied > 0 || srApplied > 0);
         }
     }
     _activeBlockCount = blockApplied;
@@ -477,8 +493,9 @@ static BOOL AGReadIpForwarding(void) {
     __block NSUInteger natpmpApplied = 0;
     BOOL hasSrNat = (srMasquerade && resolvedSrTargets.count > 0);
     BOOL hasAnyMapRules = (redirectRules.count > 0 || dnsOvEnabled || localDnsEnabled || portForwards.count > 0 || dynForwards.count > 0 || hasSrNat);
-    if (_mapUser) {
+    if (_mapUser && (hasAnyMapRules || _mapDirty)) {
         _PFUserClearRules(_mapUser);
+        _mapDirty = NO;
         if (hasAnyMapRules && _PFUserBeginRules(_mapUser)) {
             // 2a. Transparent MITM redirect rules on bridge100
             for (NSDictionary *r in redirectRules) {
@@ -664,6 +681,7 @@ static BOOL AGReadIpForwarding(void) {
             }
 
             _PFUserCommitRules(_mapUser);
+            _mapDirty = (rdrApplied > 0 || dnsApplied > 0 || fwdApplied > 0 || natpmpApplied > 0 || hasSrNat);
         }
     }
     _activeRedirectCount = rdrApplied;
@@ -679,8 +697,10 @@ static BOOL AGReadIpForwarding(void) {
 }
 
 - (void)clearAll {
-    if (_filterUser && _PFUserClearRules) _PFUserClearRules(_filterUser);
-    if (_mapUser && _PFUserClearRules) _PFUserClearRules(_mapUser);
+    if (_filterUser && _PFUserClearRules && _filterDirty) _PFUserClearRules(_filterUser);
+    if (_mapUser && _PFUserClearRules && _mapDirty) _PFUserClearRules(_mapUser);
+    _filterDirty = NO;
+    _mapDirty = NO;
     [self ensureIpForwarding:NO];
     _activeBlockCount = 0;
     _activeRedirectCount = 0;

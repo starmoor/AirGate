@@ -27,12 +27,14 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
 
 @implementation AGGatewayTuning {
     NSMutableDictionary<NSString *, NSNumber *> *_defaults;
+    NSMutableSet<NSString *> *_modifiedKeys;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _defaults = [NSMutableDictionary dictionary];
+        _modifiedKeys = [NSMutableSet set];
         [self captureInitialDefaults];
     }
     return self;
@@ -71,11 +73,21 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
         return NO;
     }
 
+    NSString *key = @(sysctlName);
     int cur = 0;
     if (AGReadSysctlInt(sysctlName, &cur) && cur == target) {
+        if (desired == unsetVal) [_modifiedKeys removeObject:key];
         return YES;
     }
-    return AGWriteSysctlInt(sysctlName, target, error);
+    BOOL ok = AGWriteSysctlInt(sysctlName, target, error);
+    if (ok) {
+        if (desired != unsetVal) {
+            [_modifiedKeys addObject:key];
+        } else {
+            [_modifiedKeys removeObject:key];
+        }
+    }
+    return ok;
 }
 
 - (BOOL)applyConfig:(NSDictionary *)config error:(NSError **)error {
@@ -114,14 +126,18 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
 }
 
 - (void)restoreDefaults {
-    for (NSString *key in _defaults) {
-        int defVal = _defaults[key].intValue;
+    if (_modifiedKeys.count == 0) return;
+    for (NSString *key in [_modifiedKeys copy]) {
+        NSNumber *defNum = _defaults[key];
+        if (!defNum) continue;
+        int defVal = defNum.intValue;
         int cur = 0;
         if (AGReadSysctlInt(key.UTF8String, &cur) && cur != defVal) {
             AGWriteSysctlInt(key.UTF8String, defVal, nil);
         }
     }
-    AGLog(@"GatewayTuning restored system defaults");
+    [_modifiedKeys removeAllObjects];
+    AGLog(@"GatewayTuning restored modified sysctl defaults");
 }
 
 - (NSDictionary *)snapshotWithConfig:(NSDictionary *)config {

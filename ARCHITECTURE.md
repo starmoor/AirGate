@@ -64,3 +64,12 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 - **Kernel Data Plane**: All packet forwarding and NAT run in XNU (`pf` + `bridge100`), never copied through userspace.
 - **Opt-In Heavy Modules**: Telemetry (`telemetry.enabled`), Failover (`failover.enabled`), Traffic Redirect (`redirect.enabled`), and Packet Capture (`capture.enabled`) default to `false`.
 - **Android Porting Boundary**: An Android port implements the `docs/PROTOCOL.md` contract over `SoftApManager`, `ip rule`/`ip route`, and `nftables`/`iptables`, reusing the exact same CLI semantics and Axon integration.
+
+## Master Switch (`enabled`) Invariants — Required for All New Features
+
+Every new hook, daemon module, or system mutator MUST satisfy these invariants at design time:
+
+1. **Silent Hook Passthrough**: When `enabled == false`, all `wifid` / `misd` hooks MUST pass straight through to `%orig`, reset any in-memory override state machines (e.g., offline-cellular synthetic state), and emit zero log writes.
+2. **Lazy Background Listeners (Zero Wakeups When Disabled)**: Timers, sockets, Darwin notifications (`notify_register_dispatch`), and private-framework/XPC observers (`CARSessionStatus`, `SCDynamicStore`, etc.) MUST only be registered when both `enabled == true` and the specific sub-feature is active, and MUST be torn down immediately when disabled.
+3. **Dirty-Tracked Rollback Only**: Any module mutating OS state (`sysctl`, PF anchors, static routes/ARP, MAC overrides, SoftAP band, `dhcpd_leases`, IPv6 forwarding) MUST track what AirGate itself changed and restore only those AirGate-owned mutations on disable. Disabled cold starts and config refreshes MUST NOT overwrite existing OS settings (which may be managed by iOS Settings or external orchestrators like Axon).
+4. **RPC Primitive Boundary**: `enabled` governs AirGate's autonomous gateway management and system hooks—NOT standalone on-demand RPC primitives (capture, DNS/TLS snooping, diagnostics, interface tools, static route/ARP calls) so orchestrators like Axon can compose low-level primitives without enabling hotspot hijacking. User-facing guardrails belong in `AirGate.app` UI.

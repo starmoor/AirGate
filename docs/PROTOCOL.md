@@ -76,6 +76,11 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
 | `interface` | Use exact BSD/Linux interface name in `uplink.interface`. |
 | `auto` | Priority order: active `usb` -> active `vpn` -> active `wifi` -> `native`. |
 
+### Master Switch (`enabled`) & RPC Boundary
+
+- `enabled: false` disables all autonomous AirGate behavior: `wifid`/`misd` hooks silently pass through (`%orig`), all managed background listeners/timers tear down (zero background wakeups), and any AirGate-applied OS mutations (PF rules, sysctl overrides, static routes/ARP/MAC/DHCP pins, SoftAP band) are rolled back.
+- `airgated` remains in cold standby on its Unix socket. Standalone on-demand RPC primitives (diagnostics, capture, DNS/TLS snooping, interface/route/ARP tools) remain callable by `airgatectl` and external orchestrators (e.g., Axon) without requiring `enabled: true`. Only RPCs that directly depend on AirGate-managed hotspot takeover (such as `bridge.attach_usb` and `hotspot.set_band`) require `enabled: true`.
+
 ## JSON-RPC 2.0 Methods
 
 ### `system.ping`
