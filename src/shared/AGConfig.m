@@ -121,14 +121,53 @@ NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch) {
     return [merged copy];
 }
 
+#import <os/lock.h>
+
+static os_unfair_lock gConfigCacheLock = OS_UNFAIR_LOCK_INIT;
+static NSDictionary *gCachedConfig = nil;
+static struct timespec gCachedMtime = {0, 0};
+static off_t gCachedSize = -1;
+static ino_t gCachedIno = 0;
+
 NSDictionary *AGConfigLoad(void) {
+    NSString *path = AGConfigPath();
+    struct stat st;
+    if (stat(path.UTF8String, &st) != 0) {
+        os_unfair_lock_lock(&gConfigCacheLock);
+        gCachedConfig = nil;
+        gCachedSize = -1;
+        gCachedIno = 0;
+        os_unfair_lock_unlock(&gConfigCacheLock);
+        return AGConfigDefault();
+    }
+
+    os_unfair_lock_lock(&gConfigCacheLock);
+    if (gCachedConfig &&
+        gCachedSize == st.st_size &&
+        gCachedIno == st.st_ino &&
+        gCachedMtime.tv_sec == st.st_mtimespec.tv_sec &&
+        gCachedMtime.tv_nsec == st.st_mtimespec.tv_nsec) {
+        NSDictionary *hit = gCachedConfig;
+        os_unfair_lock_unlock(&gConfigCacheLock);
+        return hit;
+    }
+    os_unfair_lock_unlock(&gConfigCacheLock);
+
     NSDictionary *defaults = AGConfigDefault();
-    NSData *data = [NSData dataWithContentsOfFile:AGConfigPath()];
+    NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data) return defaults;
 
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![obj isKindOfClass:[NSDictionary class]]) return defaults;
-    return AGConfigMerge(defaults, obj);
+    NSDictionary *merged = AGConfigMerge(defaults, obj);
+
+    os_unfair_lock_lock(&gConfigCacheLock);
+    gCachedConfig = merged;
+    gCachedMtime = st.st_mtimespec;
+    gCachedSize = st.st_size;
+    gCachedIno = st.st_ino;
+    os_unfair_lock_unlock(&gConfigCacheLock);
+    return merged;
 }
 
 BOOL AGConfigSave(NSDictionary *config, NSError **error) {
@@ -152,6 +191,17 @@ BOOL AGConfigSave(NSDictionary *config, NSError **error) {
             *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
         }
         return NO;
+    }
+
+    struct stat st;
+    if (stat(path.UTF8String, &st) == 0) {
+        NSDictionary *merged = AGConfigMerge(AGConfigDefault(), config);
+        os_unfair_lock_lock(&gConfigCacheLock);
+        gCachedConfig = merged;
+        gCachedMtime = st.st_mtimespec;
+        gCachedSize = st.st_size;
+        gCachedIno = st.st_ino;
+        os_unfair_lock_unlock(&gConfigCacheLock);
     }
     return YES;
 }

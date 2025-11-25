@@ -12,8 +12,8 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, interface inventory, uplink resolver | Shared |
 | `src/shared/AGLog.h,.m` | Lightweight rolling file logger (256 KB cap) | Shared |
 | `src/shared/AGRpcClient.h,.m` | Shared Unix socket JSON-RPC 2.0 client & byte formatter | Shared |
-| `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) | iOS hook |
-| `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular bypass, max-hosts | iOS hook |
+| `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) and concurrency primary-rank demotion (`__WiFiDeviceManagerSetInterfaceRank`) | iOS hook |
+| `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular & AirplaneMode bypass (`SCPreferencesGetValue` + CT status/callback), max-hosts | iOS hook |
 | `src/daemon/main.m` | `airgated` entry point, signal handling, module lifecycle | Daemon |
 | `src/daemon/AGRpcServer.h,.m` | Event-driven Unix socket JSON-RPC 2.0 server | Daemon |
 | `src/daemon/AGNetworkMonitor.h,.m` | Bridge ARP clients, gateway status, `IP_BOUND_IF` probe, MTU ioctl | Daemon |

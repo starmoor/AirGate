@@ -160,6 +160,23 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
 - (void)reconcileLocked {
     if (!_enabled || _paused) return;
 
+    // Zero interface enumeration overhead when hotspot bridge is inactive
+    if (if_nametoindex("bridge100") == 0) {
+        if (_readSource) {
+            dispatch_source_cancel(_readSource);
+            _readSource = nil;
+        }
+        if (_sockFd >= 0) {
+            close(_sockFd);
+            _sockFd = -1;
+        }
+        _lanIf = nil;
+        _wanIf = nil;
+        _lanIndex = 0;
+        _wanIndex = 0;
+        return;
+    }
+
     NSArray<NSDictionary *> *ifaces = AGListInterfaces();
     NSString *resolvedWan = AGResolveUplinkInterface(_lastConfig ?: AGConfigLoad());
 

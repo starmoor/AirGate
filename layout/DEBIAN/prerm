@@ -1,10 +1,24 @@
 #!/bin/sh
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if [ -f "/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
-        PLIST="/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist"
+        PREFIX="/var/jb"
     else
-        PLIST="/Library/LaunchDaemons/com.starmoor.airgated.plist"
+        PREFIX=""
     fi
+    PLIST="${PREFIX}/Library/LaunchDaemons/com.starmoor.airgated.plist"
     launchctl bootout system/com.starmoor.airgated 2>/dev/null || launchctl unload "$PLIST" 2>/dev/null || true
+    sleep 1
+
+    rm -f "${PREFIX}/var/run/airgate.sock"
+    rm -f "${PREFIX}/var/tmp/airgate-"*.log
+    rm -f "${PREFIX}/var/tmp/airgate-"*.pcap
+    if [ "$1" = "purge" ]; then
+        rm -f "${PREFIX}/var/mobile/Library/Preferences/com.starmoor.airgate.json"
+        rm -f "${PREFIX}/var/mobile/Library/Preferences/com.starmoor.airgate.json.tmp"
+    fi
+
+    uicache -u "${PREFIX}/Applications/AirGate.app" 2>/dev/null || true
+    launchctl kickstart -k system/com.apple.wifid 2>/dev/null || true
+    launchctl kickstart -k system/com.apple.MobileInternetSharing 2>/dev/null || true
 fi
 exit 0

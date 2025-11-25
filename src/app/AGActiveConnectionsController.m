@@ -100,7 +100,13 @@
         return cell;
     }
 
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AGPfStateCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AGPfStateCell"];
+        cell.textLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+        cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
     NSDictionary *s = _states[indexPath.row];
     NSString *proto = [(s[@"proto"] ?: @"") uppercaseString];
     BOOL isNat = [s[@"is_nat"] boolValue];
@@ -109,14 +115,11 @@
     NSString *state = s[@"state"] ?: @"";
     uint64_t total = [s[@"total_bytes"] unsignedLongLongValue];
 
-    cell.textLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
     cell.textLabel.text = [NSString stringWithFormat:@"%@ → %@", src, dst];
-    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
 
     NSString *badge = isNat ? [NSString stringWithFormat:@"%@ · NAT", proto] : proto;
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", badge, state, AGFormatBytes(total)];
     cell.detailTextLabel.textColor = isNat ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 

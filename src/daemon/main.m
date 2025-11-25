@@ -145,6 +145,9 @@ int main(int argc, const char *argv[]) {
                 if (tlsSnooper.active) { [tlsSnooper stop]; [paused addObject:@"tls_snoop"]; }
                 if (telemetry.running) { [telemetry stop]; [paused addObject:@"telemetry"]; }
                 if (mdnsReflector.active) { [mdnsReflector pause]; [paused addObject:@"mdns_reflector"]; }
+                if (ipv6Gateway.enabled) { [ipv6Gateway stop]; [paused addObject:@"ipv6_gateway"]; }
+                if (localDnsServer.active) { [localDnsServer stop]; [paused addObject:@"local_dns"]; }
+                if (natPmpServer.active) { [natPmpServer stop]; [paused addObject:@"natpmp"]; }
             }
             if (disableHotspot && [hotspotController hotspotServiceEnabled]) {
                 [hotspotController disableHotspot:nil];
@@ -156,6 +159,9 @@ int main(int argc, const char *argv[]) {
             NSDictionary *curCfg = AGConfigLoad();
             [telemetry applyConfig:curCfg];
             [mdnsReflector applyConfig:curCfg];
+            [ipv6Gateway applyConfig:curCfg];
+            [localDnsServer applyConfig:curCfg];
+            [natPmpServer applyConfig:curCfg];
         };
         [powerGuard applyConfig:cfg];
 

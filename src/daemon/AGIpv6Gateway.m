@@ -181,7 +181,6 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
             [self stopLocked];
             return;
         }
-        [self ensureIp6ForwardingLocked:YES];
         [self reconcileLocked];
         [self ensureTimerLocked];
     });
@@ -240,6 +239,25 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
 - (void)reconcileLocked {
     if (!_enabled) return;
 
+    unsigned int lanIdx = if_nametoindex("bridge100");
+    if (lanIdx == 0) {
+        if (_readSource) {
+            dispatch_source_cancel(_readSource);
+            _readSource = nil;
+        }
+        if (_sockFd >= 0) {
+            close(_sockFd);
+            _sockFd = -1;
+        }
+        _wanIf = nil;
+        _lanIf = nil;
+        _wanIndex = 0;
+        _lanIndex = 0;
+        _hasPrefix = NO;
+        [self ensureIp6ForwardingLocked:NO];
+        return;
+    }
+
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (![_configuredUpstream isEqualToString:@"auto"]) {
         [candidates addObject:_configuredUpstream];
@@ -262,17 +280,19 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         }
     }
 
-    unsigned int lanIdx = if_nametoindex("bridge100");
     unsigned int wanIdx = foundWan ? if_nametoindex(foundWan.UTF8String) : 0;
 
-    if (!foundWan || wanIdx == 0 || lanIdx == 0) {
+    if (!foundWan || wanIdx == 0) {
         _wanIf = foundWan;
-        _lanIf = lanIdx > 0 ? @"bridge100" : nil;
+        _lanIf = @"bridge100";
         _wanIndex = wanIdx;
         _lanIndex = lanIdx;
         _hasPrefix = NO;
+        [self ensureIp6ForwardingLocked:NO];
         return;
     }
+
+    [self ensureIp6ForwardingLocked:YES];
 
     BOOL prefixChanged = (!_hasPrefix || memcmp(_prefix, foundAddr.s6_addr, 8) != 0 ||
                           wanIdx != _wanIndex || lanIdx != _lanIndex);

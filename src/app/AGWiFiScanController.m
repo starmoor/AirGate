@@ -117,12 +117,26 @@
         return cell;
     }
 
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (_networks.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = AGL(@"未发现周边网络", @"No nearby networks");
         cell.textLabel.textColor = [UIColor secondaryLabelColor];
         return cell;
+    }
+
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AGWiFiScanApCell"];
+    UILabel *rssiLabel = nil;
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AGWiFiScanApCell"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        rssiLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 72, 24)];
+        rssiLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
+        rssiLabel.textAlignment = NSTextAlignmentRight;
+        cell.accessoryView = rssiLabel;
+    } else {
+        rssiLabel = (UILabel *)cell.accessoryView;
     }
 
     NSDictionary *n = _networks[indexPath.row];
@@ -134,14 +148,8 @@
                                  n[@"band"] ?: @"",
                                  n[@"width_mhz"] ?: @0,
                                  n[@"security"] ?: @""];
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-
-    UILabel *rssiLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 72, 24)];
     rssiLabel.text = [NSString stringWithFormat:@"%ld dBm", (long)rssi];
-    rssiLabel.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold];
-    rssiLabel.textAlignment = NSTextAlignmentRight;
     rssiLabel.textColor = [self colorForRSSI:rssi];
-    cell.accessoryView = rssiLabel;
     return cell;
 }
 

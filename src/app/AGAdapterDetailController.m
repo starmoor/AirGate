@@ -199,8 +199,11 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         case AGAdapterDetailSectionInfo:       return 6;
         case AGAdapterDetailSectionWiFiRF:
             return ([self isWifiInterface] && [_radioInfo[@"available"] boolValue]) ? 7 : 0;
-        case AGAdapterDetailSectionCellRF:
-            return ([self isCellularInterface] && [_cellRadioInfo[@"primary"] isKindOfClass:[NSDictionary class]]) ? 5 : 0;
+        case AGAdapterDetailSectionCellRF: {
+            if (![self isCellularInterface] || ![_cellRadioInfo[@"primary"] isKindOfClass:[NSDictionary class]]) return 0;
+            NSArray *sims = [_cellRadioInfo[@"sims"] isKindOfClass:[NSArray class]] ? _cellRadioInfo[@"sims"] : @[];
+            return sims.count > 1 ? 6 : 5;
+        }
         case AGAdapterDetailSectionAddressing: return [self hasDhcpSummary] ? 4 : 3;
         case AGAdapterDetailSectionTraffic:    return 3;
         case AGAdapterDetailSectionBridge: {
@@ -344,10 +347,21 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
             NSString *arfcn = sc[@"earfcn"] ? [NSString stringWithFormat:@"%@", sc[@"earfcn"]] : @"-";
             NSString *bw = sc[@"bandwidth_mhz"] ? [NSString stringWithFormat:@"%.0f MHz", [sc[@"bandwidth_mhz"] doubleValue]] : @"-";
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", band, arfcn, bw];
-        } else {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = @"PCI / TAC / CellID";
             cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ / %@ / %@",
                                          sc[@"pci"] ?: @"-", sc[@"tac"] ?: @"-", sc[@"cell_id"] ?: @"-"];
+        } else {
+            NSArray *sims = [_cellRadioInfo[@"sims"] isKindOfClass:[NSArray class]] ? _cellRadioInfo[@"sims"] : @[];
+            NSDictionary *sec = nil;
+            for (NSDictionary *item in sims) {
+                if (item != sim && ![item[@"slot"] isEqual:sim[@"slot"]]) { sec = item; break; }
+            }
+            cell.textLabel.text = AGL(@"副卡状态", @"Secondary SIM");
+            NSString *secCarrier = [sec[@"carrier"] length] ? sec[@"carrier"] : @"-";
+            NSString *secRat = [sec[@"rat"] length] ? sec[@"rat"] : (sec[@"indicator"] ?: @"-");
+            NSString *secRsrp = sec[@"rsrp"] ? [NSString stringWithFormat:@" · %@ dBm", sec[@"rsrp"]] : @"";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@%@", secCarrier, secRat, secRsrp];
         }
         return cell;
     }
@@ -414,7 +428,11 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         }
         NSArray *macs = _bridgeInfo[@"mac_table"];
         NSDictionary *entry = macs[indexPath.row - 2];
-        UITableViewCell *subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        UITableViewCell *subCell = [tableView dequeueReusableCellWithIdentifier:@"AGBridgeMacCell"];
+        if (!subCell) {
+            subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AGBridgeMacCell"];
+            subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        }
         subCell.selectionStyle = UITableViewCellSelectionStyleDefault;
         NSString *label = [entry[@"alias"] length] ? entry[@"alias"]
                         : ([entry[@"ipv4"] length] ? entry[@"ipv4"] : entry[@"mac"]);
@@ -422,20 +440,22 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
         NSString *v6 = [entry[@"ipv6"] length] ? [NSString stringWithFormat:@" · %@", entry[@"ipv6"]] : @"";
         subCell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · age %@s%@",
                                         entry[@"mac"] ?: @"", entry[@"age"] ?: @0, v6];
-        subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         return subCell;
     }
 
     if (indexPath.section == AGAdapterDetailSectionNDP) {
         NSDictionary *n = _ndpNeighbors[indexPath.row];
-        UITableViewCell *subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        UITableViewCell *subCell = [tableView dequeueReusableCellWithIdentifier:@"AGNdpCell"];
+        if (!subCell) {
+            subCell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AGNdpCell"];
+            subCell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+            subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        }
         subCell.selectionStyle = UITableViewCellSelectionStyleDefault;
         subCell.textLabel.text = n[@"ipv6"] ?: @"";
-        subCell.textLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         NSString *m = [n[@"mac"] length] ? n[@"mac"] : @"(incomplete)";
         subCell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ %@",
                                         m, n[@"expire"] ?: @"", n[@"state"] ?: @""];
-        subCell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         return subCell;
     }
 
@@ -896,11 +916,14 @@ typedef NS_ENUM(NSInteger, AGAdapterDetailSection) {
     else if (indexPath.section == 1) iface = _systemIfaces[indexPath.row];
     else iface = _idleIfaces[indexPath.row - 1];
 
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AGAllAdapterCell"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AGAllAdapterCell"];
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
     cell.textLabel.text = [NSString stringWithFormat:@"%@ (%@)", AGAdapterDisplayName(iface), iface[@"name"] ?: @""];
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGAdapterPurpose(iface), AGAdapterSubtitle(iface, _resolvedUplink, _hotspotActive)];
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 
