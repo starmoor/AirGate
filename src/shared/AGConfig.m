@@ -109,6 +109,9 @@ NSDictionary *AGConfigDefault(void) {
             @"enabled": @NO,
             @"upstream_if": @"auto"
         },
+        @"wifi_keepalive": @{
+            @"mode": @"off"
+        },
         @"capture": @{
             @"enabled": @NO
         }

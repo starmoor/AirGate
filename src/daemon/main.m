@@ -26,6 +26,7 @@
 #import "AGTlsSnooper.h"
 #import "AGUpnpIgdServer.h"
 #import "AGUsbWanWatcher.h"
+#import "AGWifiKeepAlive.h"
 #import "AGWiFiRadio.h"
 
 static AGRpcServer *gServer = nil;
@@ -96,6 +97,8 @@ int main(int argc, const char *argv[]) {
         AGIpv6Gateway *ipv6Gateway = [[AGIpv6Gateway alloc] init];
         [ipv6Gateway applyConfig:cfg];
         AGLanScanner *lanScanner = [[AGLanScanner alloc] init];
+        AGWifiKeepAlive *wifiKeepAlive = [[AGWifiKeepAlive alloc] init];
+        [wifiKeepAlive applyConfig:cfg];
 
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
@@ -121,12 +124,16 @@ int main(int argc, const char *argv[]) {
         gServer.ipv6Gateway = ipv6Gateway;
         gServer.lanScanner = lanScanner;
         gServer.upnpServer = upnpServer;
+        gServer.wifiKeepAlive = wifiKeepAlive;
 
         __weak AGRpcServer *weakServer = gServer;
         natPmpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };
         upnpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        wifiKeepAlive.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };
         usbWanWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
@@ -138,6 +145,7 @@ int main(int argc, const char *argv[]) {
         [usbWanWatcher applyConfig:cfg];
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
+            [wifiKeepAlive reevaluate];
         };
         failoverWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
@@ -163,6 +171,7 @@ int main(int argc, const char *argv[]) {
                 if (localDnsServer.active) { [localDnsServer stop]; [paused addObject:@"local_dns"]; }
                 if (natPmpServer.active) { [natPmpServer stop]; [paused addObject:@"natpmp"]; }
                 if (upnpServer.active) { [upnpServer stop]; [paused addObject:@"upnp"]; }
+                if (wifiKeepAlive.active) { [wifiKeepAlive setSuspendedByPowerGuard:YES]; [paused addObject:@"wifi_keepalive"]; }
             }
             if (disableHotspot && [hotspotController hotspotServiceEnabled]) {
                 [hotspotController disableHotspot:nil];
@@ -178,6 +187,7 @@ int main(int argc, const char *argv[]) {
             [localDnsServer applyConfig:curCfg];
             [natPmpServer applyConfig:curCfg];
             [upnpServer applyConfig:curCfg];
+            [wifiKeepAlive setSuspendedByPowerGuard:NO];
         };
         [powerGuard applyConfig:cfg];
 
@@ -195,6 +205,7 @@ int main(int argc, const char *argv[]) {
         dispatch_source_set_event_handler(termSrc, ^{
             AGLog(@"airgated received SIGTERM, shutting down");
             [powerGuard stop];
+            [wifiKeepAlive stop];
             [usbWanWatcher stop];
             [upnpServer stop];
             [natPmpServer stop];

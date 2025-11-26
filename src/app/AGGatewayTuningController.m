@@ -18,6 +18,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
     NSDictionary *_usbWan;
     NSDictionary *_localDns;
     NSDictionary *_ipv6Gw;
+    NSDictionary *_wifiKeepAlive;
 }
 
 - (instancetype)init {
@@ -44,6 +45,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         NSDictionary *uw  = AGRpcCall(@"usb_wan.status", @{}, nil)[@"result"];
         NSDictionary *ld  = AGRpcCall(@"local_dns.status", @{}, nil)[@"result"];
         NSDictionary *v6  = AGRpcCall(@"ipv6_gateway.status", @{}, nil)[@"result"];
+        NSDictionary *ka  = AGRpcCall(@"wifi.keepalive.status", @{}, nil)[@"result"];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_snap = res ?: @{};
             self->_natpmp = np ?: @{};
@@ -52,6 +54,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
             self->_usbWan = uw ?: @{};
             self->_localDns = ld ?: @{};
             self->_ipv6Gw = v6 ?: @{};
+            self->_wifiKeepAlive = ka ?: @{};
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
@@ -122,7 +125,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGTuningSectionServices: return 6;
+        case AGTuningSectionServices: return 7;
         case AGTuningSectionKnobs: return 7;
         case AGTuningSectionStats: return 4;
         case AGTuningSectionReset: return 1;
@@ -195,7 +198,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
             } else {
                 cell.detailTextLabel.text = on ? AGL(@"等待 IPv6 前缀", @"Waiting Prefix") : AGL(@"已关闭", @"Off");
             }
-        } else {
+        } else if (indexPath.row == 5) {
             cell.textLabel.text = @"UPnP IGD";
             BOOL on = [_upnp[@"enabled"] boolValue];
             NSInteger leases = [_upnp[@"lease_count"] integerValue];
@@ -203,6 +206,18 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                 ? [NSString stringWithFormat:AGL(@"运行中 · %ld 条映射", @"ON · %ld leases"), (long)leases]
                 : AGL(@"已关闭", @"Off");
             if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+        } else {
+            cell.textLabel.text = AGL(@"锁屏 Wi-Fi 保活", @"Lock-Screen Wi-Fi Keep-Alive");
+            NSString *mode = _wifiKeepAlive[@"mode"] ?: @"off";
+            BOOL act = [_wifiKeepAlive[@"active"] boolValue];
+            if ([mode isEqualToString:@"always"]) {
+                cell.detailTextLabel.text = act ? AGL(@"始终保活 · 生效中", @"Always · Active") : AGL(@"始终保活", @"Always");
+            } else if ([mode isEqualToString:@"hotspot"]) {
+                cell.detailTextLabel.text = act ? AGL(@"热点时保活 · 生效中", @"Hotspot · Active") : AGL(@"热点时保活 · 待命", @"Hotspot · Armed");
+            } else {
+                cell.detailTextLabel.text = AGL(@"跟随系统", @"Follow System");
+            }
+            if (act) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
         }
         return cell;
     }
@@ -286,7 +301,8 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         else if (indexPath.row == 2) [self presentUsbWanSheet];
         else if (indexPath.row == 3) [self presentLocalDnsSheet];
         else if (indexPath.row == 4) [self presentIpv6GwSheet];
-        else [self presentUpnpSheet];
+        else if (indexPath.row == 5) [self presentUpnpSheet];
+        else [self presentWifiKeepAliveSheet];
         return;
     }
     if (indexPath.section != AGTuningSectionKnobs) return;
@@ -609,6 +625,35 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
             [self callServiceRpc:@"upnp.clear" params:@{}];
         }]];
     }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentWifiKeepAliveSheet {
+    BOOL act = [_wifiKeepAlive[@"active"] boolValue];
+    BOOL sysA = [_wifiKeepAlive[@"sys_assertion_active"] boolValue];
+    BOOL wow = [_wifiKeepAlive[@"wow_enabled"] boolValue];
+    NSString *msg = [NSString stringWithFormat:AGL(@"状态: %@ · 系统防休眠: %@ · WoW: %@\n低电量守卫触发时自动释放。",
+                                                   @"Active: %@ · Sleep Assert: %@ · WoW: %@\nAuto-releases on PowerGuard."),
+                     act ? @"ON" : @"OFF", sysA ? @"ON" : @"OFF", wow ? @"ON" : @"OFF"];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"锁屏 Wi-Fi 保活", @"Lock-Screen Wi-Fi Keep-Alive")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"跟随系统（关闭）", @"Follow System (Off)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"wifi.keepalive.set" params:@{ @"mode": @"off" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"仅热点活跃时保活", @"Only While Hotspot Active")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"wifi.keepalive.set" params:@{ @"mode": @"hotspot" }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"始终保活（纯 Wi-Fi 网关 / SSH）", @"Always Keep Alive")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"wifi.keepalive.set" params:@{ @"mode": @"always" }];
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }

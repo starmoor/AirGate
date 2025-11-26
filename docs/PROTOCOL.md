@@ -335,6 +335,11 @@ Opt-in UPnP IGD v1 automatic port-mapping server (`UDP 239.255.255.250:1900` SSD
 - `upnp.clear`: clears all active UPnP leases and removes their PF rules.
 - **Result**: `{ "enabled", "active", "listen_if", "external_if", "external_ip", "http_port", "location", "max_leases", "max_lifetime_sec", "lease_count", "ssdp_replies", "soap_requests", "leases": [...] }`
 
+### `wifi.keepalive.status` / `wifi.keepalive.set`
+Opt-in lock-screen Wi-Fi keep-alive controller (`off` follow-system default, `hotspot` active only while `bridge100` is up, `always` for pure Wi-Fi gateway/SSH); auto-releases assertions on PowerGuard trigger:
+- `wifi.keepalive.set`: `{ "mode": "off" | "hotspot" | "always" }`
+- **Result**: `{ "mode", "active", "suspended_by_power_guard", "sys_assertion_active", "sys_assertion_id", "net_assertion_active", "net_assertion_id", "wifi_client_active", "wow_enabled", "hotspot_active", "en0_up", "screen_locked", "active_since_ts" }`
+
 ## Error Codes
 
 | Code | Meaning |

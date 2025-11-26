@@ -26,6 +26,7 @@
 #import "AGTlsSnooper.h"
 #import "AGUpnpIgdServer.h"
 #import "AGUsbWanWatcher.h"
+#import "AGWifiKeepAlive.h"
 #import "AGWiFiRadio.h"
 #import <fcntl.h>
 #import <net/if.h>
@@ -271,6 +272,7 @@ static void AGRestartMisdIfIdle(void) {
     [self.usbWanWatcher applyConfig:cfg];
     [self.localDnsServer applyConfig:cfg];
     [self.ipv6Gateway applyConfig:cfg];
+    [self.wifiKeepAlive applyConfig:cfg];
     if (!enabled) {
         AGLog(@"AirGate disabled: all runtime hooks, PF rules, sysctl tuning, SoftAP band, bridge members, capture, mDNS reflector, and snoopers released");
     }
@@ -326,6 +328,7 @@ static void AGRestartMisdIfIdle(void) {
         [self.natPmpServer stop];
         [self.upnpServer stop];
         [self.usbWanWatcher stop];
+        [self.wifiKeepAlive stop];
         [self.failoverWatcher resetState];
         [self.gatewayTuning restoreDefaults];
         [self.netConfig restoreDefaults];
@@ -1435,6 +1438,27 @@ static void AGRestartMisdIfIdle(void) {
         [self.upnpServer clearLeases];
         NSDictionary *st = self.upnpServer ? [self.upnpServer status] : @{};
         [self publishEvent:@"upnp.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"wifi.keepalive.status"]) {
+        return [self okResponse:reqId result:(self.wifiKeepAlive ? [self.wifiKeepAlive status] : @{})];
+    }
+
+    if ([method isEqualToString:@"wifi.keepalive.set"]) {
+        NSString *mode = [params[@"mode"] isKindOfClass:[NSString class]] ? params[@"mode"] : @"";
+        if (![mode isEqualToString:@"off"] && ![mode isEqualToString:@"hotspot"] && ![mode isEqualToString:@"always"]) {
+            return [self errorResponse:reqId code:-32602 message:@"mode must be off, hotspot, or always"];
+        }
+        NSDictionary *cur = AGConfigLoad();
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"wifi_keepalive": @{ @"mode": mode } });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.wifiKeepAlive ? [self.wifiKeepAlive status] : @{};
+        [self publishEvent:@"wifi_keepalive.changed" data:st];
         return [self okResponse:reqId result:st];
     }
 

@@ -33,6 +33,7 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGIpv6Gateway.h,.m` | Opt-in IPv6 gateway passthrough (upstream `/64` prefix SLAAC Router Advertisements on `bridge100`, NDP proxy, `net.inet6.ip6.forwarding` lifecycle) | Daemon |
 | `src/daemon/AGLanScanner.h,.m` | On-demand LAN alive host scanner (ICMP sweep + kernel ARP harvest, capped at `/24`) and parallel non-blocking TCP port scanner (24 common or custom ranges) | Daemon |
 | `src/daemon/AGUpnpIgdServer.h,.m` | Opt-in UPnP IGD v1 server (SSDP UDP `239.255.255.250:1900` + HTTP/SOAP `WANIPConnection:1`) sharing `AGPfEngine` dynamic port forwards alongside NAT-PMP/PCP | Daemon |
+| `src/daemon/AGWifiKeepAlive.h,.m` | Opt-in lock-screen Wi-Fi keep-alive (`off` / `hotspot` / `always`) using IOKit sleep assertions + `MobileWiFi` background/WoW client; auto-suspends on PowerGuard | Daemon |
 | `src/daemon/AGPowerGuard.h,.m` | Event-driven battery & iOS Low Power Mode guard (`IOKit` + Darwin notify); defaults to `system` (follow system) | Daemon |
 | `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
 | `src/daemon/AGBridgeManager.h,.m` | `bridge100` L2 MAC learning table, IPv6 NDP neighbors, and USB L2 bridge member attach/detach | Daemon |

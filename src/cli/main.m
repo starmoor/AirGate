@@ -30,7 +30,7 @@ static void AGPrintUsage(void) {
            "  ndp        list [if]\n"
            "  bridge     show | add <if> | del <if>\n"
            "  tuning     show | set <key> <val> | reset\n"
-           "  wifi       radio | scan\n"
+           "  wifi       radio | scan | keepalive [status|off|hotspot|always]\n"
            "  cellular   radio\n"
            "  egress     [if]\n"
            "  ping       [host] [count] [if]   (no args = daemon health check)\n"
@@ -783,6 +783,24 @@ int main(int argc, const char *argv[]) {
             } else if ([sub isEqualToString:@"scan"]) {
                 method = @"wifi.scan";
                 viewMode = @"wifi.scan";
+            } else if ([sub isEqualToString:@"keepalive"]) {
+                if (args.count == 2 || [args[2] isEqualToString:@"status"]) {
+                    method = @"wifi.keepalive.status";
+                    viewMode = @"wifi.keepalive";
+                } else {
+                    method = @"wifi.keepalive.set";
+                    params = @{ @"mode": args[2] };
+                    viewMode = @"wifi.keepalive";
+                }
+            }
+        } else if ([cmd isEqualToString:@"keepalive"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"wifi.keepalive.status";
+                viewMode = @"wifi.keepalive";
+            } else {
+                method = @"wifi.keepalive.set";
+                params = @{ @"mode": sub };
+                viewMode = @"wifi.keepalive";
             }
         } else if ([cmd isEqualToString:@"subnet-router"] && args.count >= 2) {
             if ([sub isEqualToString:@"status"]) {
@@ -1546,6 +1564,25 @@ int main(int argc, const char *argv[]) {
                        (long)[l[@"int_port"] integerValue],
                        (long)[l[@"remaining_sec"] integerValue],
                        [l[@"desc"] UTF8String] ?: "");
+            }
+        } else if ([viewMode isEqualToString:@"wifi.keepalive"]) {
+            printf("wifi_keepalive:   mode=%s  active=%s%s\n",
+                   [res[@"mode"] UTF8String] ?: "off",
+                   [res[@"active"] boolValue] ? "YES" : "NO",
+                   [res[@"suspended_by_power_guard"] boolValue] ? " (suspended by PowerGuard)" : "");
+            printf("assertions:       sys_sleep=%s (id=%u)  net_client=%s (id=%u)\n",
+                   [res[@"sys_assertion_active"] boolValue] ? "HELD" : "off",
+                   [res[@"sys_assertion_id"] unsignedIntValue],
+                   [res[@"net_assertion_active"] boolValue] ? "HELD" : "off",
+                   [res[@"net_assertion_id"] unsignedIntValue]);
+            printf("mobilewifi:       bg_client=%s  wow=%s  en0=%s  hotspot=%s  locked=%s\n",
+                   [res[@"wifi_client_active"] boolValue] ? "ON" : "off",
+                   [res[@"wow_enabled"] boolValue] ? "ON" : "off",
+                   [res[@"en0_up"] boolValue] ? "UP" : "down",
+                   [res[@"hotspot_active"] boolValue] ? "UP" : "down",
+                   [res[@"screen_locked"] boolValue] ? "YES" : "NO");
+            if ([res[@"last_error"] length]) {
+                printf("last_error:       %s\n", [res[@"last_error"] UTF8String]);
             }
         } else if ([viewMode isEqualToString:@"lan.scan"]) {
             NSArray *hosts = res[@"hosts"];

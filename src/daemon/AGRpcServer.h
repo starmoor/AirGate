@@ -25,6 +25,7 @@
 @class AGIpv6Gateway;
 @class AGLanScanner;
 @class AGUpnpIgdServer;
+@class AGWifiKeepAlive;
 
 @interface AGRpcServer : NSObject
 
@@ -51,6 +52,7 @@
 @property (nonatomic, strong) AGIpv6Gateway *ipv6Gateway;
 @property (nonatomic, strong) AGLanScanner *lanScanner;
 @property (nonatomic, strong) AGUpnpIgdServer *upnpServer;
+@property (nonatomic, strong) AGWifiKeepAlive *wifiKeepAlive;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
 - (void)applyRuntimeConfig:(NSDictionary *)cfg;
