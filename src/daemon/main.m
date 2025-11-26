@@ -12,6 +12,7 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGIpv6Gateway.h"
+#import "AGLanScanner.h"
 #import "AGLocalDnsServer.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
@@ -23,6 +24,7 @@
 #import "AGRpcServer.h"
 #import "AGTelemetry.h"
 #import "AGTlsSnooper.h"
+#import "AGUpnpIgdServer.h"
 #import "AGUsbWanWatcher.h"
 #import "AGWiFiRadio.h"
 
@@ -74,9 +76,15 @@ int main(int argc, const char *argv[]) {
 
         AGNatPmpServer *natPmpServer = [[AGNatPmpServer alloc] init];
         natPmpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
-            [pfEngine setDynamicPortForwards:pfForwards];
+            [pfEngine setDynamicPortForwards:pfForwards forSource:@"natpmp"];
         };
         [natPmpServer applyConfig:cfg];
+
+        AGUpnpIgdServer *upnpServer = [[AGUpnpIgdServer alloc] init];
+        upnpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
+            [pfEngine setDynamicPortForwards:pfForwards forSource:@"upnp"];
+        };
+        [upnpServer applyConfig:cfg];
 
         AGUsbWanWatcher *usbWanWatcher = [[AGUsbWanWatcher alloc] init];
         usbWanWatcher.bridgeManager = bridgeManager;
@@ -87,6 +95,7 @@ int main(int argc, const char *argv[]) {
         [localDnsServer applyConfig:cfg];
         AGIpv6Gateway *ipv6Gateway = [[AGIpv6Gateway alloc] init];
         [ipv6Gateway applyConfig:cfg];
+        AGLanScanner *lanScanner = [[AGLanScanner alloc] init];
 
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
@@ -110,9 +119,14 @@ int main(int argc, const char *argv[]) {
         gServer.bonjourBrowser = bonjourBrowser;
         gServer.localDnsServer = localDnsServer;
         gServer.ipv6Gateway = ipv6Gateway;
+        gServer.lanScanner = lanScanner;
+        gServer.upnpServer = upnpServer;
 
         __weak AGRpcServer *weakServer = gServer;
         natPmpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
+            [weakServer publishEvent:eventType data:data];
+        };
+        upnpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };
         usbWanWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
@@ -148,6 +162,7 @@ int main(int argc, const char *argv[]) {
                 if (ipv6Gateway.enabled) { [ipv6Gateway stop]; [paused addObject:@"ipv6_gateway"]; }
                 if (localDnsServer.active) { [localDnsServer stop]; [paused addObject:@"local_dns"]; }
                 if (natPmpServer.active) { [natPmpServer stop]; [paused addObject:@"natpmp"]; }
+                if (upnpServer.active) { [upnpServer stop]; [paused addObject:@"upnp"]; }
             }
             if (disableHotspot && [hotspotController hotspotServiceEnabled]) {
                 [hotspotController disableHotspot:nil];
@@ -162,6 +177,7 @@ int main(int argc, const char *argv[]) {
             [ipv6Gateway applyConfig:curCfg];
             [localDnsServer applyConfig:curCfg];
             [natPmpServer applyConfig:curCfg];
+            [upnpServer applyConfig:curCfg];
         };
         [powerGuard applyConfig:cfg];
 
@@ -180,6 +196,7 @@ int main(int argc, const char *argv[]) {
             AGLog(@"airgated received SIGTERM, shutting down");
             [powerGuard stop];
             [usbWanWatcher stop];
+            [upnpServer stop];
             [natPmpServer stop];
             [ipv6Gateway stop];
             [localDnsServer stop];

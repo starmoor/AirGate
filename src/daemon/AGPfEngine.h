@@ -14,6 +14,7 @@
 
 - (BOOL)applyConfig:(NSDictionary *)config error:(NSError **)error;
 - (void)setDynamicPortForwards:(NSArray<NSDictionary *> *)forwards;
+- (void)setDynamicPortForwards:(NSArray<NSDictionary *> *)forwards forSource:(NSString *)source;
 - (NSDictionary *)subnetRouterStatus;
 - (void)clearAll;
 

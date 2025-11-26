@@ -91,7 +91,7 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         case AGToolsSectionProbe:
             return MAX((NSInteger)_probes.count, 1) + 1;
         case AGToolsSectionClassicTools:
-            return 5;
+            return 7;
         case AGToolsSectionDnsRoute:
             return 3;
         case AGToolsSectionStaticRoutes:
@@ -154,9 +154,15 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         } else if (indexPath.row == 3) {
             cell.textLabel.text = AGL(@"局域网唤醒 (Wake-on-LAN)", @"Wake-on-LAN");
             cell.detailTextLabel.text = @"Magic Packet";
-        } else {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = AGL(@"局域网 Bonjour 服务发现", @"Bonjour Service Browser");
             cell.detailTextLabel.text = @"AirPlay / HomeKit / SMB";
+        } else if (indexPath.row == 5) {
+            cell.textLabel.text = AGL(@"局域网存活主机扫描", @"LAN Host Scanner");
+            cell.detailTextLabel.text = @"ICMP + ARP";
+        } else {
+            cell.textLabel.text = AGL(@"TCP 端口探测", @"TCP Port Scanner");
+            cell.detailTextLabel.text = @"24 Common / Custom";
         }
         return cell;
     }
@@ -283,7 +289,9 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
         else if (indexPath.row == 1) [self presentPingPrompt];
         else if (indexPath.row == 2) [self presentTraceroutePrompt];
         else if (indexPath.row == 3) [self presentWolPrompt];
-        else [self presentBonjourBrowse];
+        else if (indexPath.row == 4) [self presentBonjourBrowse];
+        else if (indexPath.row == 5) [self presentLanScan];
+        else [self presentPortScanPromptWithDefaultHost:nil];
         return;
     }
 
@@ -695,6 +703,97 @@ typedef NS_ENUM(NSInteger, AGToolsSection) {
             });
         });
     }];
+}
+
+- (void)presentLanScan {
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:AGL(@"正在扫描局域网主机...", @"Scanning LAN Hosts...")
+                                                                     message:AGL(@"ICMP 并发探测 + 内核 ARP 表采集", @"ICMP sweep + kernel ARP harvest")
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:loading animated:YES completion:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *resp = AGRpcCall(@"lan.scan", @{ @"timeout_ms": @1500 }, nil);
+            NSDictionary *res = resp[@"result"];
+            NSString *err = resp[@"error"][@"message"];
+            NSArray *hosts = [res[@"hosts"] isKindOfClass:[NSArray class]] ? res[@"hosts"] : @[];
+            NSMutableString *lines = [NSMutableString string];
+            if (err.length > 0) {
+                [lines appendString:err];
+            } else if (hosts.count == 0) {
+                [lines appendString:AGL(@"未发现存活主机。", @"No alive hosts found.")];
+            } else {
+                [lines appendFormat:@"%@ (%@) · %.0f ms\n\n", res[@"cidr"] ?: @"", res[@"interface"] ?: @"", [res[@"duration_ms"] doubleValue]];
+                for (NSDictionary *h in hosts) {
+                    NSString *rtt = h[@"rtt_ms"] ? [NSString stringWithFormat:@"%.1fms", [h[@"rtt_ms"] doubleValue]] : @"ARP";
+                    NSString *name = [h[@"hostname"] length] ? [NSString stringWithFormat:@" [%@]", h[@"hostname"]] : @"";
+                    NSString *mac = [h[@"mac"] length] ? h[@"mac"] : @"-";
+                    [lines appendFormat:@"• %@%@ (%@)\n  %@\n", h[@"ip"] ?: @"", name, rtt, mac];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [loading dismissViewControllerAnimated:YES completion:^{
+                    NSString *title = [NSString stringWithFormat:@"%@ (%lu)", AGL(@"局域网存活主机", @"LAN Alive Hosts"), (unsigned long)hosts.count];
+                    [self presentResultAlertTitle:title message:lines];
+                }];
+            });
+        });
+    }];
+}
+
+- (void)presentPortScanPromptWithDefaultHost:(NSString *)defaultHost {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"TCP 端口探测", @"TCP Port Scanner")
+                                                                message:AGL(@"端口留空默认扫描 24 个常用端口，支持逗号与范围（如 22,80,443,8000-8010）", @"Leave ports blank for 24 common ports, or enter e.g. 22,80,443,8000-8010")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"目标 IP 或主机名 (如 192.168.1.1)", @"Target IP or host");
+        tf.text = defaultHost ?: @"192.168.1.1";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = AGL(@"端口范围 (可选，默认 24 个常用端口)", @"Ports (optional, default 24 common)");
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"开始扫描", @"Scan") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *host = [ac.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *ports = [ac.textFields[1].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (host.length == 0) return;
+        UIAlertController *loading = [UIAlertController alertControllerWithTitle:AGL(@"正在探测端口...", @"Scanning Ports...")
+                                                                         message:host
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+        [self presentViewController:loading animated:YES completion:^{
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:host forKey:@"host"];
+                if (ports.length > 0) p[@"ports"] = ports;
+                NSDictionary *resp = AGRpcCall(@"lan.ports", p, nil);
+                NSDictionary *res = resp[@"result"];
+                NSString *err = resp[@"error"][@"message"];
+                NSArray *open = [res[@"open_ports"] isKindOfClass:[NSArray class]] ? res[@"open_ports"] : @[];
+                NSMutableString *lines = [NSMutableString string];
+                if (err.length > 0) {
+                    [lines appendString:err];
+                } else {
+                    [lines appendFormat:@"%@ (%@)\n%@: %@ / %@ · %.0f ms\n\n",
+                     res[@"host"] ?: host, res[@"resolved_ip"] ?: @"-",
+                     AGL(@"开放端口", @"Open"), @(open.count), res[@"scanned_count"] ?: @0,
+                     [res[@"duration_ms"] doubleValue]];
+                    if (open.count == 0) {
+                        [lines appendString:AGL(@"未检测到开放端口。", @"No open ports detected.")];
+                    } else {
+                        for (NSDictionary *o in open) {
+                            NSString *svc = [o[@"service"] length] ? o[@"service"] : @"-";
+                            [lines appendFormat:@"• %@/tcp  (%@)  %.1f ms\n", o[@"port"], svc, [o[@"rtt_ms"] doubleValue]];
+                        }
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [loading dismissViewControllerAnimated:YES completion:^{
+                        [self presentResultAlertTitle:AGL(@"端口探测结果", @"Port Scan Result") message:lines];
+                    }];
+                });
+            });
+        }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end

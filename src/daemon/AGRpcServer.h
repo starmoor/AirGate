@@ -23,6 +23,8 @@
 @class AGBonjourBrowser;
 @class AGLocalDnsServer;
 @class AGIpv6Gateway;
+@class AGLanScanner;
+@class AGUpnpIgdServer;
 
 @interface AGRpcServer : NSObject
 
@@ -47,6 +49,8 @@
 @property (nonatomic, strong) AGBonjourBrowser *bonjourBrowser;
 @property (nonatomic, strong) AGLocalDnsServer *localDnsServer;
 @property (nonatomic, strong) AGIpv6Gateway *ipv6Gateway;
+@property (nonatomic, strong) AGLanScanner *lanScanner;
+@property (nonatomic, strong) AGUpnpIgdServer *upnpServer;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
 - (void)applyRuntimeConfig:(NSDictionary *)cfg;

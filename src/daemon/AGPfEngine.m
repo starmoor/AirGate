@@ -198,7 +198,7 @@ enum {
     dispatch_queue_t _queue;
 
     NSDictionary *_lastConfig;
-    NSArray<NSDictionary *> *_dynamicPortForwards;
+    NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *_dynamicPortForwardsBySource;
     NSString *_activeSubnetInboundIf;
     NSArray<NSDictionary *> *_activeSubnetTargets;
     BOOL _subnetMasquerade;
@@ -216,6 +216,7 @@ static const char *AGLoadCStrSym(void *h, const char *name) {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.pf", DISPATCH_QUEUE_SERIAL);
+        _dynamicPortForwardsBySource = [NSMutableDictionary dictionary];
         [self loadPacketFilter];
     }
     return self;
@@ -308,7 +309,16 @@ static BOOL AGReadIpForwarding(void) {
 }
 
 - (void)setDynamicPortForwards:(NSArray<NSDictionary *> *)forwards {
-    _dynamicPortForwards = [forwards isKindOfClass:[NSArray class]] ? [forwards copy] : @[];
+    [self setDynamicPortForwards:forwards forSource:@"natpmp"];
+}
+
+- (void)setDynamicPortForwards:(NSArray<NSDictionary *> *)forwards forSource:(NSString *)source {
+    NSString *key = (source.length > 0) ? source : @"default";
+    if ([forwards isKindOfClass:[NSArray class]] && forwards.count > 0) {
+        _dynamicPortForwardsBySource[key] = [forwards copy];
+    } else {
+        [_dynamicPortForwardsBySource removeObjectForKey:key];
+    }
     if (_lastConfig) {
         [self applyConfig:_lastConfig error:nil];
     }
@@ -363,7 +373,13 @@ static BOOL AGReadIpForwarding(void) {
     if (localDnsPort < 1024 || localDnsPort > 65535) localDnsPort = 5354;
     NSArray<NSDictionary *> *portForwards = (enabled && [config[@"port_forwards"] isKindOfClass:[NSArray class]])
                                             ? config[@"port_forwards"] : @[];
-    NSArray<NSDictionary *> *dynForwards = (enabled && _dynamicPortForwards.count > 0) ? _dynamicPortForwards : @[];
+    NSMutableArray<NSDictionary *> *dynForwards = [NSMutableArray array];
+    if (enabled) {
+        for (NSString *srcKey in _dynamicPortForwardsBySource) {
+            NSArray<NSDictionary *> *arr = _dynamicPortForwardsBySource[srcKey];
+            if (arr.count > 0) [dynForwards addObjectsFromArray:arr];
+        }
+    }
 
     // Resolve VPN inbound subnet router targets
     NSDictionary *sr = config[@"subnet_router"];

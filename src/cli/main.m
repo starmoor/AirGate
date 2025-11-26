@@ -22,6 +22,8 @@ static void AGPrintUsage(void) {
            "  ipv6-gw    on | off | status | upstream <auto|if>\n"
            "  subnet-router on | off | status | inbound <auto|utunX> | targets <t1,t2> | masquerade <on|off> | exclude-utun <utunX|clear>\n"
            "  natpmp     on | off | status | clear | external <auto|if>\n"
+           "  upnp       on | off | status | clear | external <auto|if> | port <n>\n"
+           "  lan        scan [if] [timeout_ms] | ports <host> [ports] [timeout_ms]\n"
            "  usb-wan    on | off | status | mode <nat|bridge> | auto-hotspot <on|off>\n"
            "  power      status | mode <system|custom> | threshold <pct> | pause-heavy <on|off> | disable-hotspot <on|off>\n"
            "  neigh      list [if]\n"
@@ -880,6 +882,49 @@ int main(int argc, const char *argv[]) {
                 params = @{ @"upstream_if": args[2] };
                 viewMode = @"ipv6_gw";
             }
+        } else if ([cmd isEqualToString:@"upnp"]) {
+            if (args.count == 1 || [sub isEqualToString:@"status"]) {
+                method = @"upnp.status";
+                viewMode = @"upnp";
+            } else if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"]) {
+                method = @"upnp.set";
+                params = @{ @"enabled": @([sub isEqualToString:@"on"]) };
+                viewMode = @"upnp";
+            } else if ([sub isEqualToString:@"clear"]) {
+                method = @"upnp.clear";
+                viewMode = @"upnp";
+            } else if ([sub isEqualToString:@"external"] && args.count >= 3) {
+                method = @"upnp.set";
+                params = @{ @"external_if": args[2] };
+                viewMode = @"upnp";
+            } else if ([sub isEqualToString:@"port"] && args.count >= 3) {
+                method = @"upnp.set";
+                params = @{ @"http_port": @([args[2] integerValue]) };
+                viewMode = @"upnp";
+            }
+        } else if ([cmd isEqualToString:@"lan"]) {
+            if (args.count == 1 || [sub isEqualToString:@"scan"]) {
+                method = @"lan.scan";
+                NSMutableDictionary *p = [NSMutableDictionary dictionary];
+                if (args.count >= 3) p[@"interface"] = args[2];
+                if (args.count >= 4) p[@"timeout_ms"] = @([args[3] integerValue]);
+                params = p;
+                viewMode = @"lan.scan";
+            } else if ([sub isEqualToString:@"ports"] && args.count >= 3) {
+                method = @"lan.ports";
+                NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:args[2] forKey:@"host"];
+                if (args.count >= 4) p[@"ports"] = args[3];
+                if (args.count >= 5) p[@"timeout_ms"] = @([args[4] integerValue]);
+                params = p;
+                viewMode = @"lan.ports";
+            }
+        } else if ([cmd isEqualToString:@"portscan"] && args.count >= 2) {
+            method = @"lan.ports";
+            NSMutableDictionary *p = [NSMutableDictionary dictionaryWithObject:sub forKey:@"host"];
+            if (args.count >= 3) p[@"ports"] = args[2];
+            if (args.count >= 4) p[@"timeout_ms"] = @([args[3] integerValue]);
+            params = p;
+            viewMode = @"lan.ports";
         } else if ([cmd isEqualToString:@"config"] && args.count >= 2) {
             if ([sub isEqualToString:@"get"]) {
                 method = @"config.get";
@@ -1473,6 +1518,73 @@ int main(int argc, const char *argv[]) {
             printf("counters:         ra_sent=%llu  ndp_proxied=%llu\n",
                    [res[@"ra_sent"] unsignedLongLongValue],
                    [res[@"ndp_proxied"] unsignedLongLongValue]);
+        } else if ([viewMode isEqualToString:@"upnp"]) {
+            printf("upnp_igd:         %s (active=%s, listen_if=%s, http=:%ld)\n",
+                   [res[@"enabled"] boolValue] ? "ON" : "OFF",
+                   [res[@"active"] boolValue] ? "YES" : "NO",
+                   [res[@"listen_if"] UTF8String] ?: "bridge100",
+                   (long)[res[@"http_port"] integerValue]);
+            printf("external:         %s (%s)\n",
+                   [res[@"external_if"] UTF8String] ?: "-",
+                   [res[@"external_ip"] UTF8String] ?: "-");
+            if ([res[@"location"] length]) {
+                printf("location:         %s\n", [res[@"location"] UTF8String]);
+            }
+            if ([res[@"last_error"] length]) {
+                printf("last_error:       %s\n", [res[@"last_error"] UTF8String]);
+            }
+            printf("stats:            ssdp_replies=%llu  soap_requests=%llu\n",
+                   [res[@"ssdp_replies"] unsignedLongLongValue],
+                   [res[@"soap_requests"] unsignedLongLongValue]);
+            NSArray *leases = res[@"leases"];
+            printf("active_leases:    %lu / %ld\n", (unsigned long)leases.count, (long)[res[@"max_leases"] integerValue]);
+            for (NSDictionary *l in leases) {
+                printf("  %-4s :%ld -> %s:%ld (%lds left) %s\n",
+                       [l[@"proto"] UTF8String] ?: "tcp",
+                       (long)[l[@"ext_port"] integerValue],
+                       [l[@"client_ip"] UTF8String] ?: "-",
+                       (long)[l[@"int_port"] integerValue],
+                       (long)[l[@"remaining_sec"] integerValue],
+                       [l[@"desc"] UTF8String] ?: "");
+            }
+        } else if ([viewMode isEqualToString:@"lan.scan"]) {
+            NSArray *hosts = res[@"hosts"];
+            printf("LAN Scan %s on %s (%lu alive / %ld scanned in %.1f ms):\n",
+                   [res[@"cidr"] UTF8String] ?: "-",
+                   [res[@"interface"] UTF8String] ?: "-",
+                   (unsigned long)hosts.count,
+                   (long)[res[@"scanned_count"] integerValue],
+                   [res[@"duration_ms"] doubleValue]);
+            printf("  %-16s %-18s %-8s %-12s %s\n", "IP", "MAC", "RTT", "METHODS", "NAME");
+            for (NSDictionary *h in hosts) {
+                NSString *rtt = h[@"rtt_ms"] ? [NSString stringWithFormat:@"%.1fms", [h[@"rtt_ms"] doubleValue]] : @"-";
+                NSString *meth = [h[@"methods"] componentsJoinedByString:@","] ?: @"";
+                printf("  %-16s %-18s %-8s %-12s %s\n",
+                       [h[@"ip"] UTF8String] ?: "-",
+                       [h[@"mac"] length] ? [h[@"mac"] UTF8String] : "-",
+                       rtt.UTF8String,
+                       meth.UTF8String,
+                       [h[@"hostname"] length] ? [h[@"hostname"] UTF8String] : "-");
+            }
+        } else if ([viewMode isEqualToString:@"lan.ports"]) {
+            NSArray *open = res[@"open_ports"];
+            printf("Port Scan %s (%s): %lu open / %ld scanned (closed=%ld, filtered=%ld) in %.1f ms\n",
+                   [res[@"host"] UTF8String] ?: "-",
+                   [res[@"resolved_ip"] UTF8String] ?: "-",
+                   (unsigned long)open.count,
+                   (long)[res[@"scanned_count"] integerValue],
+                   (long)[res[@"closed_count"] integerValue],
+                   (long)[res[@"filtered_count"] integerValue],
+                   [res[@"duration_ms"] doubleValue]);
+            if (open.count > 0) {
+                printf("  %-8s %-14s %s\n", "PORT", "SERVICE", "RTT");
+                for (NSDictionary *p in open) {
+                    printf("  %-8ld %-14s %.1f ms\n",
+                           (long)[p[@"port"] integerValue],
+                           [p[@"service"] length] ? [p[@"service"] UTF8String] : "-",
+                           [p[@"rtt_ms"] doubleValue]);
+                }
+            }
         } else if ([viewMode isEqualToString:@"hotspot.wireless"]) {
             printf("password:         %s (%ld chars)\n",
                    [res[@"password"] length] ? [res[@"password"] UTF8String] : "(unavailable)",

@@ -324,6 +324,17 @@ Opt-in IPv6 gateway passthrough (SLAAC Router Advertisements on `bridge100` + ND
 - `ipv6_gateway.set`: `{ "enabled": true, "upstream_if": "auto" }`
 - **Result**: `{ "enabled", "active", "configured_upstream_if", "upstream_if", "lan_if", "prefix", "ip6_forwarding", "ip6_forwarding_managed", "ra_sent", "ndp_proxied" }`
 
+### `lan.scan` / `lan.ports`
+On-demand LAN alive host scanner and parallel TCP port scanner (zero background overhead):
+- `lan.scan`: `{ "interface": "en0", "timeout_ms": 1500 }` (both optional; capped at `/24`) -> `{ "interface", "local_ip", "cidr", "scanned_count", "alive_count", "duration_ms", "hosts": [{ "ip", "mac", "hostname", "is_self", "rtt_ms", "methods": [...] }] }`
+- `lan.ports`: `{ "host": "192.168.1.1", "ports": "22,80,443,8000-8010", "timeout_ms": 800, "interface": "" }` (`ports` optional, defaults to 24 common ports, max 512) -> `{ "host", "resolved_ip", "scanned_count", "open_count", "closed_count", "filtered_count", "duration_ms", "open_ports": [{ "port", "service", "rtt_ms" }] }`
+
+### `upnp.status` / `upnp.set` / `upnp.clear`
+Opt-in UPnP IGD v1 automatic port-mapping server (`UDP 239.255.255.250:1900` SSDP + HTTP/SOAP `WANIPConnection:1`, default TCP `:5352`), sharing `AGPfEngine` dynamic port forwards alongside NAT-PMP/PCP:
+- `upnp.set`: `{ "enabled": true, "listen_if": "bridge100", "external_if": "auto", "http_port": 5352, "max_leases": 64, "max_lifetime_sec": 7200 }`
+- `upnp.clear`: clears all active UPnP leases and removes their PF rules.
+- **Result**: `{ "enabled", "active", "listen_if", "external_if", "external_ip", "http_port", "location", "max_leases", "max_lifetime_sec", "lease_count", "ssdp_replies", "soap_requests", "leases": [...] }`
+
 ## Error Codes
 
 | Code | Meaning |

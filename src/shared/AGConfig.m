@@ -84,6 +84,14 @@ NSDictionary *AGConfigDefault(void) {
             @"max_leases": @64,
             @"max_lifetime_sec": @7200
         },
+        @"upnp": @{
+            @"enabled": @NO,
+            @"listen_if": @"bridge100",
+            @"external_if": @"auto",
+            @"http_port": @5352,
+            @"max_leases": @64,
+            @"max_lifetime_sec": @7200
+        },
         @"usb_wan": @{
             @"enabled": @NO,
             @"mode": @"nat",

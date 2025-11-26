@@ -13,6 +13,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 @implementation AGGatewayTuningController {
     NSDictionary *_snap;
     NSDictionary *_natpmp;
+    NSDictionary *_upnp;
     NSDictionary *_subnetRouter;
     NSDictionary *_usbWan;
     NSDictionary *_localDns;
@@ -38,6 +39,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *res = AGRpcCall(@"gateway.tuning", @{}, nil)[@"result"];
         NSDictionary *np  = AGRpcCall(@"natpmp.status", @{}, nil)[@"result"];
+        NSDictionary *up  = AGRpcCall(@"upnp.status", @{}, nil)[@"result"];
         NSDictionary *sr  = AGRpcCall(@"subnet_router.status", @{}, nil)[@"result"];
         NSDictionary *uw  = AGRpcCall(@"usb_wan.status", @{}, nil)[@"result"];
         NSDictionary *ld  = AGRpcCall(@"local_dns.status", @{}, nil)[@"result"];
@@ -45,6 +47,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_snap = res ?: @{};
             self->_natpmp = np ?: @{};
+            self->_upnp = up ?: @{};
             self->_subnetRouter = sr ?: @{};
             self->_usbWan = uw ?: @{};
             self->_localDns = ld ?: @{};
@@ -107,8 +110,8 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == AGTuningSectionServices) {
-        return AGL(@"按需开启：NAT-PMP/PCP、VPN 入站子网路由、USB 便携路由、本地域名解析、IPv6 透传。",
-                   @"Opt-in gateway services: NAT-PMP/PCP, VPN subnet router, USB travel router, local DNS, IPv6 passthrough.");
+        return AGL(@"按需开启：NAT-PMP/PCP、UPnP IGD、VPN 入站子网路由、USB 便携路由、本地域名解析、IPv6 透传。",
+                   @"Opt-in gateway services: NAT-PMP/PCP, UPnP IGD, VPN subnet router, USB travel router, local DNS, IPv6 passthrough.");
     }
     if (section == AGTuningSectionKnobs) {
         return AGL(@"直接读写 XNU 内核 sysctl，重启 daemon 或恢复默认设置时自动还原系统初始值。",
@@ -119,7 +122,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGTuningSectionServices: return 5;
+        case AGTuningSectionServices: return 6;
         case AGTuningSectionKnobs: return 7;
         case AGTuningSectionStats: return 4;
         case AGTuningSectionReset: return 1;
@@ -182,7 +185,7 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                 ? [NSString stringWithFormat:@".%@ · %ld %@", _localDns[@"domain"] ?: @"lan", (long)cnt, AGL(@"条", @"hosts")]
                 : AGL(@"已关闭", @"Off");
             if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-        } else {
+        } else if (indexPath.row == 4) {
             cell.textLabel.text = AGL(@"IPv6 网关透传", @"IPv6 Gateway Passthrough");
             BOOL on = [_ipv6Gw[@"enabled"] boolValue];
             BOOL act = [_ipv6Gw[@"active"] boolValue];
@@ -192,6 +195,14 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
             } else {
                 cell.detailTextLabel.text = on ? AGL(@"等待 IPv6 前缀", @"Waiting Prefix") : AGL(@"已关闭", @"Off");
             }
+        } else {
+            cell.textLabel.text = @"UPnP IGD";
+            BOOL on = [_upnp[@"enabled"] boolValue];
+            NSInteger leases = [_upnp[@"lease_count"] integerValue];
+            cell.detailTextLabel.text = on
+                ? [NSString stringWithFormat:AGL(@"运行中 · %ld 条映射", @"ON · %ld leases"), (long)leases]
+                : AGL(@"已关闭", @"Off");
+            if (on) cell.detailTextLabel.textColor = [UIColor systemGreenColor];
         }
         return cell;
     }
@@ -274,7 +285,8 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
         else if (indexPath.row == 1) [self presentSubnetRouterSheet];
         else if (indexPath.row == 2) [self presentUsbWanSheet];
         else if (indexPath.row == 3) [self presentLocalDnsSheet];
-        else [self presentIpv6GwSheet];
+        else if (indexPath.row == 4) [self presentIpv6GwSheet];
+        else [self presentUpnpSheet];
         return;
     }
     if (indexPath.section != AGTuningSectionKnobs) return;
@@ -572,6 +584,31 @@ typedef NS_ENUM(NSInteger, AGTuningSection) {
                                          handler:^(UIAlertAction *a) {
         [self callServiceRpc:@"ipv6_gateway.set" params:@{ @"upstream_if": @"pdp_ip0" }];
     }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)presentUpnpSheet {
+    BOOL on = [_upnp[@"enabled"] boolValue];
+    NSInteger leases = [_upnp[@"lease_count"] integerValue];
+    NSString *msg = [NSString stringWithFormat:@"SSDP :1900 · HTTP :%@ · %ld %@\nSSDP: %@ · SOAP: %@",
+                     _upnp[@"http_port"] ?: @5352, (long)leases, AGL(@"条映射", @"leases"),
+                     _upnp[@"ssdp_replies"] ?: @0, _upnp[@"soap_requests"] ?: @0];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"UPnP IGD"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:(on ? AGL(@"关闭 UPnP IGD", @"Disable UPnP IGD") : AGL(@"开启 UPnP IGD", @"Enable UPnP IGD"))
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self callServiceRpc:@"upnp.set" params:@{ @"enabled": @(!on) }];
+    }]];
+    if (leases > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空当前映射", @"Clear Active Leases")
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(UIAlertAction *a) {
+            [self callServiceRpc:@"upnp.clear" params:@{}];
+        }]];
+    }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }

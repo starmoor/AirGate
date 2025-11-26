@@ -11,6 +11,7 @@
 #import "AGGatewayTuning.h"
 #import "AGHotspotController.h"
 #import "AGIpv6Gateway.h"
+#import "AGLanScanner.h"
 #import "AGLocalDnsServer.h"
 #import "AGLog.h"
 #import "AGMdnsReflector.h"
@@ -23,6 +24,7 @@
 #import "AGPowerGuard.h"
 #import "AGTelemetry.h"
 #import "AGTlsSnooper.h"
+#import "AGUpnpIgdServer.h"
 #import "AGUsbWanWatcher.h"
 #import "AGWiFiRadio.h"
 #import <fcntl.h>
@@ -265,6 +267,7 @@ static void AGRestartMisdIfIdle(void) {
     [self.mdnsReflector applyConfig:cfg];
     [self.powerGuard applyConfig:cfg];
     [self.natPmpServer applyConfig:cfg];
+    [self.upnpServer applyConfig:cfg];
     [self.usbWanWatcher applyConfig:cfg];
     [self.localDnsServer applyConfig:cfg];
     [self.ipv6Gateway applyConfig:cfg];
@@ -321,6 +324,7 @@ static void AGRestartMisdIfIdle(void) {
         [self.localDnsServer stop];
         [self.ipv6Gateway stop];
         [self.natPmpServer stop];
+        [self.upnpServer stop];
         [self.usbWanWatcher stop];
         [self.failoverWatcher resetState];
         [self.gatewayTuning restoreDefaults];
@@ -1367,6 +1371,70 @@ static void AGRestartMisdIfIdle(void) {
         [self applyRuntimeConfig:updated];
         NSDictionary *st = self.ipv6Gateway ? [self.ipv6Gateway status] : @{};
         [self publishEvent:@"ipv6_gateway.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"lan.scan"]) {
+        if (!self.lanScanner) {
+            return [self errorResponse:reqId code:-32004 message:@"LAN scanner unavailable"];
+        }
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        int timeoutMs = params[@"timeout_ms"] ? [params[@"timeout_ms"] intValue] : 1500;
+        NSError *scanErr = nil;
+        NSDictionary *res = [self.lanScanner scanSubnetOnInterface:iface timeoutMs:timeoutMs error:&scanErr];
+        if (!res) {
+            return [self errorResponse:reqId code:-32004 message:scanErr.localizedDescription ?: @"LAN scan failed"];
+        }
+        return [self okResponse:reqId result:res];
+    }
+
+    if ([method isEqualToString:@"lan.ports"]) {
+        if (!self.lanScanner) {
+            return [self errorResponse:reqId code:-32004 message:@"LAN scanner unavailable"];
+        }
+        NSString *host = [params[@"host"] isKindOfClass:[NSString class]] ? params[@"host"] : @"";
+        if (host.length == 0) {
+            return [self errorResponse:reqId code:-32602 message:@"Required: host"];
+        }
+        NSString *portSpec = [params[@"ports"] isKindOfClass:[NSString class]] ? params[@"ports"] : nil;
+        int timeoutMs = params[@"timeout_ms"] ? [params[@"timeout_ms"] intValue] : 800;
+        NSString *iface = [params[@"interface"] isKindOfClass:[NSString class]] ? params[@"interface"] : nil;
+        NSError *scanErr = nil;
+        NSDictionary *res = [self.lanScanner scanPortsOnHost:host portSpec:portSpec timeoutMs:timeoutMs iface:iface error:&scanErr];
+        if (!res) {
+            return [self errorResponse:reqId code:-32004 message:scanErr.localizedDescription ?: @"Port scan failed"];
+        }
+        return [self okResponse:reqId result:res];
+    }
+
+    if ([method isEqualToString:@"upnp.status"]) {
+        return [self okResponse:reqId result:(self.upnpServer ? [self.upnpServer status] : @{})];
+    }
+
+    if ([method isEqualToString:@"upnp.set"]) {
+        NSDictionary *cur = AGConfigLoad();
+        NSMutableDictionary *upPatch = [NSMutableDictionary dictionary];
+        if (params[@"enabled"] != nil) upPatch[@"enabled"] = @([params[@"enabled"] boolValue]);
+        if ([params[@"listen_if"] isKindOfClass:[NSString class]]) upPatch[@"listen_if"] = params[@"listen_if"];
+        if ([params[@"external_if"] isKindOfClass:[NSString class]]) upPatch[@"external_if"] = params[@"external_if"];
+        if (params[@"http_port"] != nil) upPatch[@"http_port"] = params[@"http_port"];
+        if (params[@"max_leases"] != nil) upPatch[@"max_leases"] = params[@"max_leases"];
+        if (params[@"max_lifetime_sec"] != nil) upPatch[@"max_lifetime_sec"] = params[@"max_lifetime_sec"];
+        NSDictionary *updated = AGConfigMerge(cur, @{ @"upnp": upPatch });
+        NSError *saveErr = nil;
+        if (!AGConfigSave(updated, &saveErr)) {
+            return [self errorResponse:reqId code:-32003 message:saveErr.localizedDescription ?: @"Failed to save config"];
+        }
+        [self applyRuntimeConfig:updated];
+        NSDictionary *st = self.upnpServer ? [self.upnpServer status] : @{};
+        [self publishEvent:@"upnp.changed" data:st];
+        return [self okResponse:reqId result:st];
+    }
+
+    if ([method isEqualToString:@"upnp.clear"]) {
+        [self.upnpServer clearLeases];
+        NSDictionary *st = self.upnpServer ? [self.upnpServer status] : @{};
+        [self publishEvent:@"upnp.changed" data:st];
         return [self okResponse:reqId result:st];
     }
 
