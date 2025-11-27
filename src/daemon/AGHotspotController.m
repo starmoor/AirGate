@@ -71,6 +71,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     void *_carKitHandle;
     id _carSessionStatus;
     int _carPlayNotifyToken;
+    int _netChangeToken;
 }
 
 - (instancetype)init {
@@ -78,6 +79,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.hotspot", DISPATCH_QUEUE_SERIAL);
         _carPlayNotifyToken = -1;
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
         [self loadFrameworks];
     }
     return self;
@@ -247,11 +249,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
             [self teardownCarPlayObserverLocked];
         }
 
-        if (idleSec == 0) {
-            [self stopTimerLocked];
-        } else {
-            [self startTimerLocked];
-        }
+        [self syncIdleTimerForBridgeLocked];
 
         // Sync SoftAP band with CoreWiFi:
         // - When enabled, apply explicit 2.4ghz/5ghz selection if changed.
@@ -272,8 +270,41 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     });
 }
 
+- (void)registerBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) return;
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.system.config.network_change", &_netChangeToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf syncIdleTimerForBridgeLocked];
+    });
+}
+
+- (void)unregisterBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+}
+
+- (void)syncIdleTimerForBridgeLocked {
+    if (_autoOffIdleSec == 0) {
+        [self unregisterBridgeWatcherLocked];
+        [self stopTimerLocked];
+        _idleSince = 0;
+        return;
+    }
+    [self registerBridgeWatcherLocked];
+    if (if_nametoindex("bridge100") != 0) {
+        if (!_timer) [self startTimerLocked];
+    } else {
+        [self stopTimerLocked];
+        _idleSince = 0;
+    }
+}
+
 - (void)stop {
     dispatch_sync(_queue, ^{
+        [self unregisterBridgeWatcherLocked];
         [self stopTimerLocked];
         [self teardownCarPlayObserverLocked];
         self->_idleSince = 0;
@@ -304,10 +335,14 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 }
 
 - (void)checkIdleLocked {
-    if (_autoOffIdleSec == 0) return;
+    if (_autoOffIdleSec == 0) {
+        [self stopTimerLocked];
+        return;
+    }
 
     if (if_nametoindex("bridge100") == 0) {
         _idleSince = 0;
+        [self stopTimerLocked];
         return;
     }
 

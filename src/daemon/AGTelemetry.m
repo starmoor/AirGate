@@ -7,6 +7,7 @@
 #import <fcntl.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <notify.h>
 #import <sys/ioctl.h>
 #import <unistd.h>
 
@@ -47,6 +48,7 @@
     uint8_t *_bpfBuf;
     u_int _bpfBufLen;
     NSMutableDictionary<NSString *, AGClientStat *> *_clientStats;
+    int _netChangeToken;
 }
 
 - (instancetype)init {
@@ -55,13 +57,48 @@
         _queue = dispatch_queue_create("com.starmoor.airgate.telemetry", DISPATCH_QUEUE_SERIAL);
         _intervalMs = 2000;
         _bpfFd = -1;
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
         _clientStats = [NSMutableDictionary dictionary];
     }
     return self;
 }
 
+- (void)dealloc {
+    [self stop];
+}
+
 - (BOOL)running {
     return _timer != nil;
+}
+
+- (void)registerBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) return;
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.system.config.network_change", &_netChangeToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf syncTimerForBridgeLocked];
+    });
+}
+
+- (void)unregisterBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+}
+
+- (void)syncTimerForBridgeLocked {
+    if (!_enabled) {
+        [self unregisterBridgeWatcherLocked];
+        [self stopTimerLocked];
+        return;
+    }
+    [self registerBridgeWatcherLocked];
+    if (if_nametoindex("bridge100") != 0) {
+        if (!_timer) [self startTimerLocked];
+    } else {
+        [self stopTimerLocked];
+    }
 }
 
 - (void)applyConfig:(NSDictionary *)config {
@@ -71,20 +108,26 @@
         if (iv < 500) iv = 2000;
         if (iv > 30000) iv = 30000;
 
+        BOOL intervalChanged = (iv != self->_intervalMs);
         self->_enabled = en;
         self->_intervalMs = iv;
 
         if (!en) {
+            [self unregisterBridgeWatcherLocked];
             [self stopTimerLocked];
             return;
         }
-        [self startTimerLocked];
+        if (intervalChanged && self->_timer) {
+            [self stopTimerLocked];
+        }
+        [self syncTimerForBridgeLocked];
     });
 }
 
 - (void)stop {
     dispatch_sync(_queue, ^{
         self->_enabled = NO;
+        [self unregisterBridgeWatcherLocked];
         [self stopTimerLocked];
     });
 }
@@ -245,12 +288,9 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
 }
 
 - (void)sampleCountersLocked {
-    // Low-power guard: if bridge100 does not exist, close BPF and skip work immediately.
+    // Low-power guard: if bridge100 disappears, stop timer completely until network_change.
     if (if_nametoindex("bridge100") == 0) {
-        _bridgeRxBps = 0;
-        _bridgeTxBps = 0;
-        _lastSampleTs = 0;
-        [self closeBpfLocked];
+        [self stopTimerLocked];
         return;
     }
 

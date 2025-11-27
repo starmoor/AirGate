@@ -41,6 +41,25 @@ Single source of truth for every process AirGate injects into and every kernel/s
 | Packet Tap | `/dev/bpf0..31` (`O_RDONLY`, non-blocking) | Opt-in only: `telemetry.enabled`, `capture.start`/`stream`, `dns_snoop.start`, `tls_snoop.start` | Closed immediately when stopped or when `bridge100` goes down. |
 | DNS Cache Flush | `kill(mDNSResponder, SIGHUP)` | Explicit user/CLI action only (`network.dns_flush`) | Standard Darwin DNS cache reload signal. |
 
+### Background Timers & Wakeup Sources Inventory (Low-Power Audit)
+
+Every periodic timer, Darwin notification, and persistent system observer in `airgated` MUST be registered here. When `enabled == false` or `bridge100` is inactive, zero periodic timers may run.
+
+| Module | Wakeup Source | Interval & Leeway | Active Gate | Idle / Disabled State |
+|---|---|---|---|---|
+| `AGTelemetry` | GCD Timer + Darwin `network_change` | `interval_ms` (default 2s) / `250ms` leeway | Timer runs only when `enabled && telemetry.enabled && bridge100 up` | Bridge down: timer cancelled, BPF closed; Disabled: `network_change` unregistered. |
+| `AGFailoverWatcher` | GCD Timer + Darwin `network_change` | `10s` / `2s` leeway | Timer runs only when `enabled && failover_enabled && bridge100 up` | Bridge down: timer cancelled; Disabled: `network_change` unregistered. |
+| `AGMdnsReflector` | GCD Timer + UDP `:5353` + Darwin `network_change` | `15s` / `2s` leeway | Timer & socket run only when `enabled && mdns_reflector_enabled && bridge100 up` | Bridge down: timer cancelled & socket closed; Disabled: `network_change` unregistered. |
+| `AGIpv6Gateway` | GCD Timer + ICMPv6 socket + Darwin `network_change` | `30s` / `2s` leeway | Timer & socket run only when `enabled && ipv6_gateway.enabled && bridge100 up` | Bridge down: timer cancelled, socket closed, `ip6.forwarding` restored; Disabled: `network_change` unregistered. |
+| `AGHotspotController` | GCD Timer + Darwin `network_change` | `30s` / `5s` leeway | Timer runs only when `enabled && auto_off_idle_sec > 0 && bridge100 up` | Bridge down: timer cancelled; Disabled: `network_change` unregistered. |
+| `AGHotspotController` | `CARSessionStatus` + Darwin `carkit.connectionchanged` | Event-driven (no timer) | Only when `enabled && hotspot.carplay_yield` | Torn down & released when disabled. |
+| `AGNatPmpServer` | GCD Timer + UDP `:5351` | `30s` / `2s` leeway | Timer runs only when `leases.count > 0` | Empty leases: timer cancelled; Disabled: socket closed. |
+| `AGUpnpIgdServer` | GCD Timer + SSDP `:1900` + TCP `:5352` | `30s` / `2s` leeway | Timer runs only when `leases.count > 0` | Empty leases: timer cancelled; Disabled: sockets closed. |
+| `AGPowerGuard` | Darwin `lowpowermode`, `powersources.percent`, `powersources.source` | Event-driven (no timer) | Only when `enabled && power.mode == "custom"` and an action is checked | Default `system` mode & disabled: all 3 tokens cancelled, zero IOKit reads. |
+| `AGWifiKeepAlive` | Darwin `network_change` (+ IOKit assertions when engaged) | Event-driven (no timer) | `network_change` registered only when `enabled && mode == "hotspot"` | `off` / disabled: unregistered & all assertions/WoW released; `always`: zero watchers. |
+| `AGUsbWanWatcher` | `SCDynamicStore` interface watcher | Event-driven (no timer) | Only when `enabled && usb_wan.enabled` | Torn down when disabled. |
+| `AGCapture` / `AGDnsSnooper` / `AGTlsSnooper` | One-shot timeout GCD timer + `/dev/bpf*` | Bounded timeout (auto-stop) | On-demand RPC only | Closed immediately on stop or timeout. |
+
 ## 1. Wi-Fi Concurrency (`wifid`)
 
 - Modern Apple Broadcom SoCs (RSDB) natively support `STA + SoftAP` and `STA + AWDL + SoftAP` concurrency (`en0` + `ap1` + `awdl0`).

@@ -7,6 +7,7 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <net/if_dl.h>
+#import <notify.h>
 #import <netinet/icmp6.h>
 #import <netinet/in.h>
 #ifndef IPV6_PKTINFO
@@ -81,6 +82,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     int _sockFd;
     dispatch_source_t _readSource;
     dispatch_source_t _raTimer;
+    int _netChangeToken;
 
     BOOL _enabled;
     NSDictionary *_lastConfig;
@@ -111,9 +113,14 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.ipv6gw", DISPATCH_QUEUE_SERIAL);
         _sockFd = -1;
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
         _configuredUpstream = @"auto";
     }
     return self;
+}
+
+- (void)dealloc {
+    [self stop];
 }
 
 - (BOOL)enabled { return _enabled; }
@@ -165,6 +172,22 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     }
 }
 
+- (void)registerBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) return;
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.system.config.network_change", &_netChangeToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf reconcileLocked];
+    });
+}
+
+- (void)unregisterBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+}
+
 - (void)applyConfig:(NSDictionary *)config {
     dispatch_async(_queue, ^{
         self->_lastConfig = [config copy];
@@ -181,8 +204,8 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
             [self stopLocked];
             return;
         }
+        [self registerBridgeWatcherLocked];
         [self reconcileLocked];
-        [self ensureTimerLocked];
     });
 }
 
@@ -210,14 +233,19 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     dispatch_resume(_raTimer);
 }
 
-- (void)stopLocked {
-    if (_sockFd >= 0 && _hasPrefix && _lanIndex > 0) {
-        [self sendRouterAdvertisementWithLifetime:0];
-    }
+- (void)stopTimerLocked {
     if (_raTimer) {
         dispatch_source_cancel(_raTimer);
         _raTimer = nil;
     }
+}
+
+- (void)stopLocked {
+    [self unregisterBridgeWatcherLocked];
+    if (_sockFd >= 0 && _hasPrefix && _lanIndex > 0) {
+        [self sendRouterAdvertisementWithLifetime:0];
+    }
+    [self stopTimerLocked];
     if (_readSource) {
         dispatch_source_cancel(_readSource);
         _readSource = nil;
@@ -241,6 +269,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
 
     unsigned int lanIdx = if_nametoindex("bridge100");
     if (lanIdx == 0) {
+        [self stopTimerLocked];
         if (_readSource) {
             dispatch_source_cancel(_readSource);
             _readSource = nil;
@@ -257,6 +286,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         [self ensureIp6ForwardingLocked:NO];
         return;
     }
+    [self ensureTimerLocked];
 
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (![_configuredUpstream isEqualToString:@"auto"]) {

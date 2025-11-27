@@ -4,6 +4,7 @@
 #import <arpa/inet.h>
 #import <net/if.h>
 #import <net/if_dl.h>
+#import <notify.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
 #import <sys/time.h>
@@ -37,6 +38,7 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
     dispatch_queue_t _queue;
     dispatch_source_t _readSource;
     dispatch_source_t _healthTimer;
+    int _netChangeToken;
     int _sockFd;
     BOOL _enabled;
     BOOL _paused;
@@ -61,9 +63,14 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.mdns", DISPATCH_QUEUE_SERIAL);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
         _sockFd = -1;
     }
     return self;
+}
+
+- (void)dealloc {
+    [self stop];
 }
 
 - (BOOL)enabled {
@@ -91,6 +98,22 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
     return st;
 }
 
+- (void)registerBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) return;
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.system.config.network_change", &_netChangeToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf reconcileLocked];
+    });
+}
+
+- (void)unregisterBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+}
+
 - (void)applyConfig:(NSDictionary *)config {
     dispatch_async(_queue, ^{
         self->_lastConfig = [config copy];
@@ -102,8 +125,8 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
             [self stopLocked];
             return;
         }
+        [self registerBridgeWatcherLocked];
         [self reconcileLocked];
-        [self ensureHealthTimerLocked];
     });
 }
 
@@ -136,11 +159,16 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
     dispatch_resume(_healthTimer);
 }
 
-- (void)stopLocked {
+- (void)stopHealthTimerLocked {
     if (_healthTimer) {
         dispatch_source_cancel(_healthTimer);
         _healthTimer = nil;
     }
+}
+
+- (void)stopLocked {
+    [self unregisterBridgeWatcherLocked];
+    [self stopHealthTimerLocked];
     if (_readSource) {
         dispatch_source_cancel(_readSource);
         _readSource = nil;
@@ -160,8 +188,9 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
 - (void)reconcileLocked {
     if (!_enabled || _paused) return;
 
-    // Zero interface enumeration overhead when hotspot bridge is inactive
+    // Zero timer & socket overhead when hotspot bridge is inactive; network_change will re-arm.
     if (if_nametoindex("bridge100") == 0) {
+        [self stopHealthTimerLocked];
         if (_readSource) {
             dispatch_source_cancel(_readSource);
             _readSource = nil;
@@ -176,6 +205,7 @@ static uint64_t AGFnv1a64(const uint8_t *buf, size_t len) {
         _wanIndex = 0;
         return;
     }
+    [self ensureHealthTimerLocked];
 
     NSArray<NSDictionary *> *ifaces = AGListInterfaces();
     NSString *resolvedWan = AGResolveUplinkInterface(_lastConfig ?: AGConfigLoad());

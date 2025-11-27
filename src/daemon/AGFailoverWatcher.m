@@ -3,10 +3,12 @@
 #import "AGLog.h"
 #import "AGNetworkMonitor.h"
 #import <net/if.h>
+#import <notify.h>
 
 @implementation AGFailoverWatcher {
     dispatch_queue_t _queue;
     dispatch_source_t _timer;
+    int _netChangeToken;
     BOOL _enabled;
     NSString *_fallbackIface;
     NSUInteger _consecutiveFailures;
@@ -17,6 +19,7 @@
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.failover", DISPATCH_QUEUE_SERIAL);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
         _fallbackIface = @"pdp_ip0";
         _originalMode = @"";
         _originalInterface = @"";
@@ -24,6 +27,41 @@
         _lastReason = @"";
     }
     return self;
+}
+
+- (void)dealloc {
+    [self stop];
+}
+
+- (void)registerBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) return;
+    __weak typeof(self) weakSelf = self;
+    notify_register_dispatch("com.apple.system.config.network_change", &_netChangeToken, _queue, ^(int token) {
+        (void)token;
+        [weakSelf syncTimerForBridgeLocked];
+    });
+}
+
+- (void)unregisterBridgeWatcherLocked {
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+}
+
+- (void)syncTimerForBridgeLocked {
+    if (!_enabled) {
+        [self unregisterBridgeWatcherLocked];
+        [self stopTimerLocked];
+        return;
+    }
+    [self registerBridgeWatcherLocked];
+    if (if_nametoindex("bridge100") != 0) {
+        [self startTimerLocked];
+    } else {
+        [self stopTimerLocked];
+        _consecutiveFailures = 0;
+    }
 }
 
 - (BOOL)active {
@@ -40,6 +78,7 @@
         self->_fallbackIface = fb;
 
         if (!en) {
+            [self unregisterBridgeWatcherLocked];
             [self stopTimerLocked];
             self->_consecutiveFailures = 0;
             self->_failoverTriggered = NO;
@@ -48,12 +87,13 @@
             self->_failoverSince = 0;
             return;
         }
-        [self startTimerLocked];
+        [self syncTimerForBridgeLocked];
     });
 }
 
 - (void)resetState {
     dispatch_async(_queue, ^{
+        [self unregisterBridgeWatcherLocked];
         [self stopTimerLocked];
         self->_enabled = NO;
         self->_consecutiveFailures = 0;
@@ -69,6 +109,7 @@
 - (void)stop {
     dispatch_sync(_queue, ^{
         self->_enabled = NO;
+        [self unregisterBridgeWatcherLocked];
         [self stopTimerLocked];
     });
 }
@@ -114,9 +155,10 @@
 }
 
 - (void)checkTickLocked {
-    // Zero probe overhead when hotspot bridge is inactive
+    // Stop timer completely when hotspot bridge disappears; network_change will re-arm.
     if (if_nametoindex("bridge100") == 0) {
         _consecutiveFailures = 0;
+        [self stopTimerLocked];
         return;
     }
 
