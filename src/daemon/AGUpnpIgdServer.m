@@ -298,13 +298,7 @@ static NSString *AGResolveIfIpv4(NSString *ifname) {
     });
     dispatch_resume(_httpSource);
 
-    _pruneTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
-    dispatch_source_set_timer(_pruneTimer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(_pruneTimer, ^{
-        [weakSelf pruneExpiredLocked];
-    });
-    dispatch_resume(_pruneTimer);
-
+    [self syncPruneTimerLocked];
     [self sendSsdpNotifyLocked:YES];
     AGLog(@"UPnP IGD started on %@ (%@:%u, ext=%@)", _listenIf, _listenIp, _httpPort, _externalIf);
 }
@@ -753,6 +747,22 @@ static NSString *AGResolveIfIpv4(NSString *ifname) {
     [self sendSoapFault:fd code:401 desc:@"Invalid Action"];
 }
 
+- (void)syncPruneTimerLocked {
+    BOOL wantTimer = (_enabled && _ssdpFd >= 0 && _leases.count > 0);
+    if (wantTimer && !_pruneTimer) {
+        __weak typeof(self) weakSelf = self;
+        _pruneTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+        dispatch_source_set_timer(_pruneTimer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(_pruneTimer, ^{
+            [weakSelf pruneExpiredLocked];
+        });
+        dispatch_resume(_pruneTimer);
+    } else if (!wantTimer && _pruneTimer) {
+        dispatch_source_cancel(_pruneTimer);
+        _pruneTimer = nil;
+    }
+}
+
 - (void)pruneExpiredLocked {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSMutableArray<NSString *> *expired = [NSMutableArray array];
@@ -762,10 +772,13 @@ static NSString *AGResolveIfIpv4(NSString *ifname) {
     if (expired.count > 0) {
         [_leases removeObjectsForKeys:expired];
         [self notifyPfLocked];
+    } else {
+        [self syncPruneTimerLocked];
     }
 }
 
 - (void)notifyPfLocked {
+    [self syncPruneTimerLocked];
     if (!self.onLeasesChanged) return;
     NSString *extIf = [self resolvedExternalIfLocked];
     NSMutableArray<NSDictionary *> *pf = [NSMutableArray arrayWithCapacity:_leases.count];

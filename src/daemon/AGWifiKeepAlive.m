@@ -71,7 +71,6 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
     BOOL _wifiWowRequested;
 
     int _netChangeToken;
-    int _lockToken;
     NSString *_lastError;
 }
 
@@ -81,7 +80,6 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
         _queue = dispatch_queue_create("com.starmoor.airgate.wifikeyalive", DISPATCH_QUEUE_SERIAL);
         _mode = @"off";
         _netChangeToken = NOTIFY_TOKEN_INVALID;
-        _lockToken = NOTIFY_TOKEN_INVALID;
         _lastError = @"";
         AGLoadKeepAliveSymbols();
     }
@@ -104,12 +102,6 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
             [weakSelf evaluateLocked];
         });
     }
-    if (_lockToken == NOTIFY_TOKEN_INVALID) {
-        notify_register_dispatch("com.apple.springboard.lockstate", &_lockToken, _queue, ^(int token) {
-            (void)token;
-            [weakSelf evaluateLocked];
-        });
-    }
 }
 
 - (void)unregisterWatchersLocked {
@@ -117,24 +109,16 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
         notify_cancel(_netChangeToken);
         _netChangeToken = NOTIFY_TOKEN_INVALID;
     }
-    if (_lockToken != NOTIFY_TOKEN_INVALID) {
-        notify_cancel(_lockToken);
-        _lockToken = NOTIFY_TOKEN_INVALID;
-    }
 }
 
 - (BOOL)isScreenLockedLocked {
-    int tok = _lockToken;
-    BOOL tempTok = NO;
-    if (tok == NOTIFY_TOKEN_INVALID) {
-        if (notify_register_check("com.apple.springboard.lockstate", &tok) != NOTIFY_STATUS_OK) {
-            return NO;
-        }
-        tempTok = YES;
+    int tok = NOTIFY_TOKEN_INVALID;
+    if (notify_register_check("com.apple.springboard.lockstate", &tok) != NOTIFY_STATUS_OK) {
+        return NO;
     }
     uint64_t state = 0;
     notify_get_state(tok, &state);
-    if (tempTok) notify_cancel(tok);
+    notify_cancel(tok);
     return (state != 0);
 }
 
@@ -241,7 +225,8 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (void)evaluateLocked {
-    BOOL wantWatch = _globalEnabled && ![_mode isEqualToString:@"off"];
+    // Only hotspot mode depends on bridge100 interface transitions.
+    BOOL wantWatch = _globalEnabled && [_mode isEqualToString:@"hotspot"];
     if (wantWatch) {
         [self registerWatchersLocked];
     } else {
