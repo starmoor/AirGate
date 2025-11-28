@@ -34,6 +34,7 @@
     uint64_t _lastBridgeTx;
     uint64_t _lastUplinkRx;
     uint64_t _lastUplinkTx;
+    NSString *_lastUplinkName;
     double _lastSampleTs;
 
     uint64_t _bridgeRxBps;     // Raw bridge100 RX (client upload)
@@ -94,10 +95,13 @@
         return;
     }
     [self registerBridgeWatcherLocked];
-    if (if_nametoindex("bridge100") != 0) {
-        if (!_timer) [self startTimerLocked];
-    } else {
-        [self stopTimerLocked];
+    if (!_timer) {
+        [self startTimerLocked];
+    }
+    if (if_nametoindex("bridge100") == 0) {
+        [self closeBpfLocked];
+        _bridgeRxBps = 0;
+        _bridgeTxBps = 0;
     }
 }
 
@@ -288,26 +292,30 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
 }
 
 - (void)sampleCountersLocked {
-    // Low-power guard: if bridge100 disappears, stop timer completely until network_change.
-    if (if_nametoindex("bridge100") == 0) {
-        [self stopTimerLocked];
-        return;
+    BOOL bridgePresent = (if_nametoindex("bridge100") != 0);
+    if (bridgePresent) {
+        [self openBpfIfNeededLocked];
+    } else {
+        [self closeBpfLocked];
+        _bridgeRxBps = 0;
+        _bridgeTxBps = 0;
+        _lastBridgeRx = 0;
+        _lastBridgeTx = 0;
     }
 
-    [self openBpfIfNeededLocked];
-
     uint64_t bRx = 0, bTx = 0;
-    BOOL hasBridge = AGReadInterfaceBytes("bridge100", &bRx, &bTx);
+    BOOL hasBridge = bridgePresent && AGReadInterfaceBytes("bridge100", &bRx, &bTx);
 
     NSDictionary *cfg = AGConfigLoad();
     NSString *uplink = AGResolveUplinkInterface(cfg) ?: @"pdp_ip0";
+    BOOL uplinkChanged = (_lastUplinkName == nil || ![_lastUplinkName isEqualToString:uplink]);
     uint64_t uRx = 0, uTx = 0;
     BOOL hasUplink = AGReadInterfaceBytes(uplink.UTF8String, &uRx, &uTx);
 
     double now = CFAbsoluteTimeGetCurrent();
     double dt = (_lastSampleTs > 0 && now > _lastSampleTs) ? (now - _lastSampleTs) : 0.0;
     if (dt > 0.0) {
-        if (hasBridge && bRx >= _lastBridgeRx && bTx >= _lastBridgeTx) {
+        if (hasBridge && _lastBridgeRx > 0 && bRx >= _lastBridgeRx && bTx >= _lastBridgeTx) {
             uint64_t dRx = bRx - _lastBridgeRx;
             uint64_t dTx = bTx - _lastBridgeTx;
             _bridgeRxBps = (uint64_t)((double)dRx / dt);
@@ -315,13 +323,18 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
             _sessionBridgeRx += dRx;
             _sessionBridgeTx += dTx;
         }
-        if (hasUplink && uRx >= _lastUplinkRx && uTx >= _lastUplinkTx) {
+        if (hasUplink && !uplinkChanged && uRx >= _lastUplinkRx && uTx >= _lastUplinkTx) {
             _uplinkRxBps = (uint64_t)((double)(uRx - _lastUplinkRx) / dt);
             _uplinkTxBps = (uint64_t)((double)(uTx - _lastUplinkTx) / dt);
+        } else {
+            _uplinkRxBps = 0;
+            _uplinkTxBps = 0;
         }
     }
 
-    [self drainPerClientBpfLockedWithDt:dt];
+    if (bridgePresent) {
+        [self drainPerClientBpfLockedWithDt:dt];
+    }
 
     if (hasBridge) {
         _lastBridgeRx = bRx;
@@ -330,6 +343,7 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
     if (hasUplink) {
         _lastUplinkRx = uRx;
         _lastUplinkTx = uTx;
+        _lastUplinkName = [uplink copy];
     }
     _lastSampleTs = now;
 }

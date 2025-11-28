@@ -111,6 +111,11 @@ Enumerate all candidate uplink and downlink interfaces.
 ```
 `kind` enum: `wifi`, `cellular`, `vpn`, `usb`, `ap`, `bridge`, `loopback`, `other`.
 
+### `network.topology`
+On-demand smart network topology snapshot (zero background polling). Synthesizes the active scenario (`wifi_repeat`, `vpn_share`, `usb_nat`, `usb_bridge`, `failover`, `cellular_nat`, `standby`, `disabled`), uplink with offline IPv4 classification (`Fake-IP`, `CGNAT`, `Link-Local`, `Public`) and cached egress country badge, gateway core with only active data-plane services, conditional side branches (MITM, DNS override, VPN inbound subnet router, USB L2 members), downstream clients, canonical `nodes[]`/`edges[]` graph arrays, and diagnostic `anomalies[]`.
+- **Params**: `{}`
+- **Result**: `{ "scenario", "forward_mode", "uplink": {...}, "fallback": {...}, "gateway": {...}, "side_branches": [...], "clients": {...}, "nodes": [...], "edges": [...], "anomalies": [...] }`
+
 ### `gateway.status`
 Current gateway state, resolved uplink, downlink bridge state, and active client count.
 - **Params**: `{}`

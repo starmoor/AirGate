@@ -7,6 +7,8 @@
 #import "AGHotspotWirelessController.h"
 #import "AGNetToolsController.h"
 #import "AGRpcClient.h"
+#import "AGTopologyController.h"
+#import "AGTopologyView.h"
 
 typedef NS_ENUM(NSInteger, AGSection) {
     AGSectionOverview = 0,
@@ -20,6 +22,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
 @implementation AGDashboardController {
     NSDictionary *_status;
     NSDictionary *_config;
+    NSDictionary *_topology;
     NSArray<NSDictionary *> *_interfaces;
     NSArray<NSDictionary *> *_primaryAdapters;
     NSArray<NSDictionary *> *_clients;
@@ -31,15 +34,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
     BOOL _hasLoadedOnce;
     BOOL _daemonReachable;
 
-    // Surge-style header card views
-    UIView *_heroCard;
-    UIView *_statusDot;
-    UILabel *_heroStateLabel;
-    UILabel *_heroRouteLabel;
-    UILabel *_heroDownVal;
-    UILabel *_heroUpVal;
-    UILabel *_heroClientVal;
-    UILabel *_heroBadgeLabel;
+    // High-density interactive topology header card
+    AGTopologyView *_topologyView;
 }
 
 - (void)viewDidLoad {
@@ -47,159 +43,238 @@ typedef NS_ENUM(NSInteger, AGSection) {
     self.title = @"AirGate";
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(refreshData) forControlEvents:UIControlEventValueChanged];
-    [self setupHeroHeader];
+    [self setupTopologyHeader];
     [self refreshData];
 }
 
-- (void)setupHeroHeader {
-    UIView *wrapper = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 134)];
-    wrapper.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+- (void)setupTopologyHeader {
+    CGFloat h = [AGTopologyView preferredHeightForTopology:nil];
+    _topologyView = [[AGTopologyView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, h)];
+    _topologyView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    _topologyView.showExpandButton = YES;
 
-    _heroCard = [[UIView alloc] init];
-    _heroCard.translatesAutoresizingMaskIntoConstraints = NO;
-    _heroCard.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    _heroCard.layer.cornerRadius = 14;
-    [wrapper addSubview:_heroCard];
+    __weak typeof(self) weakSelf = self;
+    // 1. Header row (›): single entry point to full L2/L3 network details
+    _topologyView.onExpandTapped = ^{
+        [weakSelf openFullTopology];
+    };
+    // 2. Left node (Uplink): Uplink Management action sheet
+    _topologyView.onUplinkTapped = ^(NSString *ifaceName) {
+        [weakSelf presentUplinkActionSheetForInterface:ifaceName];
+    };
+    // 3. Center node (Host / Gateway): Host Network Control action sheet (never opens duplicate detail page)
+    _topologyView.onGatewayTapped = ^{
+        [weakSelf presentHostControlActionSheet];
+    };
+    // 4. Right node (Hotspot / Clients): Hotspot Toggle & Settings or Client Detail
+    _topologyView.onClientTapped = ^(NSDictionary *client) {
+        [weakSelf handleRightNodeTappedWithClient:client];
+    };
 
-    _statusDot = [[UIView alloc] init];
-    _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
-    _statusDot.layer.cornerRadius = 5;
-    _statusDot.backgroundColor = [UIColor systemGrayColor];
-
-    _heroStateLabel = [[UILabel alloc] init];
-    _heroStateLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _heroStateLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-    _heroStateLabel.text = AGL(@"待机中", @"Idle");
-
-    _heroRouteLabel = [[UILabel alloc] init];
-    _heroRouteLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _heroRouteLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
-    _heroRouteLabel.textColor = [UIColor secondaryLabelColor];
-    _heroRouteLabel.textAlignment = NSTextAlignmentRight;
-
-    _heroDownVal = [[UILabel alloc] init];
-    _heroUpVal = [[UILabel alloc] init];
-    _heroClientVal = [[UILabel alloc] init];
-
-    UIStackView *metrics = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self metricColumnWithTitle:AGL(@"下载", @"DOWN") valueLabel:_heroDownVal color:[UIColor systemGreenColor]],
-        [self metricColumnWithTitle:AGL(@"上传", @"UP") valueLabel:_heroUpVal color:[UIColor systemBlueColor]],
-        [self metricColumnWithTitle:AGL(@"设备", @"CLIENTS") valueLabel:_heroClientVal color:[UIColor labelColor]]
-    ]];
-    metrics.translatesAutoresizingMaskIntoConstraints = NO;
-    metrics.axis = UILayoutConstraintAxisHorizontal;
-    metrics.distribution = UIStackViewDistributionFillEqually;
-
-    _heroBadgeLabel = [[UILabel alloc] init];
-    _heroBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _heroBadgeLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-    _heroBadgeLabel.textColor = [UIColor systemOrangeColor];
-
-    [_heroCard addSubview:_statusDot];
-    [_heroCard addSubview:_heroStateLabel];
-    [_heroCard addSubview:_heroRouteLabel];
-    [_heroCard addSubview:metrics];
-    [_heroCard addSubview:_heroBadgeLabel];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_heroCard.topAnchor constraintEqualToAnchor:wrapper.topAnchor constant:12],
-        [_heroCard.leadingAnchor constraintEqualToAnchor:wrapper.leadingAnchor constant:20],
-        [_heroCard.trailingAnchor constraintEqualToAnchor:wrapper.trailingAnchor constant:-20],
-        [_heroCard.bottomAnchor constraintEqualToAnchor:wrapper.bottomAnchor constant:-4],
-
-        [_statusDot.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:14],
-        [_statusDot.topAnchor constraintEqualToAnchor:_heroCard.topAnchor constant:17],
-        [_statusDot.widthAnchor constraintEqualToConstant:10],
-        [_statusDot.heightAnchor constraintEqualToConstant:10],
-
-        [_heroStateLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:8],
-        [_heroStateLabel.centerYAnchor constraintEqualToAnchor:_statusDot.centerYAnchor],
-
-        [_heroRouteLabel.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-14],
-        [_heroRouteLabel.centerYAnchor constraintEqualToAnchor:_statusDot.centerYAnchor],
-        [_heroRouteLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_heroStateLabel.trailingAnchor constant:8],
-
-        [metrics.topAnchor constraintEqualToAnchor:_heroStateLabel.bottomAnchor constant:12],
-        [metrics.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:10],
-        [metrics.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-10],
-
-        [_heroBadgeLabel.topAnchor constraintEqualToAnchor:metrics.bottomAnchor constant:8],
-        [_heroBadgeLabel.leadingAnchor constraintEqualToAnchor:_heroCard.leadingAnchor constant:14],
-        [_heroBadgeLabel.trailingAnchor constraintEqualToAnchor:_heroCard.trailingAnchor constant:-14]
-    ]];
-
-    self.tableView.tableHeaderView = wrapper;
+    self.tableView.tableHeaderView = _topologyView;
 }
 
-- (UIView *)metricColumnWithTitle:(NSString *)title valueLabel:(UILabel *)valLabel color:(UIColor *)color {
-    UILabel *t = [[UILabel alloc] init];
-    t.text = title;
-    t.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
-    t.textColor = [UIColor secondaryLabelColor];
-    t.textAlignment = NSTextAlignmentCenter;
-
-    valLabel.text = @"—";
-    valLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightSemibold];
-    valLabel.textColor = color;
-    valLabel.textAlignment = NSTextAlignmentCenter;
-
-    UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[valLabel, t]];
-    sv.axis = UILayoutConstraintAxisVertical;
-    sv.spacing = 2;
-    return sv;
+- (void)presentUplinkActionSheetForInterface:(NSString *)ifaceName {
+    NSDictionary *u = _topology[@"uplink"] ?: @{};
+    NSString *cidr = [u[@"ipv4_cidr"] length] ? u[@"ipv4_cidr"] : (u[@"ipv4"] ?: @"");
+    NSString *msg = nil;
+    if (ifaceName.length > 0 && cidr.length > 0) {
+        msg = [NSString stringWithFormat:@"%@ · %@", ifaceName, cidr];
+    } else if (ifaceName.length > 0) {
+        msg = ifaceName;
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"出口管理", @"Uplink Management")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"切换出口策略", @"Switch Uplink Policy")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self presentUplinkPickerFromController:self];
+    }]];
+    if (ifaceName.length > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"查看网卡详情与计数", @"Adapter Details & Counters")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            [self openAdapterByName:ifaceName fromController:self];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"探测公网出口与归属地", @"Probe WAN Egress & Geo")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [self probeEgressInlineForInterface:ifaceName];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)updateHeroHeader {
-    BOOL enabled = [_config[@"enabled"] boolValue];
+- (void)probeEgressInlineForInterface:(NSString *)ifaceName {
+    self.navigationItem.prompt = AGL(@"正在探测公网出口与归属地…", @"Probing WAN egress & geo…");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *params = ifaceName.length ? @{ @"interface": ifaceName } : @{};
+        NSError *err = nil;
+        NSDictionary *resp = AGRpcCall(@"network.egress", params, &err);
+        NSString *rpcErr = AGExtractRpcError(resp, err);
+        NSDictionary *res = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.navigationItem.prompt = nil;
+            [self refreshData];
+            if (rpcErr || ![res[@"ok"] boolValue]) {
+                NSString *detail = rpcErr ?: (res[@"error"] ?: AGL(@"当前出口无法访问公网探测服务或请求超时。", @"Could not reach WAN geo/STUN probe servers via active uplink."));
+                AGPresentErrorAlert(self, AGL(@"出口探测失败", @"Egress Probe Failed"), detail);
+            } else {
+                NSString *ip = res[@"public_ip"] ?: @"-";
+                NSString *isp = [res[@"isp"] length] ? res[@"isp"] : @"-";
+                NSString *nat = [res[@"nat_type"] length] ? res[@"nat_type"] : @"-";
+                NSString *country = [res[@"country"] length] ? res[@"country"] : (res[@"country_code"] ?: @"-");
+                NSString *info = [NSString stringWithFormat:@"IP: %@\n%@: %@\nISP: %@\nNAT: %@",
+                                  ip, AGL(@"归属地", @"Region"), country, isp, nat];
+                UIAlertController *ok = [UIAlertController alertControllerWithTitle:AGL(@"公网出口探测完成", @"WAN Egress Probed")
+                                                                            message:info
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ok addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:ok animated:YES completion:nil];
+            }
+        });
+    });
+}
+
+- (void)presentHostControlActionSheet {
     BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
-    NSString *stage = [_status[@"hotspot_stage"] isKindOfClass:[NSString class]] ? _status[@"hotspot_stage"] : (hotspotActive ? @"ready" : @"off");
+    NSString *title = hotspotActive ? AGL(@"本机网关控制", @"Gateway Control") : AGL(@"本机网络控制", @"Host Network Control");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"活跃连接表 (PF)", @"Active Connections (PF)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        AGActiveConnectionsController *vc = [[AGActiveConnectionsController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"内核网关调优", @"Kernel Network Tuning")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        AGGatewayTuningController *vc = [[AGGatewayTuningController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"流量调试与抓包", @"Traffic & Capture")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        AGDebugCenterController *vc = [[AGDebugCenterController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"网络诊断工具箱", @"Network Diagnostics")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        AGNetToolsController *vc = [[AGNetToolsController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)handleRightNodeTappedWithClient:(nullable NSDictionary *)client {
+    BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
+    if (!hotspotActive) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"个人热点", @"Personal Hotspot")
+                                                                    message:AGL(@"当前未开启个人热点", @"Personal Hotspot is currently off")
+                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"开启个人热点", @"Turn On Personal Hotspot")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            [self setHotspotTarget:YES];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"热点无线设置", @"Hotspot Wireless Settings")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            __weak typeof(self) weakSelf = self;
+            AGHotspotWirelessController *vc = [[AGHotspotWirelessController alloc] initWithOnModified:^{
+                [weakSelf refreshData];
+            }];
+            [self.navigationController pushViewController:vc animated:YES];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+    if (client) {
+        [self presentClientDetail:client fromController:self];
+        return;
+    }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"热点与终端", @"Hotspot & Clients")
+                                                                message:nil
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    if (_clients.count > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:AGL(@"查看在线终端 (%lu)", @"View Connected Clients (%lu)"), (unsigned long)_clients.count]
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *a) {
+            if ([self.tableView numberOfRowsInSection:AGSectionClients] > 0) {
+                [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:AGSectionClients]
+                                      atScrollPosition:UITableViewScrollPositionTop
+                                              animated:YES];
+            }
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"热点无线设置", @"Hotspot Wireless Settings")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        __weak typeof(self) weakSelf = self;
+        AGHotspotWirelessController *vc = [[AGHotspotWirelessController alloc] initWithOnModified:^{
+            [weakSelf refreshData];
+        }];
+        [self.navigationController pushViewController:vc animated:YES];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"关闭个人热点", @"Turn Off Personal Hotspot")
+                                           style:UIAlertActionStyleDestructive
+                                         handler:^(UIAlertAction *a) {
+        [self setHotspotTarget:NO];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)openFullTopology {
+    AGTopologyController *vc = [[AGTopologyController alloc] initWithTopology:_topology];
+    __weak typeof(self) weakSelf = self;
+    vc.onOpenAdapter = ^(NSString *ifaceName, UIViewController *presenter) {
+        [weakSelf openAdapterByName:ifaceName fromController:presenter];
+    };
+    vc.onOpenClient = ^(NSDictionary *client, UIViewController *presenter) {
+        [weakSelf presentClientDetail:client fromController:presenter];
+    };
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
+- (void)openAdapterByName:(NSString *)ifaceName fromController:(UIViewController *)presenter {
+    UIViewController *host = presenter ?: self;
+    if (ifaceName.length == 0) {
+        [self presentUplinkPickerFromController:host];
+        return;
+    }
+    NSDictionary *target = nil;
+    for (NSDictionary *iface in _interfaces) {
+        if ([iface[@"name"] isEqualToString:ifaceName]) {
+            target = iface;
+            break;
+        }
+    }
+    if (!target) {
+        [self presentUplinkPickerFromController:host];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
     NSString *resolved = _status[@"resolved_uplink"] ?: @"";
-    NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
+    BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
+    AGAdapterDetailController *vc = [[AGAdapterDetailController alloc] initWithAdapter:target
+                                                                        resolvedUplink:resolved
+                                                                         hotspotActive:hotspotActive
+                                                                            onModified:^{ [weakSelf refreshData]; }];
+    UINavigationController *nav = host.navigationController ?: self.navigationController;
+    [nav pushViewController:vc animated:YES];
+}
 
-    if (_hasLoadedOnce && !_daemonReachable) {
-        _statusDot.backgroundColor = [UIColor systemRedColor];
-        _heroStateLabel.text = AGL(@"守护进程离线", @"Daemon Offline");
-        _heroRouteLabel.text = @"airgated";
-    } else if (_pendingHotspotTarget != nil) {
-        _statusDot.backgroundColor = [UIColor systemOrangeColor];
-        _heroStateLabel.text = _pendingHotspotTarget.boolValue ? AGL(@"正在开启热点…", @"Starting Hotspot…") : AGL(@"正在关闭热点…", @"Stopping Hotspot…");
-        _heroRouteLabel.text = AGHotspotStageTitle(stage);
-    } else if (!enabled) {
-        _statusDot.backgroundColor = [UIColor systemGrayColor];
-        _heroStateLabel.text = AGL(@"已停用", @"Disabled");
-        _heroRouteLabel.text = AGL(@"系统原生模式", @"Native Mode");
-    } else if ([stage isEqualToString:@"no_forwarding"] || [stage isEqualToString:@"waiting_bridge"] || [stage isEqualToString:@"starting_ap"]) {
-        _statusDot.backgroundColor = [UIColor systemOrangeColor];
-        _heroStateLabel.text = AGHotspotStageTitle(stage);
-        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"出口", @"Uplink"), uplinkLabel];
-    } else if (hotspotActive) {
-        _statusDot.backgroundColor = [UIColor systemGreenColor];
-        _heroStateLabel.text = AGL(@"转发运行中", @"Active");
-        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ → %@", uplinkLabel, AGL(@"热点", @"AP")];
-    } else {
-        _statusDot.backgroundColor = [UIColor systemBlueColor];
-        _heroStateLabel.text = AGL(@"待机中", @"Standby");
-        _heroRouteLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"出口", @"Uplink"), uplinkLabel];
-    }
-
-    NSDictionary *t = _status[@"traffic"];
-    if ([_config[@"telemetry"][@"enabled"] boolValue] && t) {
-        _heroDownVal.text = [NSString stringWithFormat:@"%@/s", AGFormatBytes([t[@"client_down_bps"] unsignedLongLongValue])];
-        _heroUpVal.text = [NSString stringWithFormat:@"%@/s", AGFormatBytes([t[@"client_up_bps"] unsignedLongLongValue])];
-    } else {
-        _heroDownVal.text = @"—";
-        _heroUpVal.text = @"—";
-    }
-    _heroClientVal.text = [NSString stringWithFormat:@"%lu", (unsigned long)_clients.count];
-
-    NSMutableArray<NSString *> *badges = [NSMutableArray array];
-    if ([_status[@"redirect_count"] integerValue] > 0) [badges addObject:@"MITM"];
-    if ([_status[@"dns_override_count"] integerValue] > 0) [badges addObject:AGL(@"DNS接管", @"DNS")];
-    if ([_status[@"port_forward_count"] integerValue] > 0) [badges addObject:AGL(@"端口转发", @"DNAT")];
-    if ([_status[@"capture_active"] boolValue]) [badges addObject:AGL(@"抓包中", @"PCAP")];
-    if ([_status[@"dns_snoop_active"] boolValue]) [badges addObject:AGL(@"DNS监听", @"SNOOP")];
-    if ([_status[@"failover"][@"triggered"] boolValue]) [badges addObject:AGL(@"已故障转移", @"FAILOVER")];
-    _heroBadgeLabel.text = badges.count ? [badges componentsJoinedByString:@"  ·  "] : @"";
+- (void)updateTopologyHeader {
+    BOOL reachable = (!_hasLoadedOnce) ? YES : _daemonReachable;
+    [_topologyView updateWithTopology:_topology daemonReachable:reachable];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -228,6 +303,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
         NSDictionary *st = stResp[@"result"];
         BOOL reachable = (stErr == nil && [st isKindOfClass:[NSDictionary class]]);
         NSDictionary *cfg = reachable ? AGRpcCall(@"config.get", @{}, nil)[@"result"] : nil;
+        NSDictionary *topo = reachable ? AGRpcCall(@"network.topology", @{}, nil)[@"result"] : nil;
         NSArray *ifs = reachable ? AGRpcCall(@"network.interfaces", @{}, nil)[@"result"][@"interfaces"] : nil;
         NSArray *cls = reachable ? AGRpcCall(@"clients.list", @{}, nil)[@"result"][@"clients"] : nil;
         NSDictionary *cap = reachable ? AGRpcCall(@"capture.status", @{}, nil)[@"result"] : nil;
@@ -256,12 +332,13 @@ typedef NS_ENUM(NSInteger, AGSection) {
             if (reachable) {
                 self->_status = st ?: @{};
                 self->_config = cfg ?: @{};
+                self->_topology = [topo isKindOfClass:[NSDictionary class]] ? topo : nil;
                 self->_interfaces = ifs ?: @[];
                 self->_primaryAdapters = primary;
                 self->_clients = cls ?: @[];
                 self->_capture = cap ?: @{};
             }
-            [self updateHeroHeader];
+            [self updateTopologyHeader];
             [self.refreshControl endRefreshing];
             [self.tableView reloadData];
         });
@@ -325,7 +402,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case AGSectionOverview: return [_config[@"telemetry"][@"enabled"] boolValue] ? 6 : 4;
+        case AGSectionOverview: return 3;
         case AGSectionAdapters: return (NSInteger)_primaryAdapters.count + 1;
         case AGSectionClients:  return MAX((NSInteger)_clients.count, 1);
         case AGSectionOptions:  return 8;
@@ -361,20 +438,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
                 [sw addTarget:self action:@selector(toggleHotspot:) forControlEvents:UIControlEventValueChanged];
                 cell.accessoryView = sw;
             }
-        } else if (indexPath.row == 2) {
-            cell.textLabel.text = AGL(@"转发路径", @"Forwarding");
-            NSString *uplinkLabel = AGAdapterShortLabel(resolved, _interfaces);
-            NSString *stage = [_status[@"hotspot_stage"] isKindOfClass:[NSString class]] ? _status[@"hotspot_stage"] : (hotspotActive ? @"ready" : @"off");
-            if ([stage isEqualToString:@"ready"]) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ → %@", uplinkLabel, AGL(@"热点", @"Hotspot")];
-                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-            } else if ([stage isEqualToString:@"starting_ap"] || [stage isEqualToString:@"waiting_bridge"] || [stage isEqualToString:@"no_forwarding"]) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGHotspotStageTitle(stage), uplinkLabel];
-                cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
-            } else {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@", AGL(@"热点未开", @"Idle"), uplinkLabel];
-            }
-        } else if (indexPath.row == 3) {
+        } else {
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.textLabel.text = AGL(@"出口策略", @"Uplink Policy");
@@ -382,20 +446,6 @@ typedef NS_ENUM(NSInteger, AGSection) {
             cell.detailTextLabel.text = [mode isEqualToString:@"interface"]
                 ? [NSString stringWithFormat:@"%@ (%@)", AGUplinkModeTitle(mode), _config[@"uplink"][@"interface"] ?: @""]
                 : AGUplinkModeTitle(mode);
-        } else if (indexPath.row == 4) {
-            cell.textLabel.text = AGL(@"热点共享网速", @"Hotspot Speed");
-            NSDictionary *t = _status[@"traffic"];
-            uint64_t downBps = [t[@"client_down_bps"] unsignedLongLongValue];
-            uint64_t upBps = [t[@"client_up_bps"] unsignedLongLongValue];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@/s  ↑%@/s",
-                                         AGFormatBytes(downBps), AGFormatBytes(upBps)];
-        } else {
-            cell.textLabel.text = AGL(@"本次热点总流量", @"Hotspot Session Total");
-            NSDictionary *t = _status[@"traffic"];
-            uint64_t downTot = [t[@"session_down_bytes"] unsignedLongLongValue];
-            uint64_t upTot = [t[@"session_up_bytes"] unsignedLongLongValue];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"↓%@  ↑%@",
-                                         AGFormatBytes(downTot), AGFormatBytes(upTot)];
         }
         return cell;
     }
@@ -552,11 +602,14 @@ typedef NS_ENUM(NSInteger, AGSection) {
 }
 
 - (void)toggleHotspot:(UISwitch *)sw {
-    BOOL target = sw.on;
+    [self setHotspotTarget:sw.on];
+}
+
+- (void)setHotspotTarget:(BOOL)target {
     _pendingHotspotTarget = @(target);
     [_hotspotPollTimer invalidate];
     _hotspotPollTimer = nil;
-    [self updateHeroHeader];
+    [self updateTopologyHeader];
     [self.tableView reloadData];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -606,12 +659,16 @@ typedef NS_ENUM(NSInteger, AGSection) {
         NSError *err = nil;
         NSDictionary *resp = AGRpcCall(@"gateway.status", @{}, &err);
         NSDictionary *st = [resp[@"result"] isKindOfClass:[NSDictionary class]] ? resp[@"result"] : nil;
+        NSDictionary *topo = (err == nil && st) ? AGRpcCall(@"network.topology", @{}, nil)[@"result"] : nil;
         NSString *stage = [st[@"hotspot_stage"] isKindOfClass:[NSString class]] ? st[@"hotspot_stage"] : @"off";
         BOOL reached = target ? [stage isEqualToString:@"ready"] : [stage isEqualToString:@"off"];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             if (st) {
                 self->_status = st;
+            }
+            if ([topo isKindOfClass:[NSDictionary class]]) {
+                self->_topology = topo;
             }
             if (reached || isLast) {
                 [self->_hotspotPollTimer invalidate];
@@ -624,7 +681,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
                     AGPresentErrorAlert(self, AGL(@"个人热点未就绪", @"Hotspot Not Ready"), msg);
                 }
             } else {
-                [self updateHeroHeader];
+                [self updateTopologyHeader];
                 [self.tableView reloadData];
             }
         });
@@ -648,8 +705,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
     NSString *resolved = _status[@"resolved_uplink"] ?: @"";
     BOOL hotspotActive = [_status[@"hotspot_active"] boolValue];
 
-    if (indexPath.section == AGSectionOverview && indexPath.row == 3) {
-        [self presentUplinkPicker];
+    if (indexPath.section == AGSectionOverview && indexPath.row == 2) {
+        [self presentUplinkPickerFromController:self];
     } else if (indexPath.section == AGSectionAdapters) {
         __weak typeof(self) weakSelf = self;
         if (indexPath.row < (NSInteger)_primaryAdapters.count) {
@@ -666,7 +723,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
             [self.navigationController pushViewController:vc animated:YES];
         }
     } else if (indexPath.section == AGSectionClients && _clients.count > 0) {
-        [self presentClientDetail:_clients[indexPath.row]];
+        [self presentClientDetail:_clients[indexPath.row] fromController:self];
     } else if (indexPath.section == AGSectionOptions && indexPath.row == 0) {
         __weak typeof(self) weakSelf = self;
         AGHotspotWirelessController *vc = [[AGHotspotWirelessController alloc] initWithOnModified:^{
@@ -709,7 +766,8 @@ typedef NS_ENUM(NSInteger, AGSection) {
     [self presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)presentClientDetail:(NSDictionary *)client {
+- (void)presentClientDetail:(NSDictionary *)client fromController:(UIViewController *)presenter {
+    UIViewController *hostVC = presenter ?: self;
     NSString *ip = client[@"ip"] ?: @"";
     NSString *mac = client[@"mac"] ?: @"";
     NSString *alias = client[@"alias"] ?: @"";
@@ -749,7 +807,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
         [ac addAction:[UIAlertAction actionWithTitle:AGL(@"修改设备备注", @"Rename Client")
                                                style:UIAlertActionStyleDefault
                                              handler:^(UIAlertAction *action) {
-            [self promptRenameClientMac:mac currentAlias:alias];
+            [self promptRenameClientMac:mac currentAlias:alias fromController:hostVC];
         }]];
     }
     if (mac.length > 0 && ip.length > 0) {
@@ -766,16 +824,25 @@ typedef NS_ENUM(NSInteger, AGSection) {
                 NSString *errMsg = AGExtractRpcError(resp, err);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (errMsg) {
-                        AGPresentErrorAlert(self, AGL(@"固定 IP 失败", @"Pin IP Failed"), errMsg);
+                        AGPresentErrorAlert(hostVC, AGL(@"固定 IP 失败", @"Pin IP Failed"), errMsg);
                     } else {
                         UIAlertController *ok = [UIAlertController alertControllerWithTitle:AGL(@"已固定内网 IP", @"Static IP Pinned")
                                                                                     message:[NSString stringWithFormat:@"%@ → %@", mac, ip]
                                                                              preferredStyle:UIAlertControllerStyleAlert];
                         [ok addAction:[UIAlertAction actionWithTitle:AGL(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
-                        [self presentViewController:ok animated:YES completion:nil];
+                        [hostVC presentViewController:ok animated:YES completion:nil];
                     }
                 });
             });
+        }]];
+    }
+    if (ip.length > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"查看该设备活跃连接", @"View Active Connections")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction *action) {
+            AGActiveConnectionsController *vc = [[AGActiveConnectionsController alloc] initWithFilterIP:ip];
+            UINavigationController *nav = hostVC.navigationController ?: self.navigationController;
+            [nav pushViewController:vc animated:YES];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP", @"Copy IP")
@@ -786,7 +853,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"为此设备配置透明重定向", @"Redirect Traffic for Client")
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *action) {
-        [self presentRedirectPromptForClient:ip];
+        [self presentRedirectPromptForClient:ip fromController:hostVC];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:(blocked ? AGL(@"解除封禁", @"Unblock Client") : AGL(@"封禁此设备", @"Block Client"))
                                            style:(blocked ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
@@ -796,15 +863,16 @@ typedef NS_ENUM(NSInteger, AGSection) {
             NSError *err = nil;
             NSDictionary *resp = AGRpcCall(method, @{ @"ip": ip }, &err);
             NSString *errMsg = AGExtractRpcError(resp, err);
-            if (errMsg) AGPresentErrorAlert(self, AGL(@"操作失败", @"Action Failed"), errMsg);
+            if (errMsg) AGPresentErrorAlert(hostVC, AGL(@"操作失败", @"Action Failed"), errMsg);
             [self refreshData];
         });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [hostVC presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)promptRenameClientMac:(NSString *)mac currentAlias:(NSString *)currentAlias {
+- (void)promptRenameClientMac:(NSString *)mac currentAlias:(NSString *)currentAlias fromController:(UIViewController *)presenter {
+    UIViewController *hostVC = presenter ?: self;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"设备备注", @"Client Alias")
                                                                 message:[NSString stringWithFormat:@"MAC: %@", mac]
                                                          preferredStyle:UIAlertControllerStyleAlert];
@@ -818,15 +886,16 @@ typedef NS_ENUM(NSInteger, AGSection) {
             NSError *err = nil;
             NSDictionary *resp = AGRpcCall(@"clients.rename", @{ @"mac": mac, @"alias": val }, &err);
             NSString *errMsg = AGExtractRpcError(resp, err);
-            if (errMsg) AGPresentErrorAlert(self, AGL(@"保存失败", @"Save Failed"), errMsg);
+            if (errMsg) AGPresentErrorAlert(hostVC, AGL(@"保存失败", @"Save Failed"), errMsg);
             [self refreshData];
         });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [hostVC presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)presentUplinkPicker {
+- (void)presentUplinkPickerFromController:(UIViewController *)presenter {
+    UIViewController *hostVC = presenter ?: self;
     NSString *activeVpn = nil;
     for (NSDictionary *iface in _interfaces) {
         if ([iface[@"name"] hasPrefix:@"utun"] && [iface[@"up"] boolValue] && [iface[@"running"] boolValue] && [iface[@"ipv4"] length] > 0) {
@@ -856,10 +925,11 @@ typedef NS_ENUM(NSInteger, AGSection) {
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [hostVC presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)presentRedirectPromptForClient:(NSString *)clientIp {
+- (void)presentRedirectPromptForClient:(NSString *)clientIp fromController:(UIViewController *)presenter {
+    UIViewController *hostVC = presenter ?: self;
     NSString *msg = clientIp.length
         ? [NSString stringWithFormat:AGL(@"将 %@ 的 80/443 流量重定向至目标代理", @"Redirect %@ ports 80/443 to proxy"), clientIp]
         : AGL(@"将热点 80/443 流量重定向至目标代理", @"Redirect bridge100 ports 80/443 to proxy");
@@ -884,7 +954,7 @@ typedef NS_ENUM(NSInteger, AGSection) {
                 NSError *err = nil;
                 NSDictionary *resp = AGRpcCall(@"redirect.set", @{ @"rules": @[rule] }, &err);
                 NSString *errMsg = AGExtractRpcError(resp, err);
-                if (errMsg) AGPresentErrorAlert(self, AGL(@"重定向失败", @"Redirect Failed"), errMsg);
+                if (errMsg) AGPresentErrorAlert(hostVC, AGL(@"重定向失败", @"Redirect Failed"), errMsg);
                 [self refreshData];
             });
         }
@@ -894,12 +964,12 @@ typedef NS_ENUM(NSInteger, AGSection) {
             NSError *err = nil;
             NSDictionary *resp = AGRpcCall(@"redirect.clear", @{}, &err);
             NSString *errMsg = AGExtractRpcError(resp, err);
-            if (errMsg) AGPresentErrorAlert(self, AGL(@"清除失败", @"Clear Failed"), errMsg);
+            if (errMsg) AGPresentErrorAlert(hostVC, AGL(@"清除失败", @"Clear Failed"), errMsg);
             [self refreshData];
         });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
+    [hostVC presentViewController:ac animated:YES completion:nil];
 }
 
 @end

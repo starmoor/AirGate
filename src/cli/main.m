@@ -48,8 +48,9 @@ static void AGPrintUsage(void) {
            "  watch      subscribe to live JSON-RPC event stream\n"
            "  reset      restore AirGate defaults & release system controls\n"
            "  rpc        <method> [params_json]\n\n"
+           "  topology   [--mermaid]  show smart live network topology\n"
            "Shortcuts:\n"
-           "  ping | status | enable | disable | uplink <mode> [if]\n"
+           "  ping | status | topology | enable | disable | uplink <mode> [if]\n"
            "  telemetry <on|off|status> | interfaces | clients | block <ip> | unblock <ip>\n");
 }
 
@@ -331,6 +332,9 @@ int main(int argc, const char *argv[]) {
             }
         } else if ([cmd isEqualToString:@"status"]) {
             method = @"gateway.status";
+        } else if ([cmd isEqualToString:@"topology"] || [cmd isEqualToString:@"topo"]) {
+            method = @"network.topology";
+            viewMode = ([sub isEqualToString:@"--mermaid"] || [sub isEqualToString:@"mermaid"]) ? @"topology.mermaid" : @"topology";
         } else if ([cmd isEqualToString:@"enable"]) {
             method = @"config.set";
             params = @{ @"enabled": @YES };
@@ -992,6 +996,59 @@ int main(int argc, const char *argv[]) {
             printf("pong (airgated %s, platform=%s, pid=%ld, uptime=%lds)\n",
                    [res[@"version"] UTF8String], [res[@"platform"] UTF8String],
                    (long)[res[@"pid"] integerValue], (long)[res[@"uptime_sec"] integerValue]);
+        } else if ([viewMode isEqualToString:@"topology.mermaid"]) {
+            printf("flowchart LR\n");
+            for (NSDictionary *n in res[@"nodes"]) {
+                NSString *nid = n[@"id"] ?: @"n";
+                NSString *lbl = n[@"label_en"] ?: nid;
+                NSMutableArray *parts = [NSMutableArray arrayWithObject:lbl];
+                if ([n[@"iface"] length]) [parts addObject:n[@"iface"]];
+                if ([n[@"ip"] length]) [parts addObject:n[@"ip"]];
+                if ([n[@"country_badge"] length]) [parts addObject:n[@"country_badge"]];
+                else if ([n[@"ip_tag_en"] length]) [parts addObject:n[@"ip_tag_en"]];
+                NSString *safe = [[parts componentsJoinedByString:@" / "] stringByReplacingOccurrencesOfString:@"\"" withString:@"'"];
+                printf("  %s[\"%s\"]\n", nid.UTF8String, safe.UTF8String);
+            }
+            for (NSDictionary *e in res[@"edges"]) {
+                NSString *from = e[@"from"] ?: @"";
+                NSString *to = e[@"to"] ?: @"";
+                NSString *lbl = [e[@"label"] isKindOfClass:[NSString class]] ? e[@"label"] : @"";
+                BOOL dashed = [e[@"kind"] isEqualToString:@"fallback"] || [e[@"status"] isEqualToString:@"standby"] || [e[@"kind"] isEqualToString:@"blocked"];
+                if (lbl.length > 0) {
+                    printf("  %s %s|%s| %s\n", from.UTF8String, dashed ? "-.->" : "-->", lbl.UTF8String, to.UTF8String);
+                } else {
+                    printf("  %s %s %s\n", from.UTF8String, dashed ? "-.->" : "-->", to.UTF8String);
+                }
+            }
+        } else if ([viewMode isEqualToString:@"topology"]) {
+            NSDictionary *u = res[@"uplink"] ?: @{};
+            NSDictionary *gw = res[@"gateway"] ?: @{};
+            NSDictionary *eg = [u[@"egress"] isKindOfClass:[NSDictionary class]] ? u[@"egress"] : @{};
+            NSDictionary *cl = res[@"clients"] ?: @{};
+            NSString *upTag = [eg[@"country_badge"] length] ? eg[@"country_badge"] : ([u[@"ipv4_tag_en"] length] ? u[@"ipv4_tag_en"] : @"");
+            printf("Scenario: %s [%s]\n", [res[@"scenario_en"] UTF8String] ?: "-", [[res[@"forward_mode"] uppercaseString] UTF8String] ?: "-");
+            printf("  [%s %s %s%s%s] ──(%s)──> [iPhone Gateway %s %s] ──> [%ld clients]\n",
+                   [u[@"label_en"] UTF8String] ?: "Uplink",
+                   [u[@"iface"] UTF8String] ?: "-",
+                   [u[@"ipv4"] length] ? [u[@"ipv4"] UTF8String] : "no-ip",
+                   upTag.length ? " " : "",
+                   upTag.length ? upTag.UTF8String : "",
+                   [[res[@"forward_mode"] uppercaseString] UTF8String] ?: "NAT",
+                   [gw[@"bridge_if"] UTF8String] ?: "bridge100",
+                   [gw[@"bridge_ipv4"] length] ? [gw[@"bridge_ipv4"] UTF8String] : "-",
+                   (long)[cl[@"total"] integerValue]);
+            NSArray *svcs = gw[@"services"];
+            if (svcs.count > 0) {
+                NSMutableArray *names = [NSMutableArray array];
+                for (NSDictionary *s in svcs) if ([s[@"en"] length]) [names addObject:s[@"en"]];
+                printf("  Services:  %s\n", [[names componentsJoinedByString:@" · "] UTF8String]);
+            }
+            for (NSDictionary *br in res[@"side_branches"]) {
+                printf("  Branch:    %s (%s)\n", [br[@"en"] UTF8String] ?: "-", [br[@"detail"] UTF8String] ?: "-");
+            }
+            for (NSDictionary *a in res[@"anomalies"]) {
+                printf("  [%s] %s\n", [[a[@"severity"] uppercaseString] UTF8String] ?: "INFO", [a[@"en"] UTF8String] ?: "");
+            }
         } else if ([viewMode isEqualToString:@"status"]) {
             printf("enabled:          %s\n", [res[@"enabled"] boolValue] ? "true" : "false");
             printf("hotspot_service:  %s (stage=%s, bridge_active=%s)\n",

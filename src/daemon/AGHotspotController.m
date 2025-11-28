@@ -48,6 +48,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     dispatch_source_t _timer;
     NSUInteger _autoOffIdleSec;
     time_t _idleSince;
+    time_t _lastEnableRequestedAt;
     BOOL _carPlayYieldEnabled;
     BOOL _carPlayActive;
     NSString *_lastAppliedBand;
@@ -418,7 +419,10 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     _fnDestroy(client);
 
     if (ok && enabled) {
+        _lastEnableRequestedAt = time(NULL);
         [self setWifiMisEnabled:YES];
+    } else if (!enabled) {
+        _lastEnableRequestedAt = 0;
     }
 
     if (!ok && error) {
@@ -467,12 +471,16 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     size_t fwdLen = sizeof(ipFwd);
     sysctlbyname("net.inet.ip.forwarding", &ipFwd, &fwdLen, NULL, 0);
 
+    time_t now = time(NULL);
+    BOOL recentlyRequested = (_lastEnableRequestedAt > 0 && now >= _lastEnableRequestedAt && (now - _lastEnableRequestedAt) <= 15);
+
     NSString *stage = @"off";
     if (bridgeUp) {
+        _lastEnableRequestedAt = 0;
         stage = (ipFwd != 0) ? @"ready" : @"no_forwarding";
     } else if (ap1Up) {
         stage = @"waiting_bridge";
-    } else if (netrbOn) {
+    } else if (netrbOn && recentlyRequested) {
         stage = @"starting_ap";
     }
 

@@ -1,20 +1,30 @@
 #import "AGActiveConnectionsController.h"
 #import "AGAdapterHelper.h"
+#import "AGIPv4Classifier.h"
 #import "AGRpcClient.h"
 
 @implementation AGActiveConnectionsController {
     NSArray<NSDictionary *> *_states;
     UISegmentedControl *_filterSeg;
     UILabel *_summaryLabel;
+    NSString *_filterIP;
 }
 
 - (instancetype)init {
-    return [super initWithStyle:UITableViewStyleInsetGrouped];
+    return [self initWithFilterIP:nil];
+}
+
+- (instancetype)initWithFilterIP:(nullable NSString *)clientIP {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _filterIP = [clientIP copy];
+    }
+    return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = AGL(@"活跃连接表", @"Active Connections");
+    self.title = _filterIP.length ? _filterIP : AGL(@"活跃连接表", @"Active Connections");
 
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
                                                                                            target:self
@@ -60,6 +70,7 @@
 - (void)reloadStates {
     NSInteger idx = _filterSeg.selectedSegmentIndex;
     NSMutableDictionary *params = [@{ @"limit": @200 } mutableCopy];
+    if (_filterIP.length > 0) params[@"ip"] = _filterIP;
     if (idx == 1) params[@"nat_only"] = @YES;
     else if (idx == 2) params[@"proto"] = @"tcp";
     else if (idx == 3) params[@"proto"] = @"udp";
@@ -110,14 +121,19 @@
     NSDictionary *s = _states[indexPath.row];
     NSString *proto = [(s[@"proto"] ?: @"") uppercaseString];
     BOOL isNat = [s[@"is_nat"] boolValue];
+    NSString *dstIp = s[@"dst_ip"] ?: @"";
     NSString *src = [NSString stringWithFormat:@"%@:%@", s[@"src_ip"], s[@"src_port"]];
-    NSString *dst = [NSString stringWithFormat:@"%@:%@", s[@"dst_ip"], s[@"dst_port"]];
+    NSString *dst = [NSString stringWithFormat:@"%@:%@", dstIp, s[@"dst_port"]];
     NSString *state = s[@"state"] ?: @"";
     uint64_t total = [s[@"total_bytes"] unsignedLongLongValue];
 
     cell.textLabel.text = [NSString stringWithFormat:@"%@ → %@", src, dst];
 
+    NSString *ipTag = AGIPv4DiagnosticTag(dstIp, AGAppIsZh(), NO);
     NSString *badge = isNat ? [NSString stringWithFormat:@"%@ · NAT", proto] : proto;
+    if (ipTag.length > 0) {
+        badge = [NSString stringWithFormat:@"%@ · [%@]", badge, ipTag];
+    }
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", badge, state, AGFormatBytes(total)];
     cell.detailTextLabel.textColor = isNat ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
     return cell;
@@ -129,16 +145,23 @@
 
     NSDictionary *s = _states[indexPath.row];
     NSString *srcIp = s[@"src_ip"] ?: @"";
-    NSString *dst = [NSString stringWithFormat:@"%@:%@", s[@"dst_ip"], s[@"dst_port"]];
+    NSString *dstIp = s[@"dst_ip"] ?: @"";
+    NSString *natIp = s[@"nat_ip"] ?: @"";
+    NSString *dst = [NSString stringWithFormat:@"%@:%@", dstIp, s[@"dst_port"]];
     BOOL isNat = [s[@"is_nat"] boolValue];
+    BOOL zh = AGAppIsZh();
+
+    NSString *srcTag = AGIPv4DiagnosticTag(srcIp, zh, YES);
+    NSString *dstTag = AGIPv4DiagnosticTag(dstIp, zh, YES);
+    NSString *natTag = AGIPv4DiagnosticTag(natIp, zh, YES);
 
     NSMutableString *msg = [NSMutableString string];
     [msg appendFormat:@"%@: %@ (%@)\n", AGL(@"协议", @"Protocol"), [(s[@"proto"] ?: @"") uppercaseString], s[@"family"] ?: @""];
-    [msg appendFormat:@"%@: %@:%@\n", AGL(@"源地址", @"Source"), srcIp, s[@"src_port"]];
+    [msg appendFormat:@"%@: %@:%@%@\n", AGL(@"源地址", @"Source"), srcIp, s[@"src_port"], srcTag.length ? [NSString stringWithFormat:@" [%@]", srcTag] : @""];
     if (isNat) {
-        [msg appendFormat:@"%@: %@:%@\n", AGL(@"NAT 映射", @"NAT Gateway"), s[@"nat_ip"], s[@"nat_port"]];
+        [msg appendFormat:@"%@: %@:%@%@\n", AGL(@"NAT 映射", @"NAT Gateway"), natIp, s[@"nat_port"], natTag.length ? [NSString stringWithFormat:@" [%@]", natTag] : @""];
     }
-    [msg appendFormat:@"%@: %@\n", AGL(@"目标地址", @"Destination"), dst];
+    [msg appendFormat:@"%@: %@%@\n", AGL(@"目标地址", @"Destination"), dst, dstTag.length ? [NSString stringWithFormat:@" [%@]", dstTag] : @""];
     [msg appendFormat:@"%@: %@\n", AGL(@"状态", @"State"), s[@"state"] ?: @""];
     [msg appendFormat:@"%@: ↓%@ (%@ pkts) · ↑%@ (%@ pkts)",
      AGL(@"流量", @"Traffic"),

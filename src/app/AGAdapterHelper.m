@@ -1,4 +1,5 @@
 #import "AGAdapterHelper.h"
+#import "AGIPv4Classifier.h"
 
 BOOL AGAppIsZh(void) {
     NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
@@ -178,9 +179,15 @@ NSString *AGAdapterRoleBadge(NSDictionary *iface, NSString *resolvedUplink, BOOL
 NSString *AGAdapterSubtitle(NSDictionary *iface, NSString *resolvedUplink, BOOL hotspotActive) {
     NSString *name = iface[@"name"] ?: @"";
     NSString *v4 = iface[@"ipv4"] ?: @"";
+    NSInteger prefix = [iface[@"ipv4_prefix"] integerValue];
     NSString *role = AGAdapterRoleBadge(iface, resolvedUplink, hotspotActive);
     if (v4.length > 0) {
-        return [NSString stringWithFormat:@"%@ · %@ · %@", name, v4, role];
+        NSString *addr = (prefix > 0) ? [NSString stringWithFormat:@"%@/%ld", v4, (long)prefix] : v4;
+        NSString *tag = AGIPv4DiagnosticTag(v4, AGAppIsZh(), YES);
+        if (tag.length > 0) {
+            return [NSString stringWithFormat:@"%@ · %@ [%@] · %@", name, addr, tag, role];
+        }
+        return [NSString stringWithFormat:@"%@ · %@ · %@", name, addr, role];
     }
     return [NSString stringWithFormat:@"%@ · %@", name, role];
 }

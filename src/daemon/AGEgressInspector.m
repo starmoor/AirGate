@@ -319,7 +319,32 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
     return res;
 }
 
-@implementation AGEgressInspector
+@implementation AGEgressInspector {
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *_cache;
+    NSMutableDictionary<NSString *, NSNumber *> *_cacheTs;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _cache = [NSMutableDictionary dictionary];
+        _cacheTs = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (nullable NSDictionary<NSString *, id> *)cachedEgressForInterface:(nullable NSString *)iface maxAgeSec:(NSTimeInterval)maxAgeSec {
+    NSString *key = iface.length ? iface : @"default";
+    @synchronized (self) {
+        NSDictionary<NSString *, id> *entry = _cache[key];
+        NSNumber *ts = _cacheTs[key];
+        if (!entry || !ts) return nil;
+        if (maxAgeSec > 0 && ((double)time(NULL) - ts.doubleValue) > maxAgeSec) {
+            return nil;
+        }
+        return entry;
+    }
+}
 
 - (NSDictionary<NSString *, id> *)inspectInterface:(nullable NSString *)iface {
     double startMs = AGNowMs();
@@ -335,13 +360,14 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
 
     // 1. Public IP + ISP/ASN/Geo via ip-api.com (bound to ifindex)
     NSDictionary *geo = AGHttpJsonGetBound("ip-api.com", 80,
-                                           "/json/?fields=status,country,regionName,city,isp,org,as,query",
+                                           "/json/?fields=status,country,countryCode,regionName,city,isp,org,as,query",
                                            ifindex, 3500);
     NSString *publicIP = @"";
     NSString *isp = @"";
     NSString *org = @"";
     NSString *asn = @"";
     NSString *country = @"";
+    NSString *countryCode = @"";
     NSString *region = @"";
     NSString *city = @"";
     if ([geo[@"status"] isEqualToString:@"success"]) {
@@ -350,6 +376,7 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         if ([geo[@"org"] isKindOfClass:[NSString class]]) org = geo[@"org"];
         if ([geo[@"as"] isKindOfClass:[NSString class]]) asn = geo[@"as"];
         if ([geo[@"country"] isKindOfClass:[NSString class]]) country = geo[@"country"];
+        if ([geo[@"countryCode"] isKindOfClass:[NSString class]]) countryCode = geo[@"countryCode"];
         if ([geo[@"regionName"] isKindOfClass:[NSString class]]) region = geo[@"regionName"];
         if ([geo[@"city"] isKindOfClass:[NSString class]]) city = geo[@"city"];
     }
@@ -426,7 +453,7 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
     }
 
     double elapsedMs = AGNowMs() - startMs;
-    return @{
+    NSDictionary<NSString *, id> *result = @{
         @"ok": @(publicIP.length > 0 || stunOkCount > 0),
         @"interface": iface.length ? iface : @"default",
         @"local_ip": localIP,
@@ -435,6 +462,7 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         @"org": org,
         @"asn": asn,
         @"country": country,
+        @"country_code": countryCode,
         @"region": region,
         @"city": city,
         @"nat_type": natType,
@@ -443,7 +471,16 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         @"stun_servers_ok": @(stunOkCount),
         @"stun_probes": stunResults,
         @"elapsed_ms": @(round(elapsedMs * 10.0) / 10.0),
+        @"cached_at": @((long long)time(NULL)),
     };
+    if ([result[@"ok"] boolValue]) {
+        NSString *key = iface.length ? iface : @"default";
+        @synchronized (self) {
+            _cache[key] = result;
+            _cacheTs[key] = @((double)time(NULL));
+        }
+    }
+    return result;
 }
 
 @end

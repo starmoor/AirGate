@@ -24,6 +24,7 @@
 #import "AGPowerGuard.h"
 #import "AGTelemetry.h"
 #import "AGTlsSnooper.h"
+#import "AGTopologyBuilder.h"
 #import "AGUpnpIgdServer.h"
 #import "AGUsbWanWatcher.h"
 #import "AGWifiKeepAlive.h"
@@ -358,6 +359,10 @@ static void AGRestartMisdIfIdle(void) {
 
     if ([method isEqualToString:@"network.interfaces"]) {
         return [self okResponse:reqId result:@{ @"interfaces": AGListInterfaces() }];
+    }
+
+    if ([method isEqualToString:@"network.topology"]) {
+        return [self okResponse:reqId result:[AGTopologyBuilder buildSnapshotWithServer:self]];
     }
 
     if ([method isEqualToString:@"network.probe"]) {

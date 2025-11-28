@@ -11,6 +11,7 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/shared/AGPaths.h` | Roothide/rootless path resolution (`jbroot` wrapper) | Shared |
 | `src/shared/AGConfig.h,.m` | Atomic JSON config read/write, schema defaults, interface inventory, uplink resolver | Shared |
 | `src/shared/AGLog.h,.m` | Lightweight rolling file logger (256 KB cap) | Shared |
+| `src/shared/AGIPv4Classifier.h,.m` | Offline bitwise IPv4 classifier (`Fake-IP`, `CGNAT`, `Link-Local`, `Public`) & country flag badges | Shared |
 | `src/shared/AGRpcClient.h,.m` | Shared Unix socket JSON-RPC 2.0 client & byte formatter | Shared |
 | `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) and concurrency primary-rank demotion (`__WiFiDeviceManagerSetInterfaceRank`) | iOS hook |
 | `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular & AirplaneMode bypass (`SCPreferencesGetValue` + CT status/callback), max-hosts | iOS hook |
@@ -43,9 +44,12 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGDiagnostics.h,.m` | Interface-bound ICMP Ping (RTT/jitter/loss), TTL-incrementing Traceroute, and Wake-on-LAN UDP magic packet | Daemon |
 | `src/daemon/AGNatPmpServer.h,.m` | Opt-in RFC 6886 (NAT-PMP v0) & RFC 6887 (PCP v2 MAP) UDP :5351 automatic port-mapping server backed by `AGPfEngine` dynamic rules | Daemon |
 | `src/daemon/AGUsbWanWatcher.h,.m` | Opt-in event-driven (`SCDynamicStore`) USB Ethernet WAN takeover watcher (NAT or L2 bridge portable router mode, auto-restore on unplug) | Daemon |
-| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + shortcuts + `watch` event stream + `reset` + `--json`) | CLI |
+| `src/daemon/AGTopologyBuilder.h,.m` | On-demand smart network topology snapshot & anomaly synthesizer (`network.topology` RPC) | Daemon |
+| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + `topology [--mermaid]` + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
-| `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (hero metrics card, clients, options, reset) | UI |
+| `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (interactive live topology header card, clients, options, reset) | UI |
+| `src/app/AGTopologyView.h,.m` | Native `UIKit`/`CoreGraphics` interactive 3-tier topology card with smart IPv4 & country badges | UI |
+| `src/app/AGTopologyController.h,.m` | Full-screen topology inspector with on-demand WAN geo probe & Mermaid export | UI |
 | `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
 | `src/app/AGAdapterDetailController.h,.m` | Adapter properties, `en0` Wi-Fi & `pdp_ip*` 5G/LTE RF telemetry, probe/MTU/link toggle, `bridge100` L2 MAC table, IPv6 NDP, USB L2 bridge, grouped All Interfaces | UI |
 | `src/app/AGWiFiScanController.h,.m` | On-demand nearby Wi-Fi AP & channel congestion scanner UI | UI |
@@ -61,11 +65,13 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 2. **Core Daemon (`airgated`)**: Runs as an isolated root LaunchDaemon. Owns state coordination, interface enumeration, PF anchor mutations, optional telemetry, and optional packet capture. Exposes a single Unix socket (`/var/run/airgate.sock` under jbroot on roothide).
 3. **Clients (`airgatectl`, `AirGatePrefs`, `AirGate.app`, Axon)**: Stateless RPC clients. No direct manipulation of `/dev/pf`, `misd`, or `wifid`.
 
-## Resource & Power Constraints
+## Resource & Power Constraints (Low-Energy Invariants)
 
-- **Idle = Zero Polling**: When the hotspot bridge is inactive, `airgated` performs no periodic timers.
+- **Idle = Zero Periodic Timers**: When `enabled == false` or `bridge100` is inactive, `airgated` MUST run **zero** periodic timers. Any timer gated on hotspot activity MUST be started/stopped via event-driven `com.apple.system.config.network_change` (or lease count > 0) rather than polling `if_nametoindex("bridge100")` in the background.
+- **Timer Leeway & Callback Discipline**: Active periodic timers MUST set a meaningful `leeway` (typically 10%–20% of interval) for XNU wakeup coalescing, and MUST NOT perform disk writes, `IOKit` polling, or network probes when idle.
+- **Wakeup Source Registration**: Every new periodic timer, Darwin notification, or `SCDynamicStore`/XPC observer MUST be recorded in the **Background Timers & Wakeup Sources Inventory** in `docs/IOS_DRIVER.md`.
 - **Kernel Data Plane**: All packet forwarding and NAT run in XNU (`pf` + `bridge100`), never copied through userspace.
-- **Opt-In Heavy Modules**: Telemetry (`telemetry.enabled`), Failover (`failover.enabled`), Traffic Redirect (`redirect.enabled`), and Packet Capture (`capture.enabled`) default to `false`.
+- **Opt-In Heavy Modules**: Telemetry (`telemetry.enabled`), Failover (`failover.enabled`), Traffic Redirect (`redirect.enabled`), Packet Capture (`capture.enabled`), and Lock-Screen Wi-Fi Keep-Alive (`wifi_keepalive.mode = "off"`) default to off.
 - **Android Porting Boundary**: An Android port implements the `docs/PROTOCOL.md` contract over `SoftApManager`, `ip rule`/`ip route`, and `nftables`/`iptables`, reusing the exact same CLI semantics and Axon integration.
 
 ## Master Switch (`enabled`) Invariants — Required for All New Features
