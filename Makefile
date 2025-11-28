@@ -52,7 +52,7 @@ AirGatePrefs_PRIVATE_FRAMEWORKS = Preferences
 AirGatePrefs_RESOURCE_DIRS = src/prefs/Resources
 
 APPLICATION_NAME = AirGate
-AirGate_FILES = src/app/main.m src/app/AGDashboardController.m src/app/AGAdapterHelper.m src/app/AGAdapterDetailController.m src/app/AGNetToolsController.m src/app/AGDebugCenterController.m src/app/AGActiveConnectionsController.m src/app/AGHotspotWirelessController.m src/app/AGGatewayTuningController.m src/app/AGWiFiScanController.m src/app/AGTopologyView.m src/app/AGTopologyController.m src/shared/AGIPv4Classifier.m src/shared/AGRpcClient.m
+AirGate_FILES = src/app/main.m src/app/AGAppTheme.m src/app/AGAppDataStore.m src/app/AGFlowPipelineView.m src/app/AGGatewayViewController.m src/app/AGTopologyModalController.m src/app/AGNetworkViewController.m src/app/AGInterfaceDetailController.m src/app/AGInspectViewController.m src/app/AGToolsViewController.m src/app/AGHotspotSettingsController.m src/app/AGServicesController.m src/app/AGAuxControllers.m src/app/AGAdapterHelper.m src/shared/AGIPv4Classifier.m src/shared/AGRpcClient.m
 AirGate_CFLAGS = $(COMMON_CFLAGS)
 AirGate_LDFLAGS = $(COMMON_LDFLAGS)
 AirGate_FRAMEWORKS = UIKit Foundation QuartzCore

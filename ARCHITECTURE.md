@@ -47,17 +47,20 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGTopologyBuilder.h,.m` | On-demand smart network topology snapshot & anomaly synthesizer (`network.topology` RPC) | Daemon |
 | `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + `topology [--mermaid]` + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
-| `src/app/AGDashboardController.m` | Surge-style standalone `AirGate.app` dashboard (interactive live topology header card, clients, options, reset) | UI |
-| `src/app/AGTopologyView.h,.m` | Native `UIKit`/`CoreGraphics` interactive 3-tier topology card with smart IPv4 & country badges | UI |
-| `src/app/AGTopologyController.h,.m` | Full-screen topology inspector with on-demand WAN geo probe & Mermaid export | UI |
-| `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping | UI |
-| `src/app/AGAdapterDetailController.h,.m` | Adapter properties, `en0` Wi-Fi & `pdp_ip*` 5G/LTE RF telemetry, probe/MTU/link toggle, `bridge100` L2 MAC table, IPv6 NDP, USB L2 bridge, grouped All Interfaces | UI |
-| `src/app/AGWiFiScanController.h,.m` | On-demand nearby Wi-Fi AP & channel congestion scanner UI | UI |
-| `src/app/AGNetToolsController.h,.m` | Network Diagnostics UI (multi-uplink probe, WAN egress & NAT type, Ping, Traceroute, WoL, DNS/flush, `route get`, static routes/ARP/DHCP, ARP, routing table) | UI |
-| `src/app/AGDebugCenterController.h,.m` | Traffic & Capture Center UI (MITM redirect, DNS hijack, DNAT, live DNS stream, pcap share) | UI |
-| `src/app/AGActiveConnectionsController.h,.m` | Kernel PF active connection / NAT session table UI | UI |
-| `src/app/AGHotspotWirelessController.h,.m` | Hotspot wireless radio & security UI (password, 2.4/5 GHz band, max clients, CarPlay yield, auto-off) | UI |
-| `src/app/AGGatewayTuningController.h,.m` | XNU kernel gateway tuning & stack telemetry UI (TTL, bridge MSS, ECN, TFO, TCP buffers) | UI |
+| `src/app/main.m` | 4-tab `UITabBarController` shell (`Gateway`, `Network`, `Inspect`, `Tools`) with foreground/background telemetry lifecycle | UI |
+| `src/app/AGAppTheme.h,.m` | Adaptive Light/Dark Precision Hardware Console design system, typography, haptics, reusable cards/pills/toasts, and `AGRpcAsync` | UI |
+| `src/app/AGAppDataStore.h,.m` | Centralized foreground state store & notification bus (zero background polling) | UI |
+| `src/app/AGFlowPipelineView.h,.m` | Animated `CoreGraphics`/`CAShapeLayer` 3-node signal flow visualizer (`Uplink -> AirGate Core -> Clients`) with IPv4/country badges | UI |
+| `src/app/AGGatewayViewController.h,.m` | Tab 1: Gateway command center (hero controls, live pipeline, uplink mode switcher, 2x2 quick controls grid, connected clients preview) | UI |
+| `src/app/AGTopologyModalController.h,.m` | Full-screen modal topology inspector with on-demand WAN egress/NAT probe, anomalies, side branches, and Mermaid export | UI |
+| `src/app/AGNetworkViewController.h,.m` | Tab 2: Segmented `[Clients | Interfaces]` hub with device action sheet and grouped interface buckets | UI |
+| `src/app/AGInterfaceDetailController.h,.m` | Deep interface inspector (quick actions, `en0` Wi-Fi RF, `pdp_ip*` 5G/LTE RF, `bridge100` L2 MAC/NDP, MTU/MAC/DHCP controls) | UI |
+| `src/app/AGInspectViewController.h,.m` | Tab 3: Traffic & capture studio (PCAP, DNS/TLS SNI snooping + live log streams, MITM redirect, DNS override, DNAT, PCAP files) | UI |
+| `src/app/AGToolsViewController.h,.m` | Tab 4: Network toolkit (WAN egress/NAT, multi-uplink probe, Ping, Traceroute, LAN/port scanner, Bonjour, WoL, kernel/static tables, reset) | UI |
+| `src/app/AGHotspotSettingsController.h,.m` | Hotspot radio & security, concurrency/failover toggles, mDNS reflector, and PowerGuard settings | UI |
+| `src/app/AGServicesController.h,.m` | Extended gateway services (NAT-PMP, UPnP, VPN subnet router, USB WAN, `.lan` DNS, IPv6 gateway, lock-screen keep-alive) & XNU sysctl tuning | UI |
+| `src/app/AGAuxControllers.h,.m` | Kernel PF active NAT sessions table (`AGSessionsController`) and nearby Wi-Fi AP/channel radar (`AGWiFiRadarController`) | UI |
+| `src/app/AGAdapterHelper.h,.m` | Adapter naming, purpose descriptions, primary/system/idle grouping, and RPC error helpers | UI |
 
 ## Layer Boundaries
 
