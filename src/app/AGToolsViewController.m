@@ -2,6 +2,7 @@
 #import "AGAdapterHelper.h"
 #import "AGAppDataStore.h"
 #import "AGAppTheme.h"
+#import "AGPaths.h"
 #import "AGRpcClient.h"
 #import "AGVisualWidgets.h"
 
@@ -527,6 +528,10 @@
     NSString *daemonMeta = ping[@"pid"] ? [NSString stringWithFormat:@"v%@ · PID %@ · %@s", ping[@"version"] ?: @"0.2", ping[@"pid"], ping[@"uptime_sec"] ?: @0] : AGL(@"离线", @"Offline");
     [sList addArrangedSubview:[AGProRow rowWithTitle:@"airgated" subtitle:daemonMeta symbol:@"cpu" symbolColor:([AGAppDataStore shared].daemonReachable ? [AGTheme accentEmerald] : [AGTheme accentRose]) value:([AGAppDataStore shared].daemonReachable ? @"OK" : @"ERR") showChevron:NO showDivider:YES]];
 
+    AGProRow *aboutRow = [AGProRow rowWithTitle:AGL3(@"关于", @"About", @"О приложении") subtitle:@"AirGate" symbol:@"info.circle.fill" symbolColor:[AGTheme accentBlue] value:[NSString stringWithFormat:@"v%s", AG_VERSION] showChevron:YES showDivider:YES];
+    [aboutRow addTarget:self action:@selector(showAboutAlert) forControlEvents:UIControlEventTouchUpInside];
+    [sList addArrangedSubview:aboutRow];
+
     AGProRow *resetRow = [AGProRow rowWithTitle:AGL(@"恢复出厂默认并交还系统控制", @"Factory Reset & Release Control") subtitle:nil symbol:@"arrow.counterclockwise.circle.fill" symbolColor:[AGTheme accentRose] value:nil showChevron:YES showDivider:NO];
     resetRow.titleLabel.textColor = [AGTheme accentRose];
     [resetRow addTarget:self action:@selector(confirmFactoryReset) forControlEvents:UIControlEventTouchUpInside];
@@ -826,6 +831,29 @@
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)showAboutAlert {
+    [AGTheme hapticLight];
+    NSString *msg = [NSString stringWithFormat:AGL3(@"版本: %s\n作者: starmoor\n许可证: MIT\nGitHub: https://github.com/starmoor/airgate",
+                                                    @"Version: %s\nAuthor: starmoor\nLicense: MIT\nGitHub: https://github.com/starmoor/airgate",
+                                                    @"Версия: %s\nАвтор: starmoor\nЛицензия: MIT\nGitHub: https://github.com/starmoor/airgate"),
+                     AG_VERSION];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL3(@"关于 AirGate", @"About AirGate", @"О приложении AirGate")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL3(@"打开 GitHub", @"Open GitHub", @"Открыть GitHub")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        NSURL *url = [NSURL URLWithString:@"https://github.com/starmoor/airgate"];
+        if (url) {
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        }
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL3(@"关闭", @"Close", @"Закрыть")
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)confirmFactoryReset {

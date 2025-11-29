@@ -6,8 +6,19 @@ BOOL AGAppIsZh(void) {
     return [lang hasPrefix:@"zh"];
 }
 
+BOOL AGAppIsRu(void) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
+    return [lang hasPrefix:@"ru"];
+}
+
 NSString *AGL(NSString *zh, NSString *en) {
     return AGAppIsZh() ? zh : en;
+}
+
+NSString *AGL3(NSString *zh, NSString *en, NSString *ru) {
+    if (AGAppIsZh()) return zh;
+    if (AGAppIsRu()) return ru;
+    return en;
 }
 
 static BOOL AGIsLinkLocalV4(NSString *ip) {

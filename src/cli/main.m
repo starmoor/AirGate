@@ -51,7 +51,8 @@ static void AGPrintUsage(void) {
            "  topology   [--mermaid]  show smart live network topology\n"
            "Shortcuts:\n"
            "  ping | status | topology | enable | disable | uplink <mode> [if]\n"
-           "  telemetry <on|off|status> | interfaces | clients | block <ip> | unblock <ip>\n");
+           "  telemetry <on|off|status> | interfaces | clients | block <ip> | unblock <ip>\n"
+           "  about | version | --version | -v\n");
 }
 
 static int AGWatchEvents(BOOL jsonOut) {
@@ -289,7 +290,13 @@ int main(int argc, const char *argv[]) {
         NSString *filterIf = nil;
         NSDictionary *params = @{};
 
-        if ([cmd isEqualToString:@"watch"]) {
+        if ([cmd isEqualToString:@"about"] || [cmd isEqualToString:@"version"] || [cmd isEqualToString:@"--version"] || [cmd isEqualToString:@"-v"]) {
+            printf("AirGate %s\n"
+                   "Author: starmoor\n"
+                   "License: MIT\n"
+                   "GitHub: https://github.com/starmoor/airgate\n", AG_VERSION);
+            return 0;
+        } else if ([cmd isEqualToString:@"watch"]) {
             return AGWatchEvents(jsonOut);
         } else if ([cmd isEqualToString:@"reset"]) {
             method = @"system.reset";

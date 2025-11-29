@@ -6,7 +6,9 @@
 NS_ASSUME_NONNULL_BEGIN
 
 BOOL AGAppIsZh(void);
+BOOL AGAppIsRu(void);
 NSString *AGL(NSString *zh, NSString *en);
+NSString *AGL3(NSString *zh, NSString *en, NSString *ru);
 
 /// Human-readable adapter title, e.g. "Wi-Fi", "VPN 隧道", "个人热点网桥".
 NSString *AGAdapterDisplayName(NSDictionary *iface);

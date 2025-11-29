@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
+#import "AGPaths.h"
 #import "AGRpcClient.h"
 
 @interface PSSpecifier (AirGate)
@@ -12,8 +13,19 @@ static BOOL AGIsZh(void) {
     return [lang hasPrefix:@"zh"];
 }
 
+static BOOL AGIsRu(void) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
+    return [lang hasPrefix:@"ru"];
+}
+
 static NSString *AGStr(NSString *zh, NSString *en) {
     return AGIsZh() ? zh : en;
+}
+
+static NSString *AGStr3(NSString *zh, NSString *en, NSString *ru) {
+    if (AGIsZh()) return zh;
+    if (AGIsRu()) return ru;
+    return en;
 }
 
 @interface AGPrefsController : PSListController
@@ -198,6 +210,16 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         resetSpec->action = @selector(confirmResetDefaults);
         [specs addObject:resetSpec];
 
+        PSSpecifier *aboutSpec = [PSSpecifier preferenceSpecifierNamed:AGStr3(@"关于", @"About", @"О твике")
+                                                                target:self
+                                                                   set:NULL
+                                                                   get:NULL
+                                                                detail:Nil
+                                                                  cell:PSButtonCell
+                                                                  edit:Nil];
+        aboutSpec->action = @selector(showAboutAlert);
+        [specs addObject:aboutSpec];
+
         _specifiers = specs;
     }
     return _specifiers;
@@ -243,6 +265,28 @@ static NSString *AGStr(NSString *zh, NSString *en) {
         AGRpcCall(@"config.set", patch, nil);
         [self reloadRemoteState];
     }
+}
+
+- (void)showAboutAlert {
+    NSString *msg = [NSString stringWithFormat:AGStr3(@"版本: %s\n作者: starmoor\n许可证: MIT\nGitHub: https://github.com/starmoor/airgate",
+                                                      @"Version: %s\nAuthor: starmoor\nLicense: MIT\nGitHub: https://github.com/starmoor/airgate",
+                                                      @"Версия: %s\nАвтор: starmoor\nЛицензия: MIT\nGitHub: https://github.com/starmoor/airgate"),
+                     AG_VERSION];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGStr3(@"关于 AirGate", @"About AirGate", @"О твике AirGate")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:AGStr3(@"打开 GitHub", @"Open GitHub", @"Открыть GitHub")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        NSURL *url = [NSURL URLWithString:@"https://github.com/starmoor/airgate"];
+        if (url) {
+            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        }
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:AGStr3(@"关闭", @"Close", @"Закрыть")
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)confirmResetDefaults {
