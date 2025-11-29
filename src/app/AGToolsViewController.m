@@ -5,14 +5,15 @@
 #import "AGRpcClient.h"
 #import "AGVisualWidgets.h"
 
-#pragma mark - Reusable Full-Screen Pro Diagnostic Result Sheet
+#pragma mark - Interactive In-Sheet Diagnostic Workbench
 
 @interface AGToolSheetController : UIViewController
-@property (nonatomic, strong) UIStackView *stack;
+@property (nonatomic, strong) UIStackView *topControlsStack;
+@property (nonatomic, strong) UIStackView *resultsStack;
 @property (nonatomic, copy, nullable) NSString *copyableSummary;
 - (instancetype)initWithTitle:(NSString *)title;
 - (void)showLoading:(NSString *)message;
-- (void)clearContent;
+- (void)clearResults;
 @end
 
 @implementation AGToolSheetController
@@ -35,35 +36,47 @@
     UIScrollView *sv = [[UIScrollView alloc] init];
     sv.translatesAutoresizingMaskIntoConstraints = NO;
     sv.alwaysBounceVertical = YES;
+    sv.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [self.view addSubview:sv];
 
-    self.stack = [[UIStackView alloc] init];
-    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
-    self.stack.axis = UILayoutConstraintAxisVertical;
-    self.stack.spacing = 14;
-    [sv addSubview:self.stack];
+    UIStackView *root = [[UIStackView alloc] init];
+    root.translatesAutoresizingMaskIntoConstraints = NO;
+    root.axis = UILayoutConstraintAxisVertical;
+    root.spacing = 14;
+    [sv addSubview:root];
+
+    self.topControlsStack = [[UIStackView alloc] init];
+    self.topControlsStack.axis = UILayoutConstraintAxisVertical;
+    self.topControlsStack.spacing = 10;
+
+    self.resultsStack = [[UIStackView alloc] init];
+    self.resultsStack.axis = UILayoutConstraintAxisVertical;
+    self.resultsStack.spacing = 14;
+
+    [root addArrangedSubview:self.topControlsStack];
+    [root addArrangedSubview:self.resultsStack];
 
     [NSLayoutConstraint activateConstraints:@[
         [sv.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [sv.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [sv.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [sv.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [self.stack.topAnchor constraintEqualToAnchor:sv.contentLayoutGuide.topAnchor constant:16],
-        [self.stack.leadingAnchor constraintEqualToAnchor:sv.frameLayoutGuide.leadingAnchor constant:16],
-        [self.stack.trailingAnchor constraintEqualToAnchor:sv.frameLayoutGuide.trailingAnchor constant:-16],
-        [self.stack.bottomAnchor constraintEqualToAnchor:sv.contentLayoutGuide.bottomAnchor constant:-28],
+        [root.topAnchor constraintEqualToAnchor:sv.contentLayoutGuide.topAnchor constant:14],
+        [root.leadingAnchor constraintEqualToAnchor:sv.frameLayoutGuide.leadingAnchor constant:16],
+        [root.trailingAnchor constraintEqualToAnchor:sv.frameLayoutGuide.trailingAnchor constant:-16],
+        [root.bottomAnchor constraintEqualToAnchor:sv.contentLayoutGuide.bottomAnchor constant:-28],
     ]];
 }
 
-- (void)clearContent {
-    for (UIView *v in self.stack.arrangedSubviews) {
-        [self.stack removeArrangedSubview:v];
+- (void)clearResults {
+    for (UIView *v in self.resultsStack.arrangedSubviews) {
+        [self.resultsStack removeArrangedSubview:v];
         [v removeFromSuperview];
     }
 }
 
 - (void)showLoading:(NSString *)message {
-    [self clearContent];
+    [self clearResults];
     UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     sp.translatesAutoresizingMaskIntoConstraints = NO;
     [sp startAnimating];
@@ -75,13 +88,13 @@
     UIView *box = [[UIView alloc] init];
     [box addSubview:sp]; [box addSubview:lbl];
     [NSLayoutConstraint activateConstraints:@[
-        [sp.topAnchor constraintEqualToAnchor:box.topAnchor constant:40],
+        [sp.topAnchor constraintEqualToAnchor:box.topAnchor constant:34],
         [sp.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
         [lbl.topAnchor constraintEqualToAnchor:sp.bottomAnchor constant:12],
         [lbl.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
-        [lbl.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-20],
+        [lbl.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-18],
     ]];
-    [self.stack addArrangedSubview:box];
+    [self.resultsStack addArrangedSubview:box];
 }
 
 - (void)copySummary {
@@ -93,6 +106,239 @@
 }
 
 - (void)dismissSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+@end
+
+#pragma mark - Interactive Host Runner Sheet (Ping / Traceroute / Port Scan / Route Get)
+
+@interface AGHostWorkbenchController : AGToolSheetController
+@property (nonatomic, copy) NSString *toolKind; // @"ping", @"trace", @"ports", @"route"
+@property (nonatomic, copy) NSString *initialHost;
+@property (nonatomic, strong) UITextField *hostField;
+@property (nonatomic, strong) UITextField *extraField;
+@property (nonatomic, strong) UIButton *runBtn;
+@end
+
+@implementation AGHostWorkbenchController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    AGCardView *inputCard = [[AGCardView alloc] init];
+    UIStackView *inner = [[UIStackView alloc] init];
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    inner.axis = UILayoutConstraintAxisVertical;
+    inner.spacing = 10;
+    [inputCard addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:inputCard.topAnchor constant:12],
+        [inner.leadingAnchor constraintEqualToAnchor:inputCard.leadingAnchor constant:12],
+        [inner.trailingAnchor constraintEqualToAnchor:inputCard.trailingAnchor constant:-12],
+        [inner.bottomAnchor constraintEqualToAnchor:inputCard.bottomAnchor constant:-12],
+    ]];
+
+    UIStackView *row = [[UIStackView alloc] init];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+
+    self.hostField = [[UITextField alloc] init];
+    self.hostField.backgroundColor = [AGTheme elevatedCardColor];
+    self.hostField.layer.cornerRadius = 11.0;
+    self.hostField.font = [AGTheme fontMono:14.0 weight:UIFontWeightMedium];
+    self.hostField.textColor = [AGTheme textPrimary];
+    self.hostField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
+    self.hostField.leftViewMode = UITextFieldViewModeAlways;
+    self.hostField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.hostField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.hostField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.hostField.placeholder = [self.toolKind isEqualToString:@"ports"] ? @"192.168.2.1" : @"223.5.5.5 / 1.1.1.1";
+    self.hostField.text = self.initialHost.length ? self.initialHost : ([self.toolKind isEqualToString:@"ports"] ? @"192.168.2.1" : @"223.5.5.5");
+    [self.hostField.heightAnchor constraintEqualToConstant:40].active = YES;
+
+    UIButtonConfiguration *rcfg = [UIButtonConfiguration filledButtonConfiguration];
+    rcfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    rcfg.baseBackgroundColor = [AGTheme accentBlue];
+    rcfg.attributedTitle = [[NSAttributedString alloc] initWithString:AGL(@"运行", @"Run") attributes:@{
+        NSFontAttributeName: [AGTheme fontRounded:14.0 weight:UIFontWeightBold],
+        NSForegroundColorAttributeName: [UIColor whiteColor],
+    }];
+    self.runBtn = [UIButton buttonWithConfiguration:rcfg primaryAction:nil];
+    [self.runBtn.widthAnchor constraintEqualToConstant:72].active = YES;
+    [self.runBtn addTarget:self action:@selector(executeTool) forControlEvents:UIControlEventTouchUpInside];
+
+    [row addArrangedSubview:self.hostField];
+    [row addArrangedSubview:self.runBtn];
+    [inner addArrangedSubview:row];
+
+    if ([self.toolKind isEqualToString:@"ping"] || [self.toolKind isEqualToString:@"ports"]) {
+        self.extraField = [[UITextField alloc] init];
+        self.extraField.backgroundColor = [AGTheme elevatedCardColor];
+        self.extraField.layer.cornerRadius = 10.0;
+        self.extraField.font = [AGTheme fontMono:12.5 weight:UIFontWeightRegular];
+        self.extraField.textColor = [AGTheme textPrimary];
+        self.extraField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
+        self.extraField.leftViewMode = UITextFieldViewModeAlways;
+        self.extraField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        self.extraField.placeholder = [self.toolKind isEqualToString:@"ports"]
+            ? AGL(@"端口列表 (留空=常用24端口，如 22,80,443,8000-8010)", @"Ports (empty=common 24, e.g. 22,80,443)")
+            : AGL(@"指定出口接口 (留空=默认，如 en0 / pdp_ip0 / utun4)", @"Bind interface (optional, e.g. en0 / pdp_ip0)");
+        [self.extraField.heightAnchor constraintEqualToConstant:36].active = YES;
+        [inner addArrangedSubview:self.extraField];
+    }
+
+    // Quick Preset Chips
+    NSArray<NSString *> *presets = [self.toolKind isEqualToString:@"ports"]
+        ? @[@"192.168.2.1", @"172.20.10.1", @"127.0.0.1"]
+        : @[@"223.5.5.5", @"1.1.1.1", @"8.8.8.8", @"114.114.114.114"];
+    UIStackView *chips = [[UIStackView alloc] init];
+    chips.axis = UILayoutConstraintAxisHorizontal;
+    chips.spacing = 6;
+    chips.distribution = UIStackViewDistributionFillProportionally;
+    for (NSString *p in presets) {
+        UIButtonConfiguration *cc = [UIButtonConfiguration plainButtonConfiguration];
+        cc.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
+        cc.attributedTitle = [[NSAttributedString alloc] initWithString:p attributes:@{
+            NSFontAttributeName: [AGTheme fontMono:11.0 weight:UIFontWeightMedium],
+            NSForegroundColorAttributeName: [AGTheme accentBlue],
+        }];
+        cc.background.backgroundColor = [[AGTheme accentBlue] colorWithAlphaComponent:0.10];
+        cc.background.cornerRadius = 8.0;
+        UIButton *cb = [UIButton buttonWithConfiguration:cc primaryAction:nil];
+        cb.accessibilityValue = p;
+        [cb addTarget:self action:@selector(presetTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [chips addArrangedSubview:cb];
+    }
+    [inner addArrangedSubview:chips];
+
+    [self.topControlsStack addArrangedSubview:inputCard];
+
+    if (self.initialHost.length > 0) {
+        [self executeTool];
+    }
+}
+
+- (void)presetTapped:(UIButton *)sender {
+    [AGTheme hapticLight];
+    self.hostField.text = sender.accessibilityValue;
+    [self executeTool];
+}
+
+- (void)executeTool {
+    [self.view endEditing:YES];
+    NSString *host = [self.hostField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (host.length == 0) return;
+    [AGTheme hapticLight];
+
+    if ([self.toolKind isEqualToString:@"ping"]) {
+        NSMutableDictionary *p = [@{ @"host": host, @"count": @4 } mutableCopy];
+        if (self.extraField.text.length) p[@"interface"] = self.extraField.text;
+        [self showLoading:[NSString stringWithFormat:@"Pinging %@ (4 packets)…", host]];
+        AGRpcAsync(@"network.ping", p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+            [self clearResults];
+            if (err) { [AGTheme showToast:err inView:self.view isError:YES]; return; }
+            self.copyableSummary = [NSString stringWithFormat:@"Ping %@: avg=%@ms min=%@ms max=%@ms jitter=%@ms loss=%@%%", host, r[@"avg_ms"], r[@"min_ms"], r[@"max_ms"], r[@"jitter_ms"], r[@"loss_pct"]];
+            AGMetricTile *m1 = [[AGMetricTile alloc] init]; [m1 configureEyebrow:@"AVG RTT" value:[NSString stringWithFormat:@"%@ ms", r[@"avg_ms"] ?: @"--"] subtitle:[NSString stringWithFormat:@"Min %@", r[@"min_ms"] ?: @"--"] accent:[AGTheme accentBlue]];
+            AGMetricTile *m2 = [[AGMetricTile alloc] init]; [m2 configureEyebrow:@"JITTER" value:[NSString stringWithFormat:@"%@ ms", r[@"jitter_ms"] ?: @"--"] subtitle:[NSString stringWithFormat:@"Max %@", r[@"max_ms"] ?: @"--"] accent:[AGTheme accentCyan]];
+            AGMetricTile *m3 = [[AGMetricTile alloc] init];
+            double loss = [r[@"loss_pct"] doubleValue];
+            [m3 configureEyebrow:@"LOSS" value:[NSString stringWithFormat:@"%.0f%%", loss] subtitle:[NSString stringWithFormat:@"%@/%@", r[@"received"] ?: @0, r[@"sent"] ?: @0] accent:(loss > 0 ? [AGTheme accentRose] : [AGTheme accentEmerald])];
+            UIStackView *kpi = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2, m3]];
+            kpi.axis = UILayoutConstraintAxisHorizontal; kpi.distribution = UIStackViewDistributionFillEqually; kpi.spacing = 8;
+            [self.resultsStack addArrangedSubview:kpi];
+        });
+    } else if ([self.toolKind isEqualToString:@"trace"]) {
+        [self showLoading:[NSString stringWithFormat:@"Tracing route to %@…", host]];
+        AGRpcAsync(@"network.traceroute", @{ @"host": host, @"max_hops": @15 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+            [self clearResults];
+            if (err) { [AGTheme showToast:err inView:self.view isError:YES]; return; }
+            NSArray *hops = [r[@"hops"] isKindOfClass:[NSArray class]] ? r[@"hops"] : @[];
+            double maxRtt = 30.0;
+            for (NSDictionary *h in hops) if (![h[@"timeout"] boolValue]) maxRtt = MAX(maxRtt, [h[@"rtt_ms"] doubleValue]);
+            AGCardView *card = [[AGCardView alloc] init];
+            UIStackView *v = [[UIStackView alloc] init];
+            v.translatesAutoresizingMaskIntoConstraints = NO; v.axis = UILayoutConstraintAxisVertical; v.spacing = 12;
+            [card addSubview:v];
+            [NSLayoutConstraint activateConstraints:@[
+                [v.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+                [v.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+                [v.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+                [v.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+            ]];
+            NSMutableString *copy = [NSMutableString string];
+            for (NSDictionary *h in hops) {
+                BOOL to = [h[@"timeout"] boolValue];
+                double rtt = [h[@"rtt_ms"] doubleValue];
+                NSString *lbl = [NSString stringWithFormat:@"#%@  %@", h[@"hop"], to ? @"*" : (h[@"ip"] ?: @"--")];
+                NSString *val = to ? @"timeout" : [NSString stringWithFormat:@"%.1f ms", rtt];
+                AGSignalBarView *bar = [[AGSignalBarView alloc] init];
+                [bar configureLabel:lbl valueText:val progress:(to ? 0.03 : MAX(0.08, rtt / maxRtt)) color:(to ? [AGTheme textTertiary] : [AGTheme accentViolet])];
+                [v addArrangedSubview:bar];
+                [copy appendFormat:@"%@  %@\n", lbl, val];
+            }
+            self.copyableSummary = copy;
+            [self.resultsStack addArrangedSubview:card];
+        });
+    } else if ([self.toolKind isEqualToString:@"ports"]) {
+        NSMutableDictionary *p = [@{ @"host": host, @"timeout_ms": @800 } mutableCopy];
+        if (self.extraField.text.length) p[@"ports"] = self.extraField.text;
+        [self showLoading:[NSString stringWithFormat:@"Scanning TCP ports on %@…", host]];
+        AGRpcAsync(@"lan.ports", p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+            [self clearResults];
+            if (err) { [AGTheme showToast:err inView:self.view isError:YES]; return; }
+            NSArray *open = [r[@"open_ports"] isKindOfClass:[NSArray class]] ? r[@"open_ports"] : @[];
+            AGMetricTile *m1 = [[AGMetricTile alloc] init]; [m1 configureEyebrow:@"OPEN" value:[NSString stringWithFormat:@"%lu", (unsigned long)open.count] subtitle:host accent:[AGTheme accentEmerald]];
+            AGMetricTile *m2 = [[AGMetricTile alloc] init]; [m2 configureEyebrow:@"SCANNED" value:[NSString stringWithFormat:@"%@", r[@"scanned_count"] ?: @0] subtitle:[NSString stringWithFormat:@"%@ ms", r[@"duration_ms"] ?: @"--"] accent:[AGTheme accentBlue]];
+            UIStackView *kpi = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2]];
+            kpi.axis = UILayoutConstraintAxisHorizontal; kpi.distribution = UIStackViewDistributionFillEqually; kpi.spacing = 10;
+            [self.resultsStack addArrangedSubview:kpi];
+
+            AGCardView *card = [[AGCardView alloc] init];
+            UIStackView *list = [[UIStackView alloc] init];
+            list.translatesAutoresizingMaskIntoConstraints = NO; list.axis = UILayoutConstraintAxisVertical;
+            [card addSubview:list];
+            [NSLayoutConstraint activateConstraints:@[
+                [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+                [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+                [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+                [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+            ]];
+            NSMutableString *copy = [NSMutableString string];
+            if (open.count == 0) {
+                [list addArrangedSubview:[AGProRow rowWithTitle:AGL(@"未发现开放端口", @"No open ports") subtitle:nil symbol:nil symbolColor:nil value:nil showChevron:NO showDivider:NO]];
+            } else {
+                for (NSUInteger i = 0; i < open.count; i++) {
+                    NSDictionary *op = open[i];
+                    NSString *t = [NSString stringWithFormat:@"%@/tcp", op[@"port"]];
+                    [list addArrangedSubview:[AGProRow rowWithTitle:t subtitle:(op[@"service"] ?: @"") symbol:@"door.left.hand.open" symbolColor:[AGTheme accentEmerald] value:[NSString stringWithFormat:@"%@ ms", op[@"rtt_ms"] ?: @"--"] showChevron:NO showDivider:(i + 1 < open.count)]];
+                    [copy appendFormat:@"%@ %@\n", t, op[@"service"] ?: @""];
+                }
+            }
+            self.copyableSummary = copy;
+            [self.resultsStack addArrangedSubview:card];
+        });
+    } else if ([self.toolKind isEqualToString:@"route"]) {
+        [self showLoading:[NSString stringWithFormat:@"route get %@…", host]];
+        AGRpcAsync(@"network.route_get", @{ @"dst": host }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+            [self clearResults];
+            if (err) { [AGTheme showToast:err inView:self.view isError:YES]; return; }
+            self.copyableSummary = [NSString stringWithFormat:@"%@ -> if=%@ gw=%@ flags=%@", host, r[@"interface"], r[@"gateway"], r[@"flags"]];
+            AGCardView *card = [[AGCardView alloc] init];
+            UIStackView *list = [[UIStackView alloc] init];
+            list.translatesAutoresizingMaskIntoConstraints = NO; list.axis = UILayoutConstraintAxisVertical;
+            [card addSubview:list];
+            [NSLayoutConstraint activateConstraints:@[
+                [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+                [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+                [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+                [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+            ]];
+            [list addArrangedSubview:[AGProRow rowWithTitle:AGL(@"出站接口", @"Interface") subtitle:nil symbol:@"network" symbolColor:[AGTheme accentBlue] value:(r[@"interface"] ?: @"--") showChevron:NO showDivider:YES]];
+            [list addArrangedSubview:[AGProRow rowWithTitle:AGL(@"下一跳网关", @"Gateway") subtitle:nil symbol:@"arrow.turn.up.right" symbolColor:[AGTheme accentEmerald] value:(r[@"gateway"] ?: @"link") showChevron:NO showDivider:YES]];
+            [list addArrangedSubview:[AGProRow rowWithTitle:@"Flags" subtitle:nil symbol:@"flag" symbolColor:[AGTheme accentViolet] value:(r[@"flags"] ?: @"--") showChevron:NO showDivider:NO]];
+            [self.resultsStack addArrangedSubview:card];
+        });
+    }
+}
 
 @end
 
@@ -215,8 +461,8 @@
 
     AGCardView *t1 = [self makeToolTile:AGL(@"公网出口 & NAT", @"WAN & NAT") sub:@"IP · ASN · STUN" symbol:@"globe" color:[AGTheme accentBlue] action:@selector(runWanEgress)];
     AGCardView *t2 = [self makeToolTile:AGL(@"全出口测速", @"Multi-Probe") sub:AGL(@"并行 RTT 对比", @"Parallel RTT") symbol:@"speedometer" color:[AGTheme accentEmerald] action:@selector(runProbeAll)];
-    AGCardView *t3 = [self makeToolTile:@"ICMP Ping" sub:AGL(@"延迟与抖动分析", @"RTT & Jitter") symbol:@"waveform.path" color:[AGTheme accentCyan] action:@selector(promptPing)];
-    AGCardView *t4 = [self makeToolTile:@"Traceroute" sub:AGL(@"逐跳路由追踪", @"Hop Timeline") symbol:@"point.topleft.down.curvedto.point.bottomright.up" color:[AGTheme accentViolet] action:@selector(promptTraceroute)];
+    AGCardView *t3 = [self makeToolTile:@"ICMP Ping" sub:AGL(@"延迟与抖动分析", @"RTT & Jitter") symbol:@"waveform.path" color:[AGTheme accentCyan] action:@selector(openPingWorkbench)];
+    AGCardView *t4 = [self makeToolTile:@"Traceroute" sub:AGL(@"逐跳路由追踪", @"Hop Timeline") symbol:@"point.topleft.down.curvedto.point.bottomright.up" color:[AGTheme accentViolet] action:@selector(openTraceWorkbench)];
     AGCardView *t5 = [self makeToolTile:AGL(@"局域网扫描", @"LAN & Ports") sub:AGL(@"存活主机 / TCP 端口", @"Hosts & Ports") symbol:@"magnifyingglass.circle.fill" color:[AGTheme accentBlue] action:@selector(runLanScan)];
     AGCardView *t6 = [self makeToolTile:@"Bonjour" sub:AGL(@"局域网 mDNS 服务", @"mDNS Discovery") symbol:@"dot.radiowaves.right" color:[AGTheme accentEmerald] action:@selector(runBonjourBrowse)];
 
@@ -227,11 +473,10 @@
     }
 
     // 2. Kernel & Static Tables
-    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"内核表与静态配置", @"KERNEL & STATIC TABLES") actionTitle:nil target:nil action:nil]];
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"内核表与网络操作", @"KERNEL TABLES & OPS") actionTitle:nil target:nil action:nil]];
     AGCardView *tblCard = [[AGCardView alloc] init];
     UIStackView *tList = [[UIStackView alloc] init];
-    tList.translatesAutoresizingMaskIntoConstraints = NO;
-    tList.axis = UILayoutConstraintAxisVertical;
+    tList.translatesAutoresizingMaskIntoConstraints = NO; tList.axis = UILayoutConstraintAxisVertical;
     [tblCard addSubview:tList];
     [NSLayoutConstraint activateConstraints:@[
         [tList.topAnchor constraintEqualToAnchor:tblCard.topAnchor constant:4],
@@ -241,6 +486,9 @@
     ]];
 
     NSArray *dnsSrvs = self.dnsInfo[@"servers"] ?: @[];
+    AGProRow *r0 = [AGProRow rowWithTitle:AGL(@"TCP 端口扫描器", @"TCP Port Scanner") subtitle:AGL(@"自定义目标与端口范围", @"Custom target & port range") symbol:@"door.left.hand.open" symbolColor:[AGTheme accentViolet] value:nil showChevron:YES showDivider:YES];
+    [r0 addTarget:self action:@selector(openPortWorkbench) forControlEvents:UIControlEventTouchUpInside];
+
     AGProRow *r1 = [AGProRow rowWithTitle:AGL(@"IPv4 路由表", @"IPv4 Routing Table") subtitle:[NSString stringWithFormat:AGL(@"含 %lu 条静态路由", @"%lu static routes"), (unsigned long)self.staticRoutes.count] symbol:@"map" symbolColor:[AGTheme accentBlue] value:[NSString stringWithFormat:@"%lu", (unsigned long)self.routes.count] showChevron:YES showDivider:YES];
     [r1 addTarget:self action:@selector(showRoutesSheet) forControlEvents:UIControlEventTouchUpInside];
 
@@ -250,21 +498,24 @@
     AGProRow *r3 = [AGProRow rowWithTitle:AGL(@"热点静态 DHCP 保留", @"Static DHCP Leases") subtitle:nil symbol:@"pin.fill" symbolColor:[AGTheme accentEmerald] value:[NSString stringWithFormat:@"%lu", (unsigned long)self.staticDhcp.count] showChevron:YES showDivider:YES];
     [r3 addTarget:self action:@selector(showStaticDhcpSheet) forControlEvents:UIControlEventTouchUpInside];
 
-    AGProRow *r4 = [AGProRow rowWithTitle:AGL(@"路由查询 (route get) / DNS 刷新", @"Route Lookup & DNS Flush") subtitle:(dnsSrvs.count ? [dnsSrvs componentsJoinedByString:@", "] : @"--") symbol:@"arrow.triangle.2.circlepath" symbolColor:[AGTheme accentAmber] value:nil showChevron:YES showDivider:YES];
-    [r4 addTarget:self action:@selector(promptQuickNetOps) forControlEvents:UIControlEventTouchUpInside];
+    AGProRow *r4 = [AGProRow rowWithTitle:AGL(@"路由查询 (route get)", @"Route Lookup (route get)") subtitle:AGL(@"查询目标 IP 实际出站路径", @"Inspect kernel route resolution") symbol:@"signpost.right.fill" symbolColor:[AGTheme accentBlue] value:nil showChevron:YES showDivider:YES];
+    [r4 addTarget:self action:@selector(openRouteWorkbench) forControlEvents:UIControlEventTouchUpInside];
 
-    AGProRow *r5 = [AGProRow rowWithTitle:AGL(@"发送 Wake-on-LAN / 添加静态表项", @"Wake-on-LAN / Add Static…") subtitle:nil symbol:@"plus.circle.fill" symbolColor:[AGTheme accentViolet] value:nil showChevron:YES showDivider:NO];
-    [r5 addTarget:self action:@selector(promptAddOrWol) forControlEvents:UIControlEventTouchUpInside];
+    AGProRow *r5 = [AGProRow rowWithTitle:AGL(@"刷新系统 DNS 缓存", @"Flush System DNS Cache") subtitle:(dnsSrvs.count ? [dnsSrvs componentsJoinedByString:@", "] : @"--") symbol:@"arrow.triangle.2.circlepath" symbolColor:[AGTheme accentAmber] value:AGL(@"刷新", @"Flush") showChevron:YES showDivider:YES];
+    [r5 addTarget:self action:@selector(flushDnsNow) forControlEvents:UIControlEventTouchUpInside];
 
-    [tList addArrangedSubview:r1]; [tList addArrangedSubview:r2]; [tList addArrangedSubview:r3]; [tList addArrangedSubview:r4]; [tList addArrangedSubview:r5];
+    AGProRow *r6 = [AGProRow rowWithTitle:AGL(@"Wake-on-LAN / 添加静态路由", @"Wake-on-LAN / Static Route") subtitle:nil symbol:@"plus.circle.fill" symbolColor:[AGTheme accentViolet] value:nil showChevron:YES showDivider:NO];
+    [r6 addTarget:self action:@selector(promptAddOrWol) forControlEvents:UIControlEventTouchUpInside];
+
+    [tList addArrangedSubview:r0]; [tList addArrangedSubview:r1]; [tList addArrangedSubview:r2];
+    [tList addArrangedSubview:r3]; [tList addArrangedSubview:r4]; [tList addArrangedSubview:r5]; [tList addArrangedSubview:r6];
     [self.stack addArrangedSubview:tblCard];
 
     // 3. System Card
     [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"系统", @"SYSTEM") actionTitle:nil target:nil action:nil]];
     AGCardView *sysCard = [[AGCardView alloc] init];
     UIStackView *sList = [[UIStackView alloc] init];
-    sList.translatesAutoresizingMaskIntoConstraints = NO;
-    sList.axis = UILayoutConstraintAxisVertical;
+    sList.translatesAutoresizingMaskIntoConstraints = NO; sList.axis = UILayoutConstraintAxisVertical;
     [sysCard addSubview:sList];
     [NSLayoutConstraint activateConstraints:@[
         [sList.topAnchor constraintEqualToAnchor:sysCard.topAnchor constant:4],
@@ -283,7 +534,22 @@
     [self.stack addArrangedSubview:sysCard];
 }
 
-#pragma mark - Sheet Helper
+#pragma mark - Workbench Launchers
+
+- (void)presentHostWorkbench:(NSString *)kind title:(NSString *)title initialHost:(NSString *)host {
+    [AGTheme hapticLight];
+    AGHostWorkbenchController *vc = [[AGHostWorkbenchController alloc] initWithTitle:title];
+    vc.toolKind = kind;
+    vc.initialHost = host;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)openPingWorkbench  { [self presentHostWorkbench:@"ping"  title:@"ICMP Ping"  initialHost:nil]; }
+- (void)openTraceWorkbench { [self presentHostWorkbench:@"trace" title:@"Traceroute" initialHost:nil]; }
+- (void)openPortWorkbench  { [self presentHostWorkbench:@"ports" title:AGL(@"TCP 端口扫描", @"TCP Port Scan") initialHost:nil]; }
+- (void)openRouteWorkbench { [self presentHostWorkbench:@"route" title:@"route get"  initialHost:nil]; }
 
 - (AGToolSheetController *)presentSheetWithTitle:(NSString *)title loading:(NSString *)loading {
     AGToolSheetController *vc = [[AGToolSheetController alloc] initWithTitle:title];
@@ -295,27 +561,23 @@
     return vc;
 }
 
-#pragma mark - Pro Diagnostic Runners
-
 - (void)runWanEgress {
     [AGTheme hapticLight];
     AGToolSheetController *vc = [self presentSheetWithTitle:AGL(@"公网出口与 NAT", @"WAN Egress & NAT") loading:AGL(@"正在探测公网 IP 与 STUN NAT…", @"Probing WAN IP & STUN NAT…")];
     AGRpcAsync(@"network.egress", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-        [vc clearContent];
+        [vc clearResults];
         if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
         vc.copyableSummary = [NSString stringWithFormat:@"IP: %@\nISP: %@ (%@)\nGeo: %@ %@ %@\nNAT: %@\nRTT: %@ ms",
                               r[@"public_ip"] ?: @"--", r[@"isp"] ?: @"--", r[@"asn"] ?: @"",
                               r[@"country"] ?: @"", r[@"region"] ?: @"", r[@"city"] ?: @"",
                               r[@"nat_type"] ?: @"--", r[@"elapsed_ms"] ?: @"--"];
-
-        AGMetricTile *m1 = [[AGMetricTile alloc] init];
-        [m1 configureEyebrow:@"PUBLIC IP" value:(r[@"public_ip"] ?: @"--") subtitle:r[@"country"] accent:[AGTheme accentBlue]];
+        AGMetricTile *m1 = [[AGMetricTile alloc] init]; [m1 configureEyebrow:@"PUBLIC IP" value:(r[@"public_ip"] ?: @"--") subtitle:r[@"country"] accent:[AGTheme accentBlue]];
         AGMetricTile *m2 = [[AGMetricTile alloc] init];
         BOOL sym = [[(r[@"nat_type"] ?: @"") lowercaseString] containsString:@"symmetric"];
         [m2 configureEyebrow:@"STUN NAT" value:(r[@"nat_type"] ?: @"--") subtitle:[NSString stringWithFormat:@"%@ ms", r[@"elapsed_ms"] ?: @"--"] accent:(sym ? [AGTheme accentAmber] : [AGTheme accentEmerald])];
         UIStackView *kpi = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2]];
         kpi.axis = UILayoutConstraintAxisHorizontal; kpi.distribution = UIStackViewDistributionFillEqually; kpi.spacing = 10;
-        [vc.stack addArrangedSubview:kpi];
+        [vc.resultsStack addArrangedSubview:kpi];
 
         AGCardView *card = [[AGCardView alloc] init];
         UIStackView *list = [[UIStackView alloc] init];
@@ -337,7 +599,7 @@
         for (NSUInteger i = 0; i < rows.count; i++) {
             [list addArrangedSubview:[AGProRow rowWithTitle:rows[i][0] subtitle:nil symbol:nil symbolColor:nil value:rows[i][1] showChevron:NO showDivider:(i + 1 < rows.count)]];
         }
-        [vc.stack addArrangedSubview:card];
+        [vc.resultsStack addArrangedSubview:card];
     });
 }
 
@@ -345,12 +607,11 @@
     [AGTheme hapticLight];
     AGToolSheetController *vc = [self presentSheetWithTitle:AGL(@"全出口并发测速", @"Multi-Uplink Probe") loading:AGL(@"并发探测所有活跃接口…", @"Probing all active uplinks…")];
     AGRpcAsync(@"network.probe_all", @{ @"host": @"223.5.5.5", @"port": @443 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-        [vc clearContent];
+        [vc clearResults];
         if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
         NSArray *results = [r[@"results"] isKindOfClass:[NSArray class]] ? r[@"results"] : @[];
         double maxRtt = 50.0;
         for (NSDictionary *it in results) if ([it[@"reachable"] boolValue]) maxRtt = MAX(maxRtt, [it[@"rtt_ms"] doubleValue]);
-
         AGCardView *card = [[AGCardView alloc] init];
         UIStackView *v = [[UIStackView alloc] init];
         v.translatesAutoresizingMaskIntoConstraints = NO; v.axis = UILayoutConstraintAxisVertical; v.spacing = 14;
@@ -374,90 +635,22 @@
             [copy appendFormat:@"%@: %@\n", it[@"interface"] ?: @"", ok ? [NSString stringWithFormat:@"%.1f ms", rtt] : @"FAIL"];
         }
         vc.copyableSummary = copy;
-        [vc.stack addArrangedSubview:card];
+        [vc.resultsStack addArrangedSubview:card];
     });
-}
-
-- (void)promptPing {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ICMP Ping" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = @"223.5.5.5"; tf.placeholder = @"Host / IP"; }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"接口 (留空=默认，如 en0)", @"Interface (optional)"); }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"运行", @"Run") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *host = ac.textFields[0].text ?: @"223.5.5.5";
-        NSString *iface = ac.textFields[1].text ?: @"";
-        NSMutableDictionary *p = [@{ @"host": host, @"count": @4 } mutableCopy];
-        if (iface.length) p[@"interface"] = iface;
-        AGToolSheetController *vc = [self presentSheetWithTitle:[NSString stringWithFormat:@"Ping · %@", host] loading:@"Sending 4 ICMP packets…"];
-        AGRpcAsync(@"network.ping", p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [vc clearContent];
-            if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
-            vc.copyableSummary = [NSString stringWithFormat:@"Ping %@: avg=%@ms min=%@ms max=%@ms jitter=%@ms loss=%@%%", host, r[@"avg_ms"], r[@"min_ms"], r[@"max_ms"], r[@"jitter_ms"], r[@"loss_pct"]];
-
-            AGMetricTile *m1 = [[AGMetricTile alloc] init]; [m1 configureEyebrow:@"AVG RTT" value:[NSString stringWithFormat:@"%@ ms", r[@"avg_ms"] ?: @"--"] subtitle:[NSString stringWithFormat:@"Min %@", r[@"min_ms"] ?: @"--"] accent:[AGTheme accentBlue]];
-            AGMetricTile *m2 = [[AGMetricTile alloc] init]; [m2 configureEyebrow:@"JITTER" value:[NSString stringWithFormat:@"%@ ms", r[@"jitter_ms"] ?: @"--"] subtitle:[NSString stringWithFormat:@"Max %@", r[@"max_ms"] ?: @"--"] accent:[AGTheme accentCyan]];
-            AGMetricTile *m3 = [[AGMetricTile alloc] init];
-            double loss = [r[@"loss_pct"] doubleValue];
-            [m3 configureEyebrow:@"LOSS" value:[NSString stringWithFormat:@"%.0f%%", loss] subtitle:[NSString stringWithFormat:@"%@/%@", r[@"received"] ?: @0, r[@"sent"] ?: @0] accent:(loss > 0 ? [AGTheme accentRose] : [AGTheme accentEmerald])];
-            UIStackView *kpi = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2, m3]];
-            kpi.axis = UILayoutConstraintAxisHorizontal; kpi.distribution = UIStackViewDistributionFillEqually; kpi.spacing = 8;
-            [vc.stack addArrangedSubview:kpi];
-        });
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)promptTraceroute {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Traceroute" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = @"223.5.5.5"; }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"追踪", @"Trace") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *host = ac.textFields.firstObject.text ?: @"223.5.5.5";
-        AGToolSheetController *vc = [self presentSheetWithTitle:[NSString stringWithFormat:@"Traceroute · %@", host] loading:@"Tracing hops…"];
-        AGRpcAsync(@"network.traceroute", @{ @"host": host, @"max_hops": @15 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [vc clearContent];
-            if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
-            NSArray *hops = [r[@"hops"] isKindOfClass:[NSArray class]] ? r[@"hops"] : @[];
-            AGCardView *card = [[AGCardView alloc] init];
-            UIStackView *list = [[UIStackView alloc] init];
-            list.translatesAutoresizingMaskIntoConstraints = NO; list.axis = UILayoutConstraintAxisVertical;
-            [card addSubview:list];
-            [NSLayoutConstraint activateConstraints:@[
-                [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
-                [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-                [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-                [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
-            ]];
-            NSMutableString *copy = [NSMutableString string];
-            for (NSUInteger i = 0; i < hops.count; i++) {
-                NSDictionary *h = hops[i];
-                BOOL to = [h[@"timeout"] boolValue];
-                NSString *t = [NSString stringWithFormat:@"#%@  %@", h[@"hop"], to ? @"*" : (h[@"ip"] ?: @"--")];
-                NSString *v = to ? @"timeout" : [NSString stringWithFormat:@"%@ ms", h[@"rtt_ms"] ?: @"--"];
-                AGProRow *row = [AGProRow rowWithTitle:t subtitle:nil symbol:nil symbolColor:nil value:v showChevron:NO showDivider:(i + 1 < hops.count)];
-                row.titleLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightMedium];
-                [list addArrangedSubview:row];
-                [copy appendFormat:@"%@  %@\n", t, v];
-            }
-            vc.copyableSummary = copy;
-            [vc.stack addArrangedSubview:card];
-        });
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)runLanScan {
     [AGTheme hapticLight];
     AGToolSheetController *vc = [self presentSheetWithTitle:AGL(@"局域网主机扫描", @"LAN Host Scanner") loading:AGL(@"正在扫描 /24 存活主机…", @"Scanning /24 subnet…")];
     AGRpcAsync(@"lan.scan", @{ @"timeout_ms": @1500 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-        [vc clearContent];
+        [vc clearResults];
         if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
         NSArray *hosts = [r[@"hosts"] isKindOfClass:[NSArray class]] ? r[@"hosts"] : @[];
         AGMetricTile *m1 = [[AGMetricTile alloc] init]; [m1 configureEyebrow:@"SUBNET" value:(r[@"cidr"] ?: @"--") subtitle:r[@"interface"] accent:[AGTheme accentBlue]];
-        AGMetricTile *m2 = [[AGMetricTile alloc] init]; [m2 configureEyebrow:@"ALIVE" value:[NSString stringWithFormat:@"%lu", (unsigned long)hosts.count] subtitle:AGL(@"点击主机扫描端口", @"Tap host to port scan") accent:[AGTheme accentEmerald]];
+        AGMetricTile *m2 = [[AGMetricTile alloc] init]; [m2 configureEyebrow:@"ALIVE" value:[NSString stringWithFormat:@"%lu", (unsigned long)hosts.count] subtitle:AGL(@"点主机扫端口", @"Tap host for ports") accent:[AGTheme accentEmerald]];
         UIStackView *kpi = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2]];
         kpi.axis = UILayoutConstraintAxisHorizontal; kpi.distribution = UIStackViewDistributionFillEqually; kpi.spacing = 10;
-        [vc.stack addArrangedSubview:kpi];
+        [vc.resultsStack addArrangedSubview:kpi];
 
         AGCardView *card = [[AGCardView alloc] init];
         UIStackView *list = [[UIStackView alloc] init];
@@ -477,61 +670,32 @@
             AGProRow *row = [AGProRow rowWithTitle:ip subtitle:sub symbol:@"desktopcomputer" symbolColor:[AGTheme accentBlue] value:AGL(@"扫端口", @"Ports") showChevron:YES showDivider:(i + 1 < hosts.count)];
             row.titleLabel.font = [AGTheme fontMono:14.0 weight:UIFontWeightSemibold];
             row.accessibilityValue = ip;
-            [row addTarget:self action:@selector(scanPortsFromHostRow:) forControlEvents:UIControlEventTouchUpInside];
+            [row addTarget:self action:@selector(drillHostPortScan:) forControlEvents:UIControlEventTouchUpInside];
             [list addArrangedSubview:row];
             [copy appendFormat:@"%@ %@\n", ip, sub];
         }
         vc.copyableSummary = copy;
-        [vc.stack addArrangedSubview:card];
+        [vc.resultsStack addArrangedSubview:card];
     });
 }
 
-- (void)scanPortsFromHostRow:(AGProRow *)sender {
-    NSString *host = sender.accessibilityValue;
-    if (host.length == 0) return;
-    [AGTheme hapticLight];
+- (void)drillHostPortScan:(AGProRow *)sender {
+    NSString *ip = sender.accessibilityValue;
+    if (ip.length == 0) return;
     UIViewController *presenter = self.presentedViewController ?: self;
-    AGToolSheetController *vc = [[AGToolSheetController alloc] initWithTitle:[NSString stringWithFormat:@"Ports · %@", host]];
+    AGHostWorkbenchController *vc = [[AGHostWorkbenchController alloc] initWithTitle:[NSString stringWithFormat:@"Ports · %@", ip]];
+    vc.toolKind = @"ports";
+    vc.initialHost = ip;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    [presenter presentViewController:nav animated:YES completion:^{
-        [vc showLoading:AGL(@"正在并发扫描常用 24 个 TCP 端口…", @"Scanning 24 common TCP ports…")];
-        AGRpcAsync(@"lan.ports", @{ @"host": host, @"timeout_ms": @800 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [vc clearContent];
-            if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
-            NSArray *open = [r[@"open_ports"] isKindOfClass:[NSArray class]] ? r[@"open_ports"] : @[];
-            AGCardView *card = [[AGCardView alloc] init];
-            UIStackView *list = [[UIStackView alloc] init];
-            list.translatesAutoresizingMaskIntoConstraints = NO; list.axis = UILayoutConstraintAxisVertical;
-            [card addSubview:list];
-            [NSLayoutConstraint activateConstraints:@[
-                [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
-                [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-                [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-                [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
-            ]];
-            NSMutableString *copy = [NSMutableString string];
-            if (open.count == 0) {
-                [list addArrangedSubview:[AGProRow rowWithTitle:AGL(@"未发现开放端口", @"No open ports found") subtitle:nil symbol:nil symbolColor:nil value:nil showChevron:NO showDivider:NO]];
-            } else {
-                for (NSUInteger i = 0; i < open.count; i++) {
-                    NSDictionary *op = open[i];
-                    NSString *t = [NSString stringWithFormat:@"%@/tcp", op[@"port"]];
-                    [list addArrangedSubview:[AGProRow rowWithTitle:t subtitle:(op[@"service"] ?: @"") symbol:@"door.left.hand.open" symbolColor:[AGTheme accentEmerald] value:[NSString stringWithFormat:@"%@ ms", op[@"rtt_ms"] ?: @"--"] showChevron:NO showDivider:(i + 1 < open.count)]];
-                    [copy appendFormat:@"%@ %@\n", t, op[@"service"] ?: @""];
-                }
-            }
-            vc.copyableSummary = copy;
-            [vc.stack addArrangedSubview:card];
-        });
-    }];
+    [presenter presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)runBonjourBrowse {
     [AGTheme hapticLight];
     AGToolSheetController *vc = [self presentSheetWithTitle:@"Bonjour / mDNS" loading:AGL(@"正在发现局域网服务…", @"Browsing LAN services…")];
     AGRpcAsync(@"mdns.browse", @{ @"timeout_ms": @1500 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-        [vc clearContent];
+        [vc clearResults];
         if (err) { [AGTheme showToast:err inView:vc.view isError:YES]; return; }
         NSArray *svcs = [r[@"services"] isKindOfClass:[NSArray class]] ? r[@"services"] : @[];
         AGCardView *card = [[AGCardView alloc] init];
@@ -552,7 +716,7 @@
                 [list addArrangedSubview:[AGProRow rowWithTitle:(s[@"name"] ?: @"--") subtitle:[NSString stringWithFormat:@"%@ · %@:%@", s[@"type"] ?: @"", s[@"ipv4"] ?: @"", s[@"port"] ?: @""] symbol:@"dot.radiowaves.right" symbolColor:[AGTheme accentEmerald] value:s[@"interface"] showChevron:NO showDivider:(i + 1 < svcs.count)]];
             }
         }
-        [vc.stack addArrangedSubview:card];
+        [vc.resultsStack addArrangedSubview:card];
     });
 }
 
@@ -577,7 +741,7 @@
         row.titleLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightSemibold];
         [list addArrangedSubview:row];
     }
-    [vc.stack addArrangedSubview:card];
+    [vc.resultsStack addArrangedSubview:card];
 }
 
 - (void)showArpSheet {
@@ -598,7 +762,7 @@
         row.titleLabel.font = [AGTheme fontMono:13.5 weight:UIFontWeightSemibold];
         [list addArrangedSubview:row];
     }
-    [vc.stack addArrangedSubview:card];
+    [vc.resultsStack addArrangedSubview:card];
 }
 
 - (void)showStaticDhcpSheet {
@@ -621,29 +785,14 @@
             [list addArrangedSubview:[AGProRow rowWithTitle:(l[@"ip"] ?: @"--") subtitle:(l[@"mac"] ?: @"") symbol:@"pin.fill" symbolColor:[AGTheme accentEmerald] value:l[@"name"] showChevron:NO showDivider:(i + 1 < self.staticDhcp.count)]];
         }
     }
-    [vc.stack addArrangedSubview:card];
+    [vc.resultsStack addArrangedSubview:card];
 }
 
-- (void)promptQuickNetOps {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:AGL(@"路由与 DNS 工具", @"Route & DNS") message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"route get" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"route get" message:nil preferredStyle:UIAlertControllerStyleAlert];
-        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = @"1.1.1.1"; }];
-        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-        [ac addAction:[UIAlertAction actionWithTitle:AGL(@"查询", @"Lookup") style:UIAlertActionStyleDefault handler:^(UIAlertAction *b) {
-            AGRpcAsync(@"network.route_get", @{ @"dst": ac.textFields.firstObject.text ?: @"1.1.1.1" }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-                [AGTheme showToast:(err ?: [NSString stringWithFormat:@"%@ via %@", r[@"interface"] ?: @"--", r[@"gateway"] ?: @"link"]) inView:self.view isError:(err != nil)];
-            });
-        }]];
-        [self presentViewController:ac animated:YES completion:nil];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"刷新系统 DNS 缓存", @"Flush mDNSResponder Cache") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        AGRpcAsync(@"network.dns_flush", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [AGTheme showToast:(err ?: AGL(@"DNS 缓存已刷新", @"DNS cache flushed")) inView:self.view isError:(err != nil)];
-        });
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
+- (void)flushDnsNow {
+    [AGTheme hapticMedium];
+    AGRpcAsync(@"network.dns_flush", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+        [AGTheme showToast:(err ?: AGL(@"已刷新 mDNSResponder 缓存", @"DNS cache flushed")) inView:self.view isError:(err != nil)];
+    });
 }
 
 - (void)promptAddOrWol {

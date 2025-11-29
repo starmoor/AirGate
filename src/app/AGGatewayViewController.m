@@ -9,6 +9,7 @@
 #import "AGRpcClient.h"
 #import "AGServicesController.h"
 #import "AGTopologyModalController.h"
+#import "AGUplinkPickerController.h"
 #import "AGVisualWidgets.h"
 
 @interface AGGatewayViewController ()
@@ -16,15 +17,16 @@
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, strong) UIStackView *contentStack;
 
-// Offline
+// Offline Banner
 @property (nonatomic, strong) AGCardView *offlineCard;
 @property (nonatomic, strong) UILabel *offlineDetailLabel;
 
-// Hero Control Center Card
+// Hero Card
 @property (nonatomic, strong) AGCardView *heroCard;
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *scenarioTitleLabel;
 @property (nonatomic, strong) UILabel *scenarioMetaLabel;
+@property (nonatomic, strong) UIButton *fullTopoBtn;
 @property (nonatomic, strong) AGCapsuleToggle *engineToggle;
 @property (nonatomic, strong) AGCapsuleToggle *hotspotToggle;
 @property (nonatomic, strong) AGFlowPipelineView *pipelineView;
@@ -33,17 +35,20 @@
 @property (nonatomic, strong) UILabel *speedUpLabel;
 @property (nonatomic, strong) UIButton *telemetryBtn;
 
-// Anomaly
+// Anomaly Banner
 @property (nonatomic, strong) AGCardView *anomalyCard;
 @property (nonatomic, strong) UILabel *anomalyLabel;
 
-// Uplink Rail & Egress
-@property (nonatomic, strong) UIScrollView *uplinkScroll;
-@property (nonatomic, strong) UIStackView *uplinkStack;
-@property (nonatomic, strong) AGCardView *egressCard;
-@property (nonatomic, strong) UILabel *egressTitleLabel;
-@property (nonatomic, strong) UILabel *egressSubLabel;
-@property (nonatomic, strong) AGPillLabel *egressNatPill;
+// Redesigned Uplink Routing Card
+@property (nonatomic, strong) AGCardView *uplinkCard;
+@property (nonatomic, strong) UIControl *uplinkMainRow;
+@property (nonatomic, strong) UIView *uplinkIconHolder;
+@property (nonatomic, strong) UILabel *uplinkTitleLabel;
+@property (nonatomic, strong) UILabel *uplinkSubLabel;
+@property (nonatomic, strong) AGPillLabel *uplinkModePill;
+@property (nonatomic, strong) UISegmentedControl *quickModeSegment;
+@property (nonatomic, strong) UILabel *egressLineLabel;
+@property (nonatomic, strong) UIButton *egressProbeBtn;
 
 // Bento 2x2
 @property (nonatomic, strong) UILabel *tileHotspotSub;
@@ -57,6 +62,7 @@
 
 @property (nonatomic, assign) BOOL togglingHotspot;
 @property (nonatomic, assign) BOOL probingEgress;
+@property (nonatomic, assign) BOOL updatingSegmentProgrammatically;
 @end
 
 @implementation AGGatewayViewController
@@ -86,9 +92,7 @@
     [self renderState];
 }
 
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -128,7 +132,7 @@
     [self buildOfflineBanner];
     [self buildHeroCard];
     [self buildAnomalyBanner];
-    [self buildUplinkSection];
+    [self buildUplinkCard];
     [self buildBentoGrid];
     [self buildClientsPreview];
 }
@@ -151,9 +155,7 @@
     self.offlineDetailLabel.textColor = [AGTheme textSecondary];
     self.offlineDetailLabel.numberOfLines = 2;
 
-    [self.offlineCard addSubview:badge];
-    [self.offlineCard addSubview:t];
-    [self.offlineCard addSubview:self.offlineDetailLabel];
+    [self.offlineCard addSubview:badge]; [self.offlineCard addSubview:t]; [self.offlineCard addSubview:self.offlineDetailLabel];
     [NSLayoutConstraint activateConstraints:@[
         [badge.leadingAnchor constraintEqualToAnchor:self.offlineCard.leadingAnchor constant:14],
         [badge.centerYAnchor constraintEqualToAnchor:self.offlineCard.centerYAnchor],
@@ -185,6 +187,18 @@
     self.scenarioMetaLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightMedium];
     self.scenarioMetaLabel.textColor = [AGTheme textSecondary];
 
+    UIButtonConfiguration *ftCfg = [UIButtonConfiguration plainButtonConfiguration];
+    ftCfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+    ftCfg.attributedTitle = [[NSAttributedString alloc] initWithString:AGL(@"全屏拓扑 ↗", @"Topology ↗") attributes:@{
+        NSFontAttributeName: [AGTheme fontRounded:12.0 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [AGTheme accentBlue],
+    }];
+    ftCfg.background.backgroundColor = [[AGTheme accentBlue] colorWithAlphaComponent:0.12];
+    ftCfg.background.cornerRadius = 10.0;
+    self.fullTopoBtn = [UIButton buttonWithConfiguration:ftCfg primaryAction:nil];
+    self.fullTopoBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.fullTopoBtn addTarget:self action:@selector(openTopologyModal) forControlEvents:UIControlEventTouchUpInside];
+
     // Control-Center Dual Capsules
     self.engineToggle = [[AGCapsuleToggle alloc] init];
     [self.engineToggle addTarget:self action:@selector(toggleEngineTapped) forControlEvents:UIControlEventTouchUpInside];
@@ -198,28 +212,31 @@
     capsuleRow.distribution = UIStackViewDistributionFillEqually;
     capsuleRow.spacing = 10;
 
-    // Pipeline
+    // Compact Live Route Ribbon
     self.pipelineView = [[AGFlowPipelineView alloc] init];
     __weak typeof(self) weakSelf = self;
-    self.pipelineView.onTapPipeline = ^{ [weakSelf openTopologyModal]; };
+    self.pipelineView.onTapPipeline = ^{ [weakSelf openTopologyModalWithNode:@"gateway"]; };
     self.pipelineView.onTapNode = ^(NSString *nodeKey) {
-        if ([nodeKey isEqualToString:@"clients"]) weakSelf.tabBarController.selectedIndex = 1;
-        else [weakSelf openTopologyModal];
+        if ([nodeKey isEqualToString:@"uplink"]) {
+            [weakSelf openUplinkPicker];
+        } else if ([nodeKey isEqualToString:@"clients"]) {
+            [weakSelf openTopologyModalWithNode:@"client_0"];
+        } else {
+            [weakSelf openTopologyModalWithNode:@"gateway"];
+        }
     };
 
     UIView *div = [AGTheme makeDivider];
-
-    // Live Sparkline + Throughput
     self.sparklineView = [[AGSparklineView alloc] init];
 
     self.speedDownLabel = [[UILabel alloc] init];
     self.speedDownLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.speedDownLabel.font = [AGTheme fontTabular:13.5 weight:UIFontWeightBold];
+    self.speedDownLabel.font = [AGTheme fontTabular:13.0 weight:UIFontWeightBold];
     self.speedDownLabel.textColor = [AGTheme accentEmerald];
 
     self.speedUpLabel = [[UILabel alloc] init];
     self.speedUpLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.speedUpLabel.font = [AGTheme fontTabular:13.5 weight:UIFontWeightSemibold];
+    self.speedUpLabel.font = [AGTheme fontTabular:13.0 weight:UIFontWeightSemibold];
     self.speedUpLabel.textColor = [AGTheme accentBlue];
 
     UIButtonConfiguration *tcfg = [UIButtonConfiguration plainButtonConfiguration];
@@ -231,6 +248,7 @@
     [self.heroCard addSubview:self.statusDot];
     [self.heroCard addSubview:self.scenarioTitleLabel];
     [self.heroCard addSubview:self.scenarioMetaLabel];
+    [self.heroCard addSubview:self.fullTopoBtn];
     [self.heroCard addSubview:capsuleRow];
     [self.heroCard addSubview:self.pipelineView];
     [self.heroCard addSubview:div];
@@ -247,11 +265,14 @@
 
         [self.scenarioTitleLabel.topAnchor constraintEqualToAnchor:self.heroCard.topAnchor constant:16],
         [self.scenarioTitleLabel.leadingAnchor constraintEqualToAnchor:self.statusDot.trailingAnchor constant:8],
-        [self.scenarioTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.heroCard.trailingAnchor constant:-16],
+        [self.scenarioTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.fullTopoBtn.leadingAnchor constant:-8],
 
         [self.scenarioMetaLabel.topAnchor constraintEqualToAnchor:self.scenarioTitleLabel.bottomAnchor constant:2],
         [self.scenarioMetaLabel.leadingAnchor constraintEqualToAnchor:self.scenarioTitleLabel.leadingAnchor],
-        [self.scenarioMetaLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.heroCard.trailingAnchor constant:-16],
+        [self.scenarioMetaLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.fullTopoBtn.leadingAnchor constant:-8],
+
+        [self.fullTopoBtn.centerYAnchor constraintEqualToAnchor:self.scenarioTitleLabel.bottomAnchor constant:-2],
+        [self.fullTopoBtn.trailingAnchor constraintEqualToAnchor:self.heroCard.trailingAnchor constant:-14],
 
         [capsuleRow.topAnchor constraintEqualToAnchor:self.scenarioMetaLabel.bottomAnchor constant:14],
         [capsuleRow.leadingAnchor constraintEqualToAnchor:self.heroCard.leadingAnchor constant:14],
@@ -275,12 +296,11 @@
         [self.speedDownLabel.bottomAnchor constraintEqualToAnchor:self.heroCard.bottomAnchor constant:-12],
 
         [self.speedUpLabel.centerYAnchor constraintEqualToAnchor:self.speedDownLabel.centerYAnchor],
-        [self.speedUpLabel.leadingAnchor constraintEqualToAnchor:self.speedDownLabel.trailingAnchor constant:14],
+        [self.speedUpLabel.leadingAnchor constraintEqualToAnchor:self.speedDownLabel.trailingAnchor constant:12],
 
         [self.telemetryBtn.centerYAnchor constraintEqualToAnchor:self.speedDownLabel.centerYAnchor],
         [self.telemetryBtn.trailingAnchor constraintEqualToAnchor:self.heroCard.trailingAnchor constant:-12],
     ]];
-
     [self.contentStack addArrangedSubview:self.heroCard];
 }
 
@@ -302,8 +322,7 @@
     self.anomalyLabel.numberOfLines = 0;
     self.anomalyLabel.userInteractionEnabled = NO;
 
-    [self.anomalyCard addSubview:iv];
-    [self.anomalyCard addSubview:self.anomalyLabel];
+    [self.anomalyCard addSubview:iv]; [self.anomalyCard addSubview:self.anomalyLabel];
     [NSLayoutConstraint activateConstraints:@[
         [iv.leadingAnchor constraintEqualToAnchor:self.anomalyCard.leadingAnchor constant:14],
         [iv.centerYAnchor constraintEqualToAnchor:self.anomalyCard.centerYAnchor],
@@ -315,69 +334,122 @@
     [self.contentStack addArrangedSubview:self.anomalyCard];
 }
 
-- (void)buildUplinkSection {
+- (void)buildUplinkCard {
     UIView *hdr = [AGTheme makeSectionHeaderRow:AGL(@"出口路由", @"UPLINK ROUTING")
-                                    actionTitle:AGL(@"探测公网 IP", @"Probe Egress")
+                                    actionTitle:AGL(@"精确选卡与测速 ›", @"All Interfaces ›")
                                          target:self
-                                         action:@selector(probeEgressTapped)];
+                                         action:@selector(openUplinkPicker)];
     [self.contentStack addArrangedSubview:hdr];
 
-    self.uplinkScroll = [[UIScrollView alloc] init];
-    self.uplinkScroll.translatesAutoresizingMaskIntoConstraints = NO;
-    self.uplinkScroll.showsHorizontalScrollIndicator = NO;
-    [self.uplinkScroll.heightAnchor constraintEqualToConstant:40].active = YES;
+    self.uplinkCard = [[AGCardView alloc] init];
 
-    self.uplinkStack = [[UIStackView alloc] init];
-    self.uplinkStack.translatesAutoresizingMaskIntoConstraints = NO;
-    self.uplinkStack.axis = UILayoutConstraintAxisHorizontal;
-    self.uplinkStack.spacing = 8;
-    [self.uplinkScroll addSubview:self.uplinkStack];
+    // Top Interactive Row (Tapping opens full AGUplinkPickerController)
+    self.uplinkMainRow = [[UIControl alloc] init];
+    self.uplinkMainRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.uplinkMainRow addTarget:self action:@selector(openUplinkPicker) forControlEvents:UIControlEventTouchUpInside];
+
+    self.uplinkIconHolder = [[UIView alloc] init];
+    self.uplinkIconHolder.translatesAutoresizingMaskIntoConstraints = NO;
+    self.uplinkIconHolder.userInteractionEnabled = NO;
+
+    self.uplinkTitleLabel = [[UILabel alloc] init];
+    self.uplinkTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.uplinkTitleLabel.font = [AGTheme fontRounded:15.5 weight:UIFontWeightBold];
+    self.uplinkTitleLabel.textColor = [AGTheme textPrimary];
+    self.uplinkTitleLabel.userInteractionEnabled = NO;
+
+    self.uplinkSubLabel = [[UILabel alloc] init];
+    self.uplinkSubLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.uplinkSubLabel.font = [AGTheme fontMono:12.0 weight:UIFontWeightMedium];
+    self.uplinkSubLabel.textColor = [AGTheme textSecondary];
+    self.uplinkSubLabel.userInteractionEnabled = NO;
+
+    self.uplinkModePill = [AGPillLabel pillWithText:@"AUTO" color:[AGTheme accentBlue]];
+    self.uplinkModePill.userInteractionEnabled = NO;
+
+    UIImageView *chev = [[UIImageView alloc] initWithImage:AGProSymbol(@"chevron.right", 12, UIImageSymbolWeightSemibold, [AGTheme textTertiary])];
+    chev.translatesAutoresizingMaskIntoConstraints = NO;
+    chev.userInteractionEnabled = NO;
+
+    [self.uplinkMainRow addSubview:self.uplinkIconHolder];
+    [self.uplinkMainRow addSubview:self.uplinkTitleLabel];
+    [self.uplinkMainRow addSubview:self.uplinkSubLabel];
+    [self.uplinkMainRow addSubview:self.uplinkModePill];
+    [self.uplinkMainRow addSubview:chev];
+
+    // Non-scrolling 4-way Native Apple Segmented Control
+    self.quickModeSegment = [[UISegmentedControl alloc] initWithItems:@[
+        AGL(@"自动", @"Auto"),
+        @"Wi-Fi",
+        @"VPN",
+        AGL(@"蜂窝", @"Cell"),
+    ]];
+    self.quickModeSegment.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.quickModeSegment addTarget:self action:@selector(quickModeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UIView *div = [AGTheme makeDivider];
+
+    // Egress Footer Strip
+    self.egressLineLabel = [[UILabel alloc] init];
+    self.egressLineLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.egressLineLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightMedium];
+    self.egressLineLabel.textColor = [AGTheme textSecondary];
+    self.egressLineLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    UIButtonConfiguration *epCfg = [UIButtonConfiguration plainButtonConfiguration];
+    epCfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
+    self.egressProbeBtn = [UIButton buttonWithConfiguration:epCfg primaryAction:nil];
+    self.egressProbeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.egressProbeBtn addTarget:self action:@selector(probeEgressTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    [self.uplinkCard addSubview:self.uplinkMainRow];
+    [self.uplinkCard addSubview:self.quickModeSegment];
+    [self.uplinkCard addSubview:div];
+    [self.uplinkCard addSubview:self.egressLineLabel];
+    [self.uplinkCard addSubview:self.egressProbeBtn];
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.uplinkStack.topAnchor constraintEqualToAnchor:self.uplinkScroll.contentLayoutGuide.topAnchor],
-        [self.uplinkStack.bottomAnchor constraintEqualToAnchor:self.uplinkScroll.contentLayoutGuide.bottomAnchor],
-        [self.uplinkStack.leadingAnchor constraintEqualToAnchor:self.uplinkScroll.contentLayoutGuide.leadingAnchor],
-        [self.uplinkStack.trailingAnchor constraintEqualToAnchor:self.uplinkScroll.contentLayoutGuide.trailingAnchor],
-        [self.uplinkStack.heightAnchor constraintEqualToAnchor:self.uplinkScroll.frameLayoutGuide.heightAnchor],
+        [self.uplinkMainRow.topAnchor constraintEqualToAnchor:self.uplinkCard.topAnchor],
+        [self.uplinkMainRow.leadingAnchor constraintEqualToAnchor:self.uplinkCard.leadingAnchor],
+        [self.uplinkMainRow.trailingAnchor constraintEqualToAnchor:self.uplinkCard.trailingAnchor],
+
+        [self.uplinkIconHolder.leadingAnchor constraintEqualToAnchor:self.uplinkMainRow.leadingAnchor constant:14],
+        [self.uplinkIconHolder.centerYAnchor constraintEqualToAnchor:self.uplinkMainRow.centerYAnchor],
+        [self.uplinkIconHolder.widthAnchor constraintEqualToConstant:38],
+        [self.uplinkIconHolder.heightAnchor constraintEqualToConstant:38],
+
+        [self.uplinkTitleLabel.topAnchor constraintEqualToAnchor:self.uplinkMainRow.topAnchor constant:14],
+        [self.uplinkTitleLabel.leadingAnchor constraintEqualToAnchor:self.uplinkIconHolder.trailingAnchor constant:12],
+        [self.uplinkTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.uplinkModePill.leadingAnchor constant:-8],
+
+        [self.uplinkSubLabel.topAnchor constraintEqualToAnchor:self.uplinkTitleLabel.bottomAnchor constant:2],
+        [self.uplinkSubLabel.leadingAnchor constraintEqualToAnchor:self.uplinkTitleLabel.leadingAnchor],
+        [self.uplinkSubLabel.trailingAnchor constraintLessThanOrEqualToAnchor:chev.leadingAnchor constant:-8],
+        [self.uplinkSubLabel.bottomAnchor constraintEqualToAnchor:self.uplinkMainRow.bottomAnchor constant:-12],
+
+        [chev.trailingAnchor constraintEqualToAnchor:self.uplinkMainRow.trailingAnchor constant:-14],
+        [chev.centerYAnchor constraintEqualToAnchor:self.uplinkMainRow.centerYAnchor],
+        [self.uplinkModePill.trailingAnchor constraintEqualToAnchor:chev.leadingAnchor constant:-8],
+        [self.uplinkModePill.centerYAnchor constraintEqualToAnchor:self.uplinkTitleLabel.centerYAnchor],
+
+        [self.quickModeSegment.topAnchor constraintEqualToAnchor:self.uplinkMainRow.bottomAnchor constant:2],
+        [self.quickModeSegment.leadingAnchor constraintEqualToAnchor:self.uplinkCard.leadingAnchor constant:14],
+        [self.quickModeSegment.trailingAnchor constraintEqualToAnchor:self.uplinkCard.trailingAnchor constant:-14],
+
+        [div.topAnchor constraintEqualToAnchor:self.quickModeSegment.bottomAnchor constant:12],
+        [div.leadingAnchor constraintEqualToAnchor:self.uplinkCard.leadingAnchor constant:14],
+        [div.trailingAnchor constraintEqualToAnchor:self.uplinkCard.trailingAnchor constant:-14],
+
+        [self.egressLineLabel.topAnchor constraintEqualToAnchor:div.bottomAnchor constant:10],
+        [self.egressLineLabel.leadingAnchor constraintEqualToAnchor:self.uplinkCard.leadingAnchor constant:14],
+        [self.egressLineLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.egressProbeBtn.leadingAnchor constant:-8],
+        [self.egressLineLabel.bottomAnchor constraintEqualToAnchor:self.uplinkCard.bottomAnchor constant:-11],
+
+        [self.egressProbeBtn.centerYAnchor constraintEqualToAnchor:self.egressLineLabel.centerYAnchor],
+        [self.egressProbeBtn.trailingAnchor constraintEqualToAnchor:self.uplinkCard.trailingAnchor constant:-10],
     ]];
-    [self.contentStack addArrangedSubview:self.uplinkScroll];
 
-    // Egress compact pro card (shown when cached)
-    self.egressCard = [[AGCardView alloc] init];
-    self.egressCard.interactive = YES;
-    self.egressCard.hidden = YES;
-    [self.egressCard addTarget:self action:@selector(probeEgressTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    self.egressTitleLabel = [[UILabel alloc] init];
-    self.egressTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.egressTitleLabel.font = [AGTheme fontMono:13.5 weight:UIFontWeightSemibold];
-    self.egressTitleLabel.textColor = [AGTheme textPrimary];
-    self.egressTitleLabel.userInteractionEnabled = NO;
-
-    self.egressSubLabel = [[UILabel alloc] init];
-    self.egressSubLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.egressSubLabel.font = [AGTheme fontBody:12.0 weight:UIFontWeightRegular];
-    self.egressSubLabel.textColor = [AGTheme textSecondary];
-    self.egressSubLabel.userInteractionEnabled = NO;
-
-    self.egressNatPill = [AGPillLabel pillWithText:@"" color:[AGTheme accentEmerald]];
-    self.egressNatPill.userInteractionEnabled = NO;
-
-    [self.egressCard addSubview:self.egressTitleLabel];
-    [self.egressCard addSubview:self.egressSubLabel];
-    [self.egressCard addSubview:self.egressNatPill];
-    [NSLayoutConstraint activateConstraints:@[
-        [self.egressTitleLabel.topAnchor constraintEqualToAnchor:self.egressCard.topAnchor constant:12],
-        [self.egressTitleLabel.leadingAnchor constraintEqualToAnchor:self.egressCard.leadingAnchor constant:16],
-        [self.egressTitleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.egressNatPill.leadingAnchor constant:-8],
-        [self.egressSubLabel.topAnchor constraintEqualToAnchor:self.egressTitleLabel.bottomAnchor constant:2],
-        [self.egressSubLabel.leadingAnchor constraintEqualToAnchor:self.egressTitleLabel.leadingAnchor],
-        [self.egressSubLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.egressCard.trailingAnchor constant:-16],
-        [self.egressSubLabel.bottomAnchor constraintEqualToAnchor:self.egressCard.bottomAnchor constant:-12],
-        [self.egressNatPill.trailingAnchor constraintEqualToAnchor:self.egressCard.trailingAnchor constant:-14],
-        [self.egressNatPill.centerYAnchor constraintEqualToAnchor:self.egressTitleLabel.centerYAnchor],
-    ]];
-    [self.contentStack addArrangedSubview:self.egressCard];
+    [self.contentStack addArrangedSubview:self.uplinkCard];
 }
 
 - (AGCardView *)makeBentoCard:(NSString *)title symbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action subOut:(UILabel **)subOut {
@@ -386,23 +458,14 @@
     [card addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
 
     UIView *badge = [AGTheme makeIconBadge:symbol color:color size:34];
-
     UILabel *t = [[UILabel alloc] init];
     t.translatesAutoresizingMaskIntoConstraints = NO;
-    t.text = title;
-    t.font = [AGTheme fontRounded:14.5 weight:UIFontWeightBold];
-    t.textColor = [AGTheme textPrimary];
-    t.userInteractionEnabled = NO;
-
+    t.text = title; t.font = [AGTheme fontRounded:14.5 weight:UIFontWeightBold]; t.textColor = [AGTheme textPrimary]; t.userInteractionEnabled = NO;
     UILabel *s = [[UILabel alloc] init];
     s.translatesAutoresizingMaskIntoConstraints = NO;
-    s.font = [AGTheme fontBody:12.0 weight:UIFontWeightRegular];
-    s.textColor = [AGTheme textSecondary];
-    s.userInteractionEnabled = NO;
+    s.font = [AGTheme fontBody:12.0 weight:UIFontWeightRegular]; s.textColor = [AGTheme textSecondary]; s.userInteractionEnabled = NO;
 
-    [card addSubview:badge];
-    [card addSubview:t];
-    [card addSubview:s];
+    [card addSubview:badge]; [card addSubview:t]; [card addSubview:s];
     [NSLayoutConstraint activateConstraints:@[
         [badge.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
         [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
@@ -483,16 +546,9 @@
 
     self.statusDot.backgroundColor = !reachable ? [AGTheme accentRose]
                                    : (enabled ? (hsActive ? [AGTheme accentEmerald] : [AGTheme accentBlue]) : [AGTheme textTertiary]);
-
     NSString *scenTitle = zh ? topo[@"scenario_zh"] : topo[@"scenario_en"];
-    if (scenTitle.length == 0) {
-        scenTitle = !reachable ? AGL(@"守护进程离线", @"Daemon Offline")
-                  : (enabled ? AGL(@"网关运行中", @"Gateway Active") : AGL(@"网关已停用", @"Gateway Standby"));
-    }
-    self.scenarioTitleLabel.text = scenTitle;
-    self.scenarioMetaLabel.text = effectiveUp.length
-        ? [NSString stringWithFormat:@"%@ · %@", AGUplinkModeTitle(uplinkMode), effectiveUp]
-        : AGUplinkModeTitle(uplinkMode);
+    self.scenarioTitleLabel.text = scenTitle.length ? scenTitle : (enabled ? AGL(@"网关运行中", @"Gateway Active") : AGL(@"网关已停用", @"Standby"));
+    self.scenarioMetaLabel.text = effectiveUp.length ? [NSString stringWithFormat:@"%@ · %@", AGUplinkModeTitle(uplinkMode), effectiveUp] : AGUplinkModeTitle(uplinkMode);
 
     // Control Center Capsules
     [self.engineToggle configureTitle:AGL(@"AirGate 引擎", @"AirGate Core")
@@ -502,8 +558,7 @@
                           activeColor:[AGTheme accentEmerald]];
     self.engineToggle.enabled = reachable;
 
-    NSString *hsSub = self.togglingHotspot ? AGL(@"切换中…", @"Switching…")
-                    : (hsActive ? @"bridge100" : AGL(@"点击开启", @"Tap to Start"));
+    NSString *hsSub = self.togglingHotspot ? AGL(@"切换中…", @"Switching…") : (hsActive ? @"bridge100" : AGL(@"点击开启", @"Tap to Start"));
     [self.hotspotToggle configureTitle:AGL(@"个人热点", @"Hotspot")
                               subtitle:hsSub
                                 symbol:@"personalhotspot"
@@ -511,7 +566,7 @@
                            activeColor:[AGTheme accentBlue]];
     self.hotspotToggle.enabled = reachable && !self.togglingHotspot;
 
-    // Pipeline
+    // Compact Route Strip
     [self.pipelineView applyTopology:topo];
 
     // Telemetry + Sparkline
@@ -538,7 +593,7 @@
     }];
     self.telemetryBtn.configuration = tcfg;
 
-    // Anomaly
+    // Anomalies
     NSArray *anomalies = [topo[@"anomalies"] isKindOfClass:[NSArray class]] ? topo[@"anomalies"] : @[];
     if (anomalies.count > 0) {
         self.anomalyCard.hidden = NO;
@@ -550,24 +605,8 @@
         self.anomalyCard.hidden = YES;
     }
 
-    // Uplink Pills
-    [self rebuildUplinkPills:uplinkMode];
-
-    // Egress Card
-    NSDictionary *egress = topo[@"uplink"][@"egress"];
-    if ([egress isKindOfClass:[NSDictionary class]] && [egress[@"public_ip"] length] > 0) {
-        self.egressCard.hidden = NO;
-        self.egressTitleLabel.text = [NSString stringWithFormat:@"%@ %@", egress[@"country_badge"] ?: @"🌐", egress[@"public_ip"]];
-        self.egressSubLabel.text = [NSString stringWithFormat:@"%@ · %@", egress[@"isp"] ?: @"--", egress[@"asn"] ?: @""];
-        NSString *nat = egress[@"nat_type"] ?: @"";
-        self.egressNatPill.hidden = (nat.length == 0);
-        if (nat.length) {
-            BOOL sym = [[nat lowercaseString] containsString:@"symmetric"];
-            [self.egressNatPill applyText:nat color:(sym ? [AGTheme accentAmber] : [AGTheme accentEmerald])];
-        }
-    } else {
-        self.egressCard.hidden = YES;
-    }
+    // Redesigned Uplink Card
+    [self renderUplinkCardWithTopology:topo mode:uplinkMode effectiveIf:effectiveUp];
 
     // Bento subtitles
     self.tileHotspotSub.text = AGL(@"频段 · 密码 · 省电", @"Band · Password · Power");
@@ -582,40 +621,61 @@
     [self renderClients:store.clients];
 }
 
-- (void)rebuildUplinkPills:(NSString *)currentMode {
-    for (UIView *v in self.uplinkStack.arrangedSubviews) {
-        [self.uplinkStack removeArrangedSubview:v];
-        [v removeFromSuperview];
+- (void)renderUplinkCardWithTopology:(NSDictionary *)topo mode:(NSString *)mode effectiveIf:(NSString *)effectiveIf {
+    NSDictionary *uplink = topo[@"uplink"] ?: @{};
+    NSString *uKind = uplink[@"kind"] ?: @"other";
+    NSString *uIP   = uplink[@"ipv4"] ?: @"";
+    BOOL zh = AGAppIsZh();
+
+    NSString *sym = @"network";
+    UIColor *col = [AGTheme accentBlue];
+    if ([uKind isEqualToString:@"wifi"]) { sym = @"wifi"; col = [AGTheme accentBlue]; }
+    else if ([uKind isEqualToString:@"vpn"]) { sym = @"lock.shield.fill"; col = [AGTheme accentViolet]; }
+    else if ([uKind isEqualToString:@"usb"]) { sym = @"cable.connector"; col = [AGTheme accentCyan]; }
+    else if ([uKind isEqualToString:@"cellular"]) { sym = @"antenna.radiowaves.left.and.right"; col = [AGTheme accentEmerald]; }
+
+    for (UIView *s in self.uplinkIconHolder.subviews) [s removeFromSuperview];
+    UIView *badge = [AGTheme makeIconBadge:sym color:col size:38];
+    [self.uplinkIconHolder addSubview:badge];
+    [NSLayoutConstraint activateConstraints:@[
+        [badge.centerXAnchor constraintEqualToAnchor:self.uplinkIconHolder.centerXAnchor],
+        [badge.centerYAnchor constraintEqualToAnchor:self.uplinkIconHolder.centerYAnchor],
+    ]];
+
+    NSString *friendly = zh ? (uplink[@"label_zh"] ?: effectiveIf) : (uplink[@"label_en"] ?: effectiveIf);
+    self.uplinkTitleLabel.text = effectiveIf.length
+        ? [NSString stringWithFormat:@"%@ · %@", friendly.length ? friendly : effectiveIf, effectiveIf]
+        : AGL(@"系统默认出口", @"Native Uplink");
+    NSString *ipTag = AGIPv4DiagnosticTag(uIP, zh, NO);
+    self.uplinkSubLabel.text = [NSString stringWithFormat:@"%@%@", uIP.length ? uIP : @"--", ipTag.length ? [NSString stringWithFormat:@"  [%@]", ipTag] : @""];
+
+    [self.uplinkModePill applyText:AGUplinkModeTitle(mode) color:col];
+
+    // Sync 4-way quick segment without firing action
+    self.updatingSegmentProgrammatically = YES;
+    if ([mode isEqualToString:@"auto"])        self.quickModeSegment.selectedSegmentIndex = 0;
+    else if ([mode isEqualToString:@"wifi"])   self.quickModeSegment.selectedSegmentIndex = 1;
+    else if ([mode isEqualToString:@"vpn"])    self.quickModeSegment.selectedSegmentIndex = 2;
+    else if ([mode isEqualToString:@"native"]) self.quickModeSegment.selectedSegmentIndex = 3;
+    else                                       self.quickModeSegment.selectedSegmentIndex = UISegmentedControlNoSegment;
+    self.updatingSegmentProgrammatically = NO;
+
+    NSDictionary *egress = uplink[@"egress"];
+    if ([egress isKindOfClass:[NSDictionary class]] && [egress[@"public_ip"] length] > 0) {
+        NSString *nat = [egress[@"nat_type"] length] ? [NSString stringWithFormat:@" · %@", egress[@"nat_type"]] : @"";
+        self.egressLineLabel.text = [NSString stringWithFormat:@"%@ %@ · %@%@",
+                                     egress[@"country_badge"] ?: @"🌐", egress[@"public_ip"], egress[@"isp"] ?: @"", nat];
+    } else {
+        self.egressLineLabel.text = AGL(@"公网 IP / STUN NAT 未探测", @"WAN IP / STUN NAT not probed");
     }
-    NSArray<NSArray<NSString *> *> *modes = @[
-        @[@"auto",   AGL(@"自动", @"Auto"),       @"sparkles"],
-        @[@"wifi",   @"Wi-Fi",                    @"wifi"],
-        @[@"vpn",    @"VPN",                      @"lock.shield.fill"],
-        @[@"usb",    @"USB",                      @"cable.connector"],
-        @[@"native", AGL(@"蜂窝", @"Cellular"),   @"antenna.radiowaves.left.and.right"],
-    ];
-    NSUInteger idx = 0;
-    for (NSArray<NSString *> *m in modes) {
-        BOOL sel = [currentMode isEqualToString:m[0]];
-        UIButtonConfiguration *bcfg = [UIButtonConfiguration plainButtonConfiguration];
-        bcfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 14, 0, 14);
-        bcfg.imagePadding = 6;
-        bcfg.image = AGProSymbol(m[2], 12, UIImageSymbolWeightSemibold, sel ? [UIColor whiteColor] : [AGTheme textSecondary]);
-        bcfg.attributedTitle = [[NSAttributedString alloc] initWithString:m[1] attributes:@{
-            NSFontAttributeName: [AGTheme fontRounded:13.0 weight:UIFontWeightSemibold],
-            NSForegroundColorAttributeName: sel ? [UIColor whiteColor] : [AGTheme textPrimary],
-        }];
-        bcfg.background.backgroundColor = sel ? [AGTheme accentBlue] : [AGTheme cardColor];
-        bcfg.background.cornerRadius = 13.0;
-        if (!sel) {
-            bcfg.background.strokeWidth = 0.5;
-            bcfg.background.strokeColor = [AGTheme cardBorderColor];
-        }
-        UIButton *btn = [UIButton buttonWithConfiguration:bcfg primaryAction:nil];
-        btn.tag = (NSInteger)idx++;
-        [btn addTarget:self action:@selector(uplinkModePillTapped:) forControlEvents:UIControlEventTouchUpInside];
-        [self.uplinkStack addArrangedSubview:btn];
-    }
+
+    UIButtonConfiguration *epCfg = self.egressProbeBtn.configuration;
+    epCfg.attributedTitle = [[NSAttributedString alloc] initWithString:(self.probingEgress ? AGL(@"探测中…", @"Probing…") : AGL(@"探测出口", @"Probe"))
+                                                            attributes:@{
+        NSFontAttributeName: [AGTheme fontRounded:12.0 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: [AGTheme accentBlue],
+    }];
+    self.egressProbeBtn.configuration = epCfg;
 }
 
 - (void)renderClients:(NSArray<NSDictionary *> *)clients {
@@ -656,7 +716,8 @@
                                    showChevron:YES
                                    showDivider:(i + 1 < limit)];
         if (blocked) row.valueLabel.textColor = [AGTheme accentRose];
-        [row addTarget:self action:@selector(jumpToClientsTab) forControlEvents:UIControlEventTouchUpInside];
+        row.tag = (NSInteger)i;
+        [row addTarget:self action:@selector(quickClientTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self.clientsStack addArrangedSubview:row];
     }
 }
@@ -698,11 +759,12 @@
     });
 }
 
-- (void)uplinkModePillTapped:(UIButton *)sender {
-    NSArray<NSString *> *modes = @[@"auto", @"wifi", @"vpn", @"usb", @"native"];
-    if (sender.tag < 0 || sender.tag >= (NSInteger)modes.count) return;
+- (void)quickModeSegmentChanged:(UISegmentedControl *)seg {
+    if (self.updatingSegmentProgrammatically) return;
+    NSArray<NSString *> *modes = @[@"auto", @"wifi", @"vpn", @"native"];
+    if (seg.selectedSegmentIndex < 0 || seg.selectedSegmentIndex >= (NSInteger)modes.count) return;
     [AGTheme hapticLight];
-    AGRpcAsync(@"config.set", @{ @"uplink": @{ @"mode": modes[(NSUInteger)sender.tag] } }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
+    AGRpcAsync(@"config.set", @{ @"uplink": @{ @"mode": modes[(NSUInteger)seg.selectedSegmentIndex] } }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
         if (err) [AGTheme showToast:err inView:self.view isError:YES];
         else { [AGTheme hapticSuccess]; [[AGAppDataStore shared] refreshAllWithCompletion:nil]; }
     });
@@ -712,19 +774,69 @@
     if (self.probingEgress) return;
     self.probingEgress = YES;
     [AGTheme hapticLight];
-    [AGTheme showToast:AGL(@"正在探测公网出口与 NAT…", @"Probing WAN egress & NAT…") inView:self.view isError:NO];
+    [self renderState];
     NSString *iface = [AGAppDataStore shared].gatewayStatus[@"effective_uplink"] ?: @"";
     AGRpcAsync(@"network.egress", iface.length ? @{ @"interface": iface } : @{}, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
         self.probingEgress = NO;
-        if (err) [AGTheme showToast:err inView:self.view isError:YES];
+        if (err) { [AGTheme showToast:err inView:self.view isError:YES]; [self renderState]; }
         else { [AGTheme hapticSuccess]; [[AGAppDataStore shared] refreshAllWithCompletion:nil]; }
     });
 }
 
-- (void)openTopologyModal {
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:[[AGTopologyModalController alloc] init]];
+- (void)openUplinkPicker {
+    [AGTheme hapticLight];
+    AGUplinkPickerController *vc = [[AGUplinkPickerController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)openTopologyModal { [self openTopologyModalWithNode:@"gateway"]; }
+
+- (void)openTopologyModalWithNode:(NSString *)nodeId {
+    AGTopologyModalController *vc = [[AGTopologyModalController alloc] init];
+    vc.initialSelectedNodeId = nodeId;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)quickClientTapped:(AGProRow *)sender {
+    NSArray *clients = [AGAppDataStore shared].clients;
+    if (sender.tag < 0 || sender.tag >= (NSInteger)clients.count) return;
+    NSDictionary *c = clients[(NSUInteger)sender.tag];
+    NSString *ip = c[@"ip"] ?: @"", *mac = c[@"mac"] ?: @"";
+    NSString *name = [c[@"alias"] length] ? c[@"alias"] : ([c[@"hostname"] length] ? c[@"hostname"] : ip);
+    BOOL blocked = [c[@"blocked"] boolValue];
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:name message:[NSString stringWithFormat:@"%@ · %@", ip, mac] preferredStyle:UIAlertControllerStyleActionSheet];
+    if (mac.length) {
+        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"设置备注", @"Rename") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"设备备注", @"Alias") message:mac preferredStyle:UIAlertControllerStyleAlert];
+            [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = c[@"alias"] ?: @""; }];
+            [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+            [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *b) {
+                AGRpcAsync(@"clients.rename", @{ @"mac": mac, @"alias": ac.textFields.firstObject.text ?: @"" }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+                    [[AGAppDataStore shared] refreshAllWithCompletion:nil];
+                });
+            }]];
+            [self presentViewController:ac animated:YES completion:nil];
+        }]];
+    }
+    if (ip.length) {
+        [sheet addAction:[UIAlertAction actionWithTitle:(blocked ? AGL(@"解除拦截", @"Unblock") : AGL(@"拦截流量", @"Block Client"))
+                                                  style:(blocked ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
+                                                handler:^(UIAlertAction *a) {
+            AGRpcAsync(blocked ? @"clients.unblock" : @"clients.block", @{ @"ip": ip }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+                [[AGAppDataStore shared] refreshAllWithCompletion:nil];
+            });
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"查看全部设备", @"Open Network Tab") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        self.tabBarController.selectedIndex = 1;
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)openHotspotSettings { [self.navigationController pushViewController:[[AGHotspotSettingsController alloc] init] animated:YES]; }

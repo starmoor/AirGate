@@ -51,9 +51,11 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/app/AGAppTheme.h,.m` | Apple Pro design system (`AGCardView`, `AGCapsuleToggle`, `AGMetricTile`, `AGProRow`, `AGPillLabel`, hierarchical SF Symbols, glass toast) | UI |
 | `src/app/AGVisualWidgets.h,.m` | Live throughput sparkline area graph (`AGSparklineView`) and horizontal RF/RTT/CCA meter bar (`AGSignalBarView`) | UI |
 | `src/app/AGAppDataStore.h,.m` | Centralized foreground state store & notification bus (zero background polling) | UI |
-| `src/app/AGFlowPipelineView.h,.m` | Animated `CoreGraphics`/`CAShapeLayer` 3-node signal flow visualizer (`Uplink -> AirGate Core -> Clients`) with IPv4/country badges | UI |
-| `src/app/AGGatewayViewController.h,.m` | Tab 1: Gateway command center (hero controls, live pipeline, uplink mode switcher, 2x2 quick controls grid, connected clients preview) | UI |
-| `src/app/AGTopologyModalController.h,.m` | Full-screen modal topology inspector with on-demand WAN egress/NAT probe, anomalies, side branches, and Mermaid export | UI |
+| `src/app/AGFlowPipelineView.h,.m` | Compact 3-node route strip embedded in Gateway hero card | UI |
+| `src/app/AGTopologyCanvasView.h,.m` | Interactive spatial dot-grid topology canvas (WAN -> Uplink/Failover -> Core + Side Branches -> Client fan-out tree) with animated bezier fiber links | UI |
+| `src/app/AGGatewayViewController.h,.m` | Tab 1: Gateway command center (Control-Center capsules, live route strip, sparkline waveform, active uplink card, 2x2 module grid, clients) | UI |
+| `src/app/AGTopologyModalController.h,.m` | Full-screen pan/zoom topology workbench with floating glass Bottom Node Inspector & direct node actions | UI |
+| `src/app/AGUplinkPickerController.h,.m` | Dedicated uplink route picker sheet with smart strategies, live interface pinning, inline multi-uplink RTT test, and failover controls | UI |
 | `src/app/AGNetworkViewController.h,.m` | Tab 2: Segmented `[Clients | Interfaces]` hub with device action sheet and grouped interface buckets | UI |
 | `src/app/AGInterfaceDetailController.h,.m` | Deep interface inspector (quick actions, `en0` Wi-Fi RF, `pdp_ip*` 5G/LTE RF, `bridge100` L2 MAC/NDP, MTU/MAC/DHCP controls) | UI |
 | `src/app/AGInspectViewController.h,.m` | Tab 3: Traffic & capture studio (PCAP, DNS/TLS SNI snooping + live log streams, MITM redirect, DNS override, DNAT, PCAP files) | UI |
