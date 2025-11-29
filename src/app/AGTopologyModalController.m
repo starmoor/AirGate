@@ -54,7 +54,7 @@
         [self.stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-28],
     ]];
 
-    AGCardView *hero = (AGCardView *)[AGTheme makeCardView];
+    AGCardView *hero = [[AGCardView alloc] init];
     self.pipelineView = [[AGFlowPipelineView alloc] init];
     [hero addSubview:self.pipelineView];
     [NSLayoutConstraint activateConstraints:@[
@@ -103,7 +103,7 @@
 }
 
 - (UIView *)makeInfoCardWithTitle:(NSString *)title rows:(NSArray<NSArray<NSString *> *> *)rows accent:(UIColor *)accent {
-    AGCardView *card = (AGCardView *)[AGTheme makeCardView];
+    AGCardView *card = [[AGCardView alloc] init];
     UIStackView *inner = [[UIStackView alloc] init];
     inner.translatesAutoresizingMaskIntoConstraints = NO;
     inner.axis = UILayoutConstraintAxisVertical;

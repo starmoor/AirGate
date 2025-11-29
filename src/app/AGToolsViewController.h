@@ -4,8 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Tab 4: Network Engineer's Pocket Toolkit (Diagnostics, Scanners, Kernel & Static Tables, System Maintenance).
-@interface AGToolsViewController : UITableViewController
+/// Tab 4: Network Engineer's Pro Workbench (2-column tactile tool cards + interactive diagnostic result sheets).
+@interface AGToolsViewController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

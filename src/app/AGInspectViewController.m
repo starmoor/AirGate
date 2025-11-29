@@ -4,41 +4,73 @@
 #import "AGAuxControllers.h"
 #import "AGRpcClient.h"
 
-#pragma mark - Live Snoop Log Sheet (DNS & TLS SNI)
+#pragma mark - Filterable Monospace Snoop Stream Controller
 
-@interface AGSnoopLogController : UITableViewController
+@interface AGSnoopStreamController : UIViewController <UISearchResultsUpdating>
 - (instancetype)initWithMode:(NSString *)mode; // @"dns" or @"tls"
 @end
 
-@interface AGSnoopLogController ()
+@interface AGSnoopStreamController ()
 @property (nonatomic, copy) NSString *mode;
-@property (nonatomic, strong) NSArray<NSDictionary *> *logs;
+@property (nonatomic, strong) NSArray<NSDictionary *> *allLogs;
+@property (nonatomic, copy) NSString *queryText;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIRefreshControl *refreshControl;
+@property (nonatomic, strong) UIStackView *stack;
 @end
 
-@implementation AGSnoopLogController
+@implementation AGSnoopStreamController
 
 - (instancetype)initWithMode:(NSString *)mode {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
-    if (self) {
-        _mode = mode;
-        _logs = @[];
-    }
+    self = [super init];
+    if (self) { _mode = mode; _allLogs = @[]; _queryText = @""; }
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = [self.mode isEqualToString:@"tls"] ? AGL(@"TLS SNI 日志", @"TLS SNI Stream") : AGL(@"DNS 查询日志", @"DNS Query Stream");
+    self.title = [self.mode isEqualToString:@"tls"] ? AGL(@"TLS SNI 实时流", @"TLS SNI Stream") : AGL(@"DNS 查询实时流", @"DNS Query Stream");
     self.view.backgroundColor = [AGTheme canvasColor];
-    self.tableView.backgroundColor = [AGTheme canvasColor];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"]
+    UISearchController *sc = [[UISearchController alloc] initWithSearchResultsController:nil];
+    sc.searchResultsUpdater = self;
+    sc.obscuresBackgroundDuringPresentation = NO;
+    sc.searchBar.placeholder = AGL(@"按域名或客户端 IP 过滤", @"Filter domain or client IP");
+    self.navigationItem.searchController = sc;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:AGProSymbol(@"arrow.clockwise", 16, UIImageSymbolWeightMedium, [AGTheme accentBlue])
                                                                               style:UIBarButtonItemStylePlain
                                                                              target:self
                                                                              action:@selector(reloadLogs)];
-    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
-    [rc addTarget:self action:@selector(reloadLogs) forControlEvents:UIControlEventValueChanged];
-    self.refreshControl = rc;
+
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scrollView.alwaysBounceVertical = YES;
+    [self.view addSubview:self.scrollView];
+
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(reloadLogs) forControlEvents:UIControlEventValueChanged];
+    self.scrollView.refreshControl = self.refreshControl;
+
+    self.stack = [[UIStackView alloc] init];
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 12;
+    [self.scrollView addSubview:self.stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.scrollView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.stack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:12],
+        [self.stack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16],
+        [self.stack.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16],
+        [self.stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-28],
+    ]];
+
     [self reloadLogs];
 }
 
@@ -47,89 +79,142 @@
     AGRpcAsync(method, @{ @"limit": @150 }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
         [self.refreshControl endRefreshing];
         NSArray *arr = [res[@"logs"] isKindOfClass:[NSArray class]] ? res[@"logs"] : @[];
-        self.logs = [[arr reverseObjectEnumerator] allObjects];
-        [self.tableView reloadData];
+        self.allLogs = [[arr reverseObjectEnumerator] allObjects];
+        [self render];
     });
 }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return MAX(1, (NSInteger)self.logs.count);
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    self.queryText = [searchController.searchBar.text lowercaseString] ?: @"";
+    [self render];
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.backgroundColor = [AGTheme cardColor];
-    if (self.logs.count == 0) {
-        cell.textLabel.text = AGL(@"暂无记录（请先开启监听）", @"No entries yet (start snooper first)");
-        cell.textLabel.textColor = [AGTheme textTertiary];
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
+- (void)render {
+    for (UIView *v in self.stack.arrangedSubviews) {
+        [self.stack removeArrangedSubview:v];
+        [v removeFromSuperview];
     }
-    NSDictionary *row = self.logs[(NSUInteger)indexPath.row];
-    if ([self.mode isEqualToString:@"tls"]) {
-        cell.textLabel.text = row[@"sni"] ?: @"--";
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ → %@:%@ (%@)",
-                                     row[@"client_ip"] ?: @"", row[@"dst_ip"] ?: @"",
-                                     row[@"dst_port"] ?: @443, row[@"tls_version"] ?: @"TLS"];
+
+    NSMutableArray<NSDictionary *> *filtered = [NSMutableArray array];
+    for (NSDictionary *row in self.allLogs) {
+        NSString *dom = [self.mode isEqualToString:@"tls"] ? (row[@"sni"] ?: @"") : (row[@"domain"] ?: row[@"qname"] ?: @"");
+        NSString *cip = row[@"client_ip"] ?: @"";
+        if (self.queryText.length == 0 ||
+            [[dom lowercaseString] containsString:self.queryText] ||
+            [[cip lowercaseString] containsString:self.queryText]) {
+            [filtered addObject:row];
+        }
+    }
+
+    AGCardView *card = [[AGCardView alloc] init];
+    UIStackView *list = [[UIStackView alloc] init];
+    list.translatesAutoresizingMaskIntoConstraints = NO;
+    list.axis = UILayoutConstraintAxisVertical;
+    [card addSubview:list];
+    [NSLayoutConstraint activateConstraints:@[
+        [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+        [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+    ]];
+
+    if (filtered.count == 0) {
+        UILabel *empty = [[UILabel alloc] init];
+        empty.translatesAutoresizingMaskIntoConstraints = NO;
+        empty.text = AGL(@"暂无记录（请先开启对应监听）", @"No entries (start snooper first)");
+        empty.font = [AGTheme fontBody:13.5 weight:UIFontWeightMedium];
+        empty.textColor = [AGTheme textTertiary];
+        empty.textAlignment = NSTextAlignmentCenter;
+        UIView *w = [[UIView alloc] init];
+        [w addSubview:empty];
+        [NSLayoutConstraint activateConstraints:@[
+            [empty.topAnchor constraintEqualToAnchor:w.topAnchor constant:24],
+            [empty.bottomAnchor constraintEqualToAnchor:w.bottomAnchor constant:-24],
+            [empty.centerXAnchor constraintEqualToAnchor:w.centerXAnchor],
+        ]];
+        [list addArrangedSubview:w];
     } else {
-        cell.textLabel.text = row[@"domain"] ?: (row[@"qname"] ?: @"--");
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@",
-                                     row[@"client_ip"] ?: @"", row[@"qtype"] ?: @"A", row[@"iface"] ?: @"bridge100"];
+        NSUInteger maxShow = MIN(filtered.count, (NSUInteger)120);
+        for (NSUInteger i = 0; i < maxShow; i++) {
+            NSDictionary *row = filtered[i];
+            NSString *dom = [self.mode isEqualToString:@"tls"] ? (row[@"sni"] ?: @"--") : (row[@"domain"] ?: row[@"qname"] ?: @"--");
+            NSString *sub = [self.mode isEqualToString:@"tls"]
+                ? [NSString stringWithFormat:@"%@ → %@:%@", row[@"client_ip"] ?: @"", row[@"dst_ip"] ?: @"", row[@"dst_port"] ?: @443]
+                : [NSString stringWithFormat:@"%@ · %@", row[@"client_ip"] ?: @"", row[@"iface"] ?: @"bridge100"];
+            NSString *val = [self.mode isEqualToString:@"tls"] ? (row[@"tls_version"] ?: @"TLS") : (row[@"qtype"] ?: @"A");
+            AGProRow *r = [AGProRow rowWithTitle:dom subtitle:sub symbol:nil symbolColor:nil value:val showChevron:NO showDivider:(i + 1 < maxShow)];
+            r.titleLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightSemibold];
+            r.accessibilityValue = dom;
+            [r addTarget:self action:@selector(copyDomain:) forControlEvents:UIControlEventTouchUpInside];
+            [list addArrangedSubview:r];
+        }
     }
-    cell.textLabel.font = [AGTheme fontMono:13.5 weight:UIFontWeightSemibold];
-    cell.detailTextLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightRegular];
-    cell.detailTextLabel.textColor = [AGTheme textSecondary];
-    return cell;
+    [self.stack addArrangedSubview:card];
 }
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.logs.count == 0) return;
-    NSDictionary *row = self.logs[(NSUInteger)indexPath.row];
-    NSString *val = [self.mode isEqualToString:@"tls"] ? (row[@"sni"] ?: @"") : (row[@"domain"] ?: row[@"qname"] ?: @"");
-    if (val.length) {
-        [UIPasteboard generalPasteboard].string = val;
+- (void)copyDomain:(AGProRow *)sender {
+    if (sender.accessibilityValue.length) {
+        [AGTheme hapticLight];
+        [UIPasteboard generalPasteboard].string = sender.accessibilityValue;
         [AGTheme showToast:AGL(@"已复制域名", @"Domain copied") inView:self.view isError:NO];
     }
 }
 
 @end
 
-#pragma mark - Inspect Tab Main Controller
+#pragma mark - AGInspectViewController (Tab 3)
 
 @interface AGInspectViewController ()
-@property (nonatomic, strong, nullable) NSDictionary *cfg;
-@property (nonatomic, strong, nullable) NSDictionary *captureStatus;
-@property (nonatomic, strong, nullable) NSDictionary *dnsSnoopStatus;
-@property (nonatomic, strong, nullable) NSDictionary *tlsSnoopStatus;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIRefreshControl *refreshControl;
+@property (nonatomic, strong) UIStackView *stack;
+
+@property (nonatomic, strong) NSDictionary *cfg;
+@property (nonatomic, strong) NSDictionary *captureStatus;
+@property (nonatomic, strong) NSDictionary *dnsSnoopStatus;
+@property (nonatomic, strong) NSDictionary *tlsSnoopStatus;
 @property (nonatomic, strong) NSArray<NSDictionary *> *pcapFiles;
 @end
 
 @implementation AGInspectViewController
 
-- (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
-    if (self) {
-        _pcapFiles = @[];
-    }
-    return self;
-}
-
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = AGL(@"审计与抓包", @"Inspect");
     self.view.backgroundColor = [AGTheme canvasColor];
-    self.tableView.backgroundColor = [AGTheme canvasColor];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    self.cfg = @{}; self.captureStatus = @{}; self.dnsSnoopStatus = @{}; self.tlsSnoopStatus = @{}; self.pcapFiles = @[];
 
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"]
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:AGProSymbol(@"arrow.clockwise", 16, UIImageSymbolWeightMedium, [AGTheme accentBlue])
                                                                               style:UIBarButtonItemStylePlain
                                                                              target:self
                                                                              action:@selector(reloadAll)];
-    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
-    [rc addTarget:self action:@selector(reloadAll) forControlEvents:UIControlEventValueChanged];
-    self.refreshControl = rc;
+
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scrollView.alwaysBounceVertical = YES;
+    [self.view addSubview:self.scrollView];
+
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self action:@selector(reloadAll) forControlEvents:UIControlEventValueChanged];
+    self.scrollView.refreshControl = self.refreshControl;
+
+    self.stack = [[UIStackView alloc] init];
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 16;
+    [self.scrollView addSubview:self.stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.scrollView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.stack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:8],
+        [self.stack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16],
+        [self.stack.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16],
+        [self.stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-28],
+    ]];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -152,282 +237,260 @@
             self.tlsSnoopStatus = [tls isKindOfClass:[NSDictionary class]] ? tls : @{};
             self.pcapFiles = [files isKindOfClass:[NSArray class]] ? files : @[];
             [self.refreshControl endRefreshing];
-            [self.tableView reloadData];
+            [self render];
         });
     });
 }
 
-#pragma mark - Table Data Source
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return AGL(@"实时采集与监听", @"LIVE CAPTURE & SNOOPING");
-    if (section == 1) return AGL(@"流量拦截与转发规则", @"INTERCEPTION & FORWARDING");
-    if (section == 2) return AGL(@"内核连接追踪", @"KERNEL STATE TABLE");
-    return [NSString stringWithFormat:AGL(@"PCAP 抓包文件 (%lu)", @"SAVED PCAP FILES (%lu)"), (unsigned long)self.pcapFiles.count];
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 5;
-    if (section == 1) return 3;
-    if (section == 2) return 1;
-    return MAX(1, (NSInteger)self.pcapFiles.count);
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.backgroundColor = [AGTheme cardColor];
-    cell.textLabel.font = [AGTheme fontBody:15.0 weight:UIFontWeightSemibold];
-    cell.detailTextLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightRegular];
-    cell.detailTextLabel.textColor = [AGTheme textSecondary];
-
-    if (indexPath.section == 0) {
-        BOOL capOn = [self.captureStatus[@"active"] boolValue];
-        BOOL dnsOn = [self.dnsSnoopStatus[@"active"] boolValue];
-        BOOL tlsOn = [self.tlsSnoopStatus[@"active"] boolValue];
-
-        if (indexPath.row == 0) {
-            cell.imageView.image = [UIImage systemImageNamed:(capOn ? @"record.circle.fill" : @"record.circle")];
-            cell.imageView.tintColor = capOn ? [AGTheme accentRose] : [AGTheme accentBlue];
-            cell.textLabel.text = capOn ? AGL(@"停止 PCAP 抓包", @"Stop PCAP Capture") : AGL(@"启动 PCAP 抓包 (bridge100 · 60s)", @"Start PCAP Capture (bridge100 · 60s)");
-            cell.detailTextLabel.text = capOn
-                ? [NSString stringWithFormat:@"%@ · %@ pkts · %@",
-                   self.captureStatus[@"interface"] ?: @"bridge100",
-                   self.captureStatus[@"packets"] ?: @0,
-                   AGFormatBytes([self.captureStatus[@"bytes"] unsignedLongLongValue])]
-                : AGL(@"点击开始录制 .pcap 文件", @"Tap to record .pcap file");
-        } else if (indexPath.row == 1) {
-            cell.imageView.image = [UIImage systemImageNamed:@"waveform.path.ecg"];
-            cell.imageView.tintColor = dnsOn ? [AGTheme accentEmerald] : [AGTheme textSecondary];
-            cell.textLabel.text = dnsOn ? AGL(@"停止 DNS 监听", @"Stop DNS Snooper") : AGL(@"启动 DNS 查询监听 (UDP/53)", @"Start DNS Snooper (UDP/53)");
-            cell.detailTextLabel.text = dnsOn ? AGL(@"正在监听 bridge100 DNS 请求", @"Monitoring bridge100 DNS queries") : AGL(@"零空闲开销，按需开启", @"Zero idle overhead");
-        } else if (indexPath.row == 2) {
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = [UIImage systemImageNamed:@"list.bullet.rectangle"];
-            cell.imageView.tintColor = [AGTheme accentBlue];
-            cell.textLabel.text = AGL(@"查看实时 DNS 查询流", @"View DNS Query Stream");
-        } else if (indexPath.row == 3) {
-            cell.imageView.image = [UIImage systemImageNamed:@"lock.doc.fill"];
-            cell.imageView.tintColor = tlsOn ? [AGTheme accentViolet] : [AGTheme textSecondary];
-            cell.textLabel.text = tlsOn ? AGL(@"停止 TLS SNI 监听", @"Stop TLS SNI Snooper") : AGL(@"启动 TLS SNI 监听 (DoH/DoT 透视)", @"Start TLS SNI Snooper");
-            cell.detailTextLabel.text = tlsOn ? AGL(@"正在解析 ClientHello SNI", @"Inspecting TLS ClientHello SNI") : AGL(@"支持 IPv4/IPv6 与加密 DNS 场景", @"Works even with DoH / DoT");
-        } else {
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
-            cell.imageView.tintColor = [AGTheme accentViolet];
-            cell.textLabel.text = AGL(@"查看实时 TLS SNI 流", @"View TLS SNI Stream");
-        }
-        return cell;
+- (void)render {
+    for (UIView *v in self.stack.arrangedSubviews) {
+        [self.stack removeArrangedSubview:v];
+        [v removeFromSuperview];
     }
 
-    if (indexPath.section == 1) {
-        if (indexPath.row == 0) {
-            BOOL on = [self.cfg[@"redirect"][@"enabled"] boolValue];
-            NSArray *rules = self.cfg[@"redirect"][@"rules"] ?: @[];
-            cell.imageView.image = [UIImage systemImageNamed:@"arrow.triangle.branch"];
-            cell.imageView.tintColor = on ? [AGTheme accentAmber] : [AGTheme textSecondary];
-            cell.textLabel.text = AGL(@"MITM 透明转发 (PF rdr)", @"MITM Transparent Redirect");
-            cell.detailTextLabel.text = on && rules.count > 0
-                ? [NSString stringWithFormat:@"%lu rules active", (unsigned long)rules.count]
-                : AGL(@"未启用", @"Disabled");
-        } else if (indexPath.row == 1) {
-            BOOL on = [self.cfg[@"dns_override"][@"enabled"] boolValue];
-            NSString *srv = self.cfg[@"dns_override"][@"server"] ?: @"";
-            cell.imageView.image = [UIImage systemImageNamed:@"server.rack"];
-            cell.imageView.tintColor = on ? [AGTheme accentCyan] : [AGTheme textSecondary];
-            cell.textLabel.text = AGL(@"强制 DNS 劫持 / 重定向", @"DNS Override (PF rdr :53)");
-            cell.detailTextLabel.text = on && srv.length ? srv : AGL(@"未启用", @"Disabled");
-        } else {
-            NSArray *fwds = self.cfg[@"port_forwards"] ?: @[];
-            cell.imageView.image = [UIImage systemImageNamed:@"arrow.uturn.forward.circle"];
-            cell.imageView.tintColor = fwds.count > 0 ? [AGTheme accentEmerald] : [AGTheme textSecondary];
-            cell.textLabel.text = AGL(@"静态端口映射 (DNAT)", @"Static Port Forwards (DNAT)");
-            cell.detailTextLabel.text = fwds.count > 0
-                ? [NSString stringWithFormat:AGL(@"%lu 条映射规则", @"%lu forwarding rules"), (unsigned long)fwds.count]
-                : AGL(@"暂无规则", @"No rules");
-        }
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
+    BOOL capOn = [self.captureStatus[@"active"] boolValue];
+    BOOL dnsOn = [self.dnsSnoopStatus[@"active"] boolValue];
+    BOOL tlsOn = [self.tlsSnoopStatus[@"active"] boolValue];
 
-    if (indexPath.section == 2) {
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.imageView.image = [UIImage systemImageNamed:@"arrow.left.arrow.right.circle.fill"];
-        cell.imageView.tintColor = [AGTheme accentBlue];
-        cell.textLabel.text = AGL(@"活跃连接 / NAT 状态表", @"Active PF NAT Connections");
-        cell.detailTextLabel.text = @"XNU /dev/pf DIOCGETSTATES";
-        return cell;
-    }
+    // 1. Live Capture Control Deck
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"实时采集与监听", @"LIVE CAPTURE & SNOOPING") actionTitle:nil target:nil action:nil]];
 
-    // Section 3: PCAP files
+    AGCapsuleToggle *capCap = [[AGCapsuleToggle alloc] init];
+    [capCap configureTitle:AGL(@"PCAP 抓包", @"PCAP Capture")
+                  subtitle:(capOn ? [NSString stringWithFormat:@"%@ pkts · %@", self.captureStatus[@"packets"] ?: @0, AGFormatBytes([self.captureStatus[@"bytes"] unsignedLongLongValue])] : @"bridge100 · 60s")
+                    symbol:(capOn ? @"stop.circle.fill" : @"record.circle")
+                    active:capOn
+               activeColor:[AGTheme accentRose]];
+    [capCap addTarget:self action:@selector(toggleCapture) forControlEvents:UIControlEventTouchUpInside];
+
+    AGCapsuleToggle *dnsCap = [[AGCapsuleToggle alloc] init];
+    [dnsCap configureTitle:AGL(@"DNS 监听", @"DNS Snooper")
+                  subtitle:(dnsOn ? AGL(@"监听中 (UDP/53)", @"Active :53") : AGL(@"按需开启", @"Standby"))
+                    symbol:@"waveform.path.ecg"
+                    active:dnsOn
+               activeColor:[AGTheme accentEmerald]];
+    [dnsCap addTarget:self action:@selector(toggleDnsSnoop) forControlEvents:UIControlEventTouchUpInside];
+
+    AGCapsuleToggle *tlsCap = [[AGCapsuleToggle alloc] init];
+    [tlsCap configureTitle:AGL(@"TLS SNI 监听", @"TLS SNI")
+                  subtitle:(tlsOn ? AGL(@"解析 ClientHello", @"Active SNI") : AGL(@"DoH/DoT 透视", @"Standby"))
+                    symbol:@"lock.doc.fill"
+                    active:tlsOn
+               activeColor:[AGTheme accentViolet]];
+    [tlsCap addTarget:self action:@selector(toggleTlsSnoop) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *snoopRow = [[UIStackView alloc] initWithArrangedSubviews:@[dnsCap, tlsCap]];
+    snoopRow.axis = UILayoutConstraintAxisHorizontal; snoopRow.distribution = UIStackViewDistributionFillEqually; snoopRow.spacing = 10;
+
+    AGCardView *deckCard = [[AGCardView alloc] init];
+    UIStackView *deckStack = [[UIStackView alloc] initWithArrangedSubviews:@[capCap, snoopRow]];
+    deckStack.translatesAutoresizingMaskIntoConstraints = NO;
+    deckStack.axis = UILayoutConstraintAxisVertical;
+    deckStack.spacing = 10;
+    [deckCard addSubview:deckStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [deckStack.topAnchor constraintEqualToAnchor:deckCard.topAnchor constant:12],
+        [deckStack.leadingAnchor constraintEqualToAnchor:deckCard.leadingAnchor constant:12],
+        [deckStack.trailingAnchor constraintEqualToAnchor:deckCard.trailingAnchor constant:-12],
+        [deckStack.bottomAnchor constraintEqualToAnchor:deckCard.bottomAnchor constant:-12],
+    ]];
+    [self.stack addArrangedSubview:deckCard];
+
+    // Live Stream Entry Card
+    AGCardView *streamCard = [[AGCardView alloc] init];
+    UIStackView *sList = [[UIStackView alloc] init];
+    sList.translatesAutoresizingMaskIntoConstraints = NO;
+    sList.axis = UILayoutConstraintAxisVertical;
+    [streamCard addSubview:sList];
+    [NSLayoutConstraint activateConstraints:@[
+        [sList.topAnchor constraintEqualToAnchor:streamCard.topAnchor constant:4],
+        [sList.leadingAnchor constraintEqualToAnchor:streamCard.leadingAnchor],
+        [sList.trailingAnchor constraintEqualToAnchor:streamCard.trailingAnchor],
+        [sList.bottomAnchor constraintEqualToAnchor:streamCard.bottomAnchor constant:-4],
+    ]];
+    AGProRow *rDns = [AGProRow rowWithTitle:AGL(@"实时 DNS 查询流", @"Live DNS Query Stream") subtitle:@"BPF UDP/53 Ring Buffer" symbol:@"list.bullet.rectangle" symbolColor:[AGTheme accentEmerald] value:nil showChevron:YES showDivider:YES];
+    [rDns addTarget:self action:@selector(openDnsLogs) forControlEvents:UIControlEventTouchUpInside];
+    AGProRow *rTls = [AGProRow rowWithTitle:AGL(@"实时 TLS SNI 流", @"Live TLS SNI Stream") subtitle:@"ClientHello SNI Inspector" symbol:@"doc.text.magnifyingglass" symbolColor:[AGTheme accentViolet] value:nil showChevron:YES showDivider:YES];
+    [rTls addTarget:self action:@selector(openTlsLogs) forControlEvents:UIControlEventTouchUpInside];
+    AGProRow *rSess = [AGProRow rowWithTitle:AGL(@"活跃连接 / NAT 状态表", @"Active PF NAT Sessions") subtitle:@"XNU /dev/pf DIOCGETSTATES" symbol:@"arrow.left.arrow.right.circle.fill" symbolColor:[AGTheme accentBlue] value:nil showChevron:YES showDivider:NO];
+    [rSess addTarget:self action:@selector(openSessions) forControlEvents:UIControlEventTouchUpInside];
+    [sList addArrangedSubview:rDns];
+    [sList addArrangedSubview:rTls];
+    [sList addArrangedSubview:rSess];
+    [self.stack addArrangedSubview:streamCard];
+
+    // 2. Interception Rules
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"流量拦截与转发规则", @"INTERCEPTION & NAT RULES") actionTitle:nil target:nil action:nil]];
+    AGCardView *ruleCard = [[AGCardView alloc] init];
+    UIStackView *rList = [[UIStackView alloc] init];
+    rList.translatesAutoresizingMaskIntoConstraints = NO;
+    rList.axis = UILayoutConstraintAxisVertical;
+    [ruleCard addSubview:rList];
+    [NSLayoutConstraint activateConstraints:@[
+        [rList.topAnchor constraintEqualToAnchor:ruleCard.topAnchor constant:4],
+        [rList.leadingAnchor constraintEqualToAnchor:ruleCard.leadingAnchor],
+        [rList.trailingAnchor constraintEqualToAnchor:ruleCard.trailingAnchor],
+        [rList.bottomAnchor constraintEqualToAnchor:ruleCard.bottomAnchor constant:-4],
+    ]];
+    BOOL mitmOn = [self.cfg[@"redirect"][@"enabled"] boolValue];
+    NSArray *mitmRules = self.cfg[@"redirect"][@"rules"] ?: @[];
+    AGProRow *mRow = [AGProRow rowWithTitle:AGL(@"MITM 透明转发 (PF rdr)", @"MITM Transparent Redirect") subtitle:@"TCP 80 / 443 -> Proxy" symbol:@"arrow.triangle.branch" symbolColor:[AGTheme accentAmber] value:(mitmOn && mitmRules.count ? [NSString stringWithFormat:@"%lu rules", (unsigned long)mitmRules.count] : AGL(@"关闭", @"Off")) showChevron:YES showDivider:YES];
+    [mRow addTarget:self action:@selector(promptMitmRule) forControlEvents:UIControlEventTouchUpInside];
+
+    BOOL dnsOvOn = [self.cfg[@"dns_override"][@"enabled"] boolValue];
+    NSString *dnsSrv = self.cfg[@"dns_override"][@"server"] ?: @"";
+    AGProRow *dRow = [AGProRow rowWithTitle:AGL(@"强制 DNS 重定向", @"DNS Override (:53)") subtitle:@"PF rdr on bridge100" symbol:@"server.rack" symbolColor:[AGTheme accentCyan] value:(dnsOvOn && dnsSrv.length ? dnsSrv : AGL(@"关闭", @"Off")) showChevron:YES showDivider:YES];
+    [dRow addTarget:self action:@selector(promptDnsOverride) forControlEvents:UIControlEventTouchUpInside];
+
+    NSArray *fwds = self.cfg[@"port_forwards"] ?: @[];
+    AGProRow *fRow = [AGProRow rowWithTitle:AGL(@"静态端口映射 (DNAT)", @"Static Port Forwards") subtitle:@"External -> LAN Client" symbol:@"arrow.uturn.forward.circle" symbolColor:[AGTheme accentEmerald] value:(fwds.count ? [NSString stringWithFormat:@"%lu", (unsigned long)fwds.count] : @"0") showChevron:YES showDivider:NO];
+    [fRow addTarget:self action:@selector(promptPortForward) forControlEvents:UIControlEventTouchUpInside];
+
+    [rList addArrangedSubview:mRow];
+    [rList addArrangedSubview:dRow];
+    [rList addArrangedSubview:fRow];
+    [self.stack addArrangedSubview:ruleCard];
+
+    // 3. PCAP Files
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:[NSString stringWithFormat:AGL(@"PCAP 抓包档案 (%lu)", @"PCAP ARCHIVE (%lu)"), (unsigned long)self.pcapFiles.count] actionTitle:nil target:nil action:nil]];
+    AGCardView *fCard = [[AGCardView alloc] init];
+    UIStackView *fList = [[UIStackView alloc] init];
+    fList.translatesAutoresizingMaskIntoConstraints = NO;
+    fList.axis = UILayoutConstraintAxisVertical;
+    [fCard addSubview:fList];
+    [NSLayoutConstraint activateConstraints:@[
+        [fList.topAnchor constraintEqualToAnchor:fCard.topAnchor constant:4],
+        [fList.leadingAnchor constraintEqualToAnchor:fCard.leadingAnchor],
+        [fList.trailingAnchor constraintEqualToAnchor:fCard.trailingAnchor],
+        [fList.bottomAnchor constraintEqualToAnchor:fCard.bottomAnchor constant:-4],
+    ]];
     if (self.pcapFiles.count == 0) {
-        cell.textLabel.text = AGL(@"暂无抓包文件", @"No saved PCAP files");
-        cell.textLabel.textColor = [AGTheme textTertiary];
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
+        UILabel *e = [[UILabel alloc] init];
+        e.translatesAutoresizingMaskIntoConstraints = NO;
+        e.text = AGL(@"暂无抓包文件", @"No saved PCAP files");
+        e.font = [AGTheme fontBody:13.5 weight:UIFontWeightMedium];
+        e.textColor = [AGTheme textTertiary];
+        UIView *w = [[UIView alloc] init];
+        [w addSubview:e];
+        [NSLayoutConstraint activateConstraints:@[
+            [e.topAnchor constraintEqualToAnchor:w.topAnchor constant:20],
+            [e.bottomAnchor constraintEqualToAnchor:w.bottomAnchor constant:-20],
+            [e.centerXAnchor constraintEqualToAnchor:w.centerXAnchor],
+        ]];
+        [fList addArrangedSubview:w];
+    } else {
+        for (NSUInteger i = 0; i < self.pcapFiles.count; i++) {
+            NSDictionary *f = self.pcapFiles[i];
+            AGProRow *fr = [AGProRow rowWithTitle:([f[@"path"] lastPathComponent] ?: @"capture.pcap")
+                                         subtitle:AGFormatBytes([f[@"size"] unsignedLongLongValue])
+                                           symbol:@"doc.zipper"
+                                      symbolColor:[AGTheme accentBlue]
+                                            value:AGL(@"操作", @"Share")
+                                      showChevron:YES
+                                      showDivider:(i + 1 < self.pcapFiles.count)];
+            fr.titleLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightMedium];
+            fr.tag = (NSInteger)i;
+            [fr addTarget:self action:@selector(pcapFileTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [fList addArrangedSubview:fr];
+        }
     }
-    NSDictionary *f = self.pcapFiles[(NSUInteger)indexPath.row];
-    cell.imageView.image = [UIImage systemImageNamed:@"doc.zipper"];
-    cell.imageView.tintColor = [AGTheme accentBlue];
-    cell.textLabel.text = [f[@"path"] lastPathComponent] ?: @"capture.pcap";
-    cell.textLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightMedium];
-    cell.detailTextLabel.text = AGFormatBytes([f[@"size"] unsignedLongLongValue]);
-    return cell;
+    [self.stack addArrangedSubview:fCard];
 }
 
 #pragma mark - Actions
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    [AGTheme hapticLight];
-
-    if (indexPath.section == 0) {
-        if (indexPath.row == 0) {
-            BOOL on = [self.captureStatus[@"active"] boolValue];
-            NSString *m = on ? @"capture.stop" : @"capture.start";
-            NSDictionary *p = on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @60 };
-            AGRpcAsync(m, p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-                [AGTheme showToast:(err ?: (on ? AGL(@"抓包已停止", @"Capture stopped") : AGL(@"抓包已启动", @"Capture started"))) inView:self.view isError:(err != nil)];
-                [self reloadAll];
-            });
-        } else if (indexPath.row == 1) {
-            BOOL on = [self.dnsSnoopStatus[@"active"] boolValue];
-            NSString *m = on ? @"dns_snoop.stop" : @"dns_snoop.start";
-            NSDictionary *p = on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @300 };
-            AGRpcAsync(m, p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-                if (err) [AGTheme showToast:err inView:self.view isError:YES];
-                [self reloadAll];
-            });
-        } else if (indexPath.row == 2) {
-            [self.navigationController pushViewController:[[AGSnoopLogController alloc] initWithMode:@"dns"] animated:YES];
-        } else if (indexPath.row == 3) {
-            BOOL on = [self.tlsSnoopStatus[@"active"] boolValue];
-            NSString *m = on ? @"tls_snoop.stop" : @"tls_snoop.start";
-            NSDictionary *p = on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @300 };
-            AGRpcAsync(m, p, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-                if (err) [AGTheme showToast:err inView:self.view isError:YES];
-                [self reloadAll];
-            });
-        } else {
-            [self.navigationController pushViewController:[[AGSnoopLogController alloc] initWithMode:@"tls"] animated:YES];
-        }
-        return;
-    }
-
-    if (indexPath.section == 1) {
-        if (indexPath.row == 0) [self promptMitmRule];
-        else if (indexPath.row == 1) [self promptDnsOverride];
-        else [self promptPortForward];
-        return;
-    }
-
-    if (indexPath.section == 2) {
-        [self.navigationController pushViewController:[[AGSessionsController alloc] initWithStyle:UITableViewStyleInsetGrouped] animated:YES];
-        return;
-    }
-
-    if (indexPath.section == 3 && self.pcapFiles.count > 0) {
-        NSString *path = self.pcapFiles[(NSUInteger)indexPath.row][@"path"];
-        if (path.length) {
-            NSURL *url = [NSURL fileURLWithPath:path];
-            UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-            [self presentViewController:avc animated:YES completion:nil];
-        }
-    }
+- (void)toggleCapture {
+    [AGTheme hapticMedium];
+    BOOL on = [self.captureStatus[@"active"] boolValue];
+    AGRpcAsync(on ? @"capture.stop" : @"capture.start", on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @60 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+        [AGTheme showToast:(err ?: (on ? AGL(@"抓包已停止", @"Capture stopped") : AGL(@"抓包已启动", @"Capture started"))) inView:self.view isError:(err != nil)];
+        [self reloadAll];
+    });
 }
 
-- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    return (indexPath.section == 3 && self.pcapFiles.count > 0);
+- (void)toggleDnsSnoop {
+    [AGTheme hapticMedium];
+    BOOL on = [self.dnsSnoopStatus[@"active"] boolValue];
+    AGRpcAsync(on ? @"dns_snoop.stop" : @"dns_snoop.start", on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @300 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+        if (err) [AGTheme showToast:err inView:self.view isError:YES];
+        [self reloadAll];
+    });
 }
 
-- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (editingStyle == UITableViewCellEditingStyleDelete && indexPath.section == 3) {
-        NSString *path = self.pcapFiles[(NSUInteger)indexPath.row][@"path"] ?: @"";
-        AGRpcAsync(@"capture.delete", @{ @"path": path }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            if (err) [AGTheme showToast:err inView:self.view isError:YES];
-            [self reloadAll];
-        });
-    }
+- (void)toggleTlsSnoop {
+    [AGTheme hapticMedium];
+    BOOL on = [self.tlsSnoopStatus[@"active"] boolValue];
+    AGRpcAsync(on ? @"tls_snoop.stop" : @"tls_snoop.start", on ? @{} : @{ @"interface": @"bridge100", @"timeout_sec": @300 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+        if (err) [AGTheme showToast:err inView:self.view isError:YES];
+        [self reloadAll];
+    });
+}
+
+- (void)openDnsLogs  { [self.navigationController pushViewController:[[AGSnoopStreamController alloc] initWithMode:@"dns"] animated:YES]; }
+- (void)openTlsLogs  { [self.navigationController pushViewController:[[AGSnoopStreamController alloc] initWithMode:@"tls"] animated:YES]; }
+- (void)openSessions { [self.navigationController pushViewController:[[AGSessionsController alloc] init] animated:YES]; }
+
+- (void)pcapFileTapped:(AGProRow *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.pcapFiles.count) return;
+    NSString *path = self.pcapFiles[(NSUInteger)sender.tag][@"path"] ?: @"";
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[path lastPathComponent] message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"隔空投送 / 分享", @"Share / AirDrop") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+        [self presentViewController:avc animated:YES completion:nil];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"删除文件", @"Delete File") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        AGRpcAsync(@"capture.delete", @{ @"path": path }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)promptMitmRule {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"MITM 透明转发", @"MITM Redirect")
-                                                                message:AGL(@"将客户端 80/443 流量重定向到调试代理", @"Redirect client 80/443 traffic to proxy")
-                                                         preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"MITM 透明转发", @"MITM Redirect") message:@"TCP 80, 443 -> Proxy" preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"客户端 IP (留空=全部)", @"Client IP (empty=all)"); }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"代理主机 IP (如 192.168.1.10)", @"Target host IP"); }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"8888"; tf.text = @"8888"; tf.keyboardType = UIKeyboardTypeNumberPad; }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清除全部规则", @"Clear All") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"目标主机 IP", @"Target host IP"); }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = @"8888"; tf.keyboardType = UIKeyboardTypeNumberPad; }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空规则", @"Clear All") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         AGRpcAsync(@"redirect.clear", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"应用", @"Apply") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *host = ac.textFields[1].text ?: @"";
-        NSInteger port = [ac.textFields[2].text integerValue];
-        if (host.length == 0 || port <= 0) return;
-        NSDictionary *rule = @{
-            @"client_ip": ac.textFields[0].text ?: @"",
-            @"proto": @"tcp",
-            @"dst_ports": @[@80, @443],
-            @"target_host": host,
-            @"target_port": @(port),
-        };
-        AGRpcAsync(@"redirect.set", @{ @"rules": @[rule] }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [AGTheme showToast:(err ?: AGL(@"MITM 规则已生效", @"MITM rule active")) inView:self.view isError:(err != nil)];
-            [self reloadAll];
-        });
+        if (ac.textFields[1].text.length == 0) return;
+        NSDictionary *rule = @{ @"client_ip": ac.textFields[0].text ?: @"", @"proto": @"tcp", @"dst_ports": @[@80, @443], @"target_host": ac.textFields[1].text, @"target_port": @([ac.textFields[2].text integerValue] ?: 8888) };
+        AGRpcAsync(@"redirect.set", @{ @"rules": @[rule] }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)promptDnsOverride {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"DNS 重定向", @"DNS Override")
-                                                                message:AGL(@"拦截 bridge100:53 并转发至指定 DNS", @"Redirect bridge100:53 to target DNS")
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"223.5.5.5";
-        tf.text = self.cfg[@"dns_override"][@"server"] ?: @"223.5.5.5";
-    }];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"强制 DNS 重定向", @"DNS Override") message:@"bridge100 :53" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = self.cfg[@"dns_override"][@"server"] ?: @"223.5.5.5"; }];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"关闭", @"Clear") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         AGRpcAsync(@"dns_override.clear", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"应用", @"Apply") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *srv = ac.textFields.firstObject.text ?: @"";
-        if (srv.length == 0) return;
-        AGRpcAsync(@"dns_override.set", @{ @"server": srv, @"port": @53 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [AGTheme showToast:(err ?: AGL(@"DNS 重定向已启用", @"DNS override active")) inView:self.view isError:(err != nil)];
-            [self reloadAll];
-        });
+        if (ac.textFields.firstObject.text.length == 0) return;
+        AGRpcAsync(@"dns_override.set", @{ @"server": ac.textFields.firstObject.text, @"port": @53 }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)promptPortForward {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"静态端口映射 (DNAT)", @"Port Forward (DNAT)")
-                                                                message:nil
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"监听端口 (如 8080)", @"Listen port (e.g. 8080)"); tf.keyboardType = UIKeyboardTypeNumberPad; }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"内网目标 IP (如 172.20.10.2)", @"Target IP (e.g. 172.20.10.2)"); }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"目标端口 (如 80)", @"Target port (e.g. 80)"); tf.keyboardType = UIKeyboardTypeNumberPad; }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空规则", @"Clear All") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"静态端口映射 (DNAT)", @"Port Forward (DNAT)") message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"外部端口 (8080)", @"Listen port (8080)"); tf.keyboardType = UIKeyboardTypeNumberPad; }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"目标 IP (172.20.10.2)", @"Target IP"); }];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = AGL(@"目标端口 (80)", @"Target port (80)"); tf.keyboardType = UIKeyboardTypeNumberPad; }];
+    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"清空", @"Clear All") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
         AGRpcAsync(@"forward.clear", @{}, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"添加", @"Add") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSInteger lp = [ac.textFields[0].text integerValue];
-        NSString *tip = ac.textFields[1].text ?: @"";
-        NSInteger tp = [ac.textFields[2].text integerValue];
-        if (lp <= 0 || tip.length == 0 || tp <= 0) return;
+        NSInteger lp = [ac.textFields[0].text integerValue], tp = [ac.textFields[2].text integerValue];
+        NSString *ip = ac.textFields[1].text ?: @"";
+        if (lp <= 0 || tp <= 0 || ip.length == 0) return;
         NSMutableArray *rules = [NSMutableArray arrayWithArray:(self.cfg[@"port_forwards"] ?: @[])];
-        [rules addObject:@{ @"in_iface": @"en0", @"listen_port": @(lp), @"target_ip": tip, @"target_port": @(tp), @"proto": @"tcp" }];
-        AGRpcAsync(@"forward.set", @{ @"rules": rules }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
-            [AGTheme showToast:(err ?: AGL(@"端口映射已添加", @"Port forward added")) inView:self.view isError:(err != nil)];
-            [self reloadAll];
-        });
+        [rules addObject:@{ @"in_iface": @"en0", @"listen_port": @(lp), @"target_ip": ip, @"target_port": @(tp), @"proto": @"tcp" }];
+        AGRpcAsync(@"forward.set", @{ @"rules": rules }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) { [self reloadAll]; });
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:ac animated:YES completion:nil];

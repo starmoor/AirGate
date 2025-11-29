@@ -48,7 +48,8 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + `topology [--mermaid]` + `watch` event stream + `reset` + `--json`) | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
 | `src/app/main.m` | 4-tab `UITabBarController` shell (`Gateway`, `Network`, `Inspect`, `Tools`) with foreground/background telemetry lifecycle | UI |
-| `src/app/AGAppTheme.h,.m` | Adaptive Light/Dark Precision Hardware Console design system, typography, haptics, reusable cards/pills/toasts, and `AGRpcAsync` | UI |
+| `src/app/AGAppTheme.h,.m` | Apple Pro design system (`AGCardView`, `AGCapsuleToggle`, `AGMetricTile`, `AGProRow`, `AGPillLabel`, hierarchical SF Symbols, glass toast) | UI |
+| `src/app/AGVisualWidgets.h,.m` | Live throughput sparkline area graph (`AGSparklineView`) and horizontal RF/RTT/CCA meter bar (`AGSignalBarView`) | UI |
 | `src/app/AGAppDataStore.h,.m` | Centralized foreground state store & notification bus (zero background polling) | UI |
 | `src/app/AGFlowPipelineView.h,.m` | Animated `CoreGraphics`/`CAShapeLayer` 3-node signal flow visualizer (`Uplink -> AirGate Core -> Clients`) with IPv4/country badges | UI |
 | `src/app/AGGatewayViewController.h,.m` | Tab 1: Gateway command center (hero controls, live pipeline, uplink mode switcher, 2x2 quick controls grid, connected clients preview) | UI |

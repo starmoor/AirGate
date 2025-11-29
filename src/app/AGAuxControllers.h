@@ -4,12 +4,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Kernel PF Active Connections / NAT State Table Inspector.
-@interface AGSessionsController : UITableViewController
+/// Kernel PF Active NAT Sessions Inspector (Card-Canvas + Search + Proto Filter).
+@interface AGSessionsController : UIViewController
 @end
 
-/// On-demand Nearby Wi-Fi AP & Channel Congestion Radar.
-@interface AGWiFiRadarController : UITableViewController
+/// On-demand Nearby Wi-Fi AP & Channel Congestion Radar (Visual Signal & Density Bars).
+@interface AGWiFiRadarController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

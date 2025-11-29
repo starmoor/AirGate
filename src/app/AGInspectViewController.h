@@ -4,8 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Tab 3: Traffic, Capture & Interception Studio (PCAP, DNS/TLS SNI Snooping, MITM, DNS Override, DNAT, PCAP Files).
-@interface AGInspectViewController : UITableViewController
+/// Tab 3: Apple Pro Traffic, Capture & Interception Studio (Card-Canvas layout).
+@interface AGInspectViewController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

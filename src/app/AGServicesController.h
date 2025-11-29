@@ -4,10 +4,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Gateway Advanced Services & XNU Kernel Tuning:
-/// NAT-PMP/PCP, UPnP IGD, VPN Subnet Router, USB WAN Travel Router, Local .lan DNS, IPv6 Gateway,
-/// Lock-Screen Wi-Fi Keep-Alive, and XNU TCP/IP sysctl parameters.
-@interface AGServicesController : UITableViewController
+/// Pro Card-Canvas Gateway Services & XNU Kernel Tuning Console.
+@interface AGServicesController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

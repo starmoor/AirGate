@@ -6,15 +6,16 @@
 #import "AGInterfaceDetailController.h"
 #import "AGRpcClient.h"
 
-@interface AGNetworkViewController () <UITableViewDataSource, UITableViewDelegate>
+@interface AGNetworkViewController ()
 @property (nonatomic, strong) UISegmentedControl *segment;
-@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
+@property (nonatomic, strong) UIStackView *stack;
 
 @property (nonatomic, strong) NSArray<NSDictionary *> *primaryIfaces;
 @property (nonatomic, strong) NSArray<NSDictionary *> *systemIfaces;
 @property (nonatomic, strong) NSArray<NSDictionary *> *idleIfaces;
-@property (nonatomic, assign) BOOL showSystemIfaces;
+@property (nonatomic, assign) BOOL showMoreIfaces;
 @end
 
 @implementation AGNetworkViewController
@@ -33,72 +34,167 @@
     [self.segment addTarget:self action:@selector(segmentChanged) forControlEvents:UIControlEventValueChanged];
     self.navigationItem.titleView = self.segment;
 
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"]
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithImage:AGProSymbol(@"arrow.clockwise", 16, UIImageSymbolWeightMedium, [AGTheme accentBlue])
                                                                               style:UIBarButtonItemStylePlain
                                                                              target:self
                                                                              action:@selector(manualRefresh)];
 
-    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
-    self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.tableView.backgroundColor = [AGTheme canvasColor];
-    self.tableView.dataSource = self;
-    self.tableView.delegate = self;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 68;
-    [self.view addSubview:self.tableView];
+    self.scrollView = [[UIScrollView alloc] init];
+    self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scrollView.alwaysBounceVertical = YES;
+    self.scrollView.showsVerticalScrollIndicator = NO;
+    [self.view addSubview:self.scrollView];
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
-    self.tableView.refreshControl = self.refreshControl;
+    self.scrollView.refreshControl = self.refreshControl;
+
+    self.stack = [[UIStackView alloc] init];
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 16;
+    [self.scrollView addSubview:self.stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.scrollView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [self.stack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:12],
+        [self.stack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16],
+        [self.stack.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16],
+        [self.stack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-28],
     ]];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onStoreUpdated)
                                                  name:AGDataStoreDidUpdateNotification
                                                object:nil];
-    [self rebuildInterfaceBuckets];
+    [self render];
 }
 
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-}
+- (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [[AGAppDataStore shared] refreshAllWithCompletion:nil];
 }
 
-- (void)manualRefresh {
-    [[AGAppDataStore shared] refreshAllWithCompletion:nil];
-}
+- (void)manualRefresh { [[AGAppDataStore shared] refreshAllWithCompletion:nil]; }
 
 - (void)segmentChanged {
     [AGTheme hapticLight];
-    [self.tableView reloadData];
+    [self render];
 }
 
 - (void)onStoreUpdated {
     [self.refreshControl endRefreshing];
-    [self rebuildInterfaceBuckets];
-    [self.tableView reloadData];
+    [self render];
 }
 
-- (void)rebuildInterfaceBuckets {
+- (void)render {
+    for (UIView *v in self.stack.arrangedSubviews) {
+        [self.stack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    if (self.segment.selectedSegmentIndex == 0) {
+        [self renderClients];
+    } else {
+        [self renderInterfaces];
+    }
+}
+
+#pragma mark - Clients View
+
+- (void)renderClients {
+    NSArray<NSDictionary *> *clients = [AGAppDataStore shared].clients;
+    NSInteger blocked = 0;
+    uint64_t totalBps = 0;
+    for (NSDictionary *c in clients) {
+        if ([c[@"blocked"] boolValue]) blocked++;
+        totalBps += [c[@"rx_bps"] unsignedLongLongValue] + [c[@"tx_bps"] unsignedLongLongValue];
+    }
+
+    AGMetricTile *m1 = [[AGMetricTile alloc] init];
+    [m1 configureEyebrow:AGL(@"在线设备", @"ONLINE") value:[NSString stringWithFormat:@"%lu", (unsigned long)clients.count] subtitle:nil accent:[AGTheme accentBlue]];
+    AGMetricTile *m2 = [[AGMetricTile alloc] init];
+    [m2 configureEyebrow:AGL(@"已拦截", @"BLOCKED") value:[NSString stringWithFormat:@"%ld", (long)blocked] subtitle:nil accent:(blocked > 0 ? [AGTheme accentRose] : [AGTheme textSecondary])];
+    AGMetricTile *m3 = [[AGMetricTile alloc] init];
+    [m3 configureEyebrow:AGL(@"合计速率", @"THROUGHPUT") value:(totalBps > 0 ? AGFormatSpeed(totalBps) : @"--") subtitle:nil accent:[AGTheme accentEmerald]];
+
+    UIStackView *kpiRow = [[UIStackView alloc] initWithArrangedSubviews:@[m1, m2, m3]];
+    kpiRow.axis = UILayoutConstraintAxisHorizontal;
+    kpiRow.distribution = UIStackViewDistributionFillEqually;
+    kpiRow.spacing = 10;
+    [self.stack addArrangedSubview:kpiRow];
+
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"接入终端", @"HOTSPOT DEVICES") actionTitle:nil target:nil action:nil]];
+
+    AGCardView *card = [[AGCardView alloc] init];
+    UIStackView *list = [[UIStackView alloc] init];
+    list.translatesAutoresizingMaskIntoConstraints = NO;
+    list.axis = UILayoutConstraintAxisVertical;
+    [card addSubview:list];
+    [NSLayoutConstraint activateConstraints:@[
+        [list.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+        [list.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [list.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [list.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+    ]];
+
+    if (clients.count == 0) {
+        UILabel *empty = [[UILabel alloc] init];
+        empty.translatesAutoresizingMaskIntoConstraints = NO;
+        empty.text = AGL(@"暂无已连接的热点设备", @"No hotspot clients connected");
+        empty.font = [AGTheme fontBody:14.0 weight:UIFontWeightMedium];
+        empty.textColor = [AGTheme textTertiary];
+        empty.textAlignment = NSTextAlignmentCenter;
+        UIView *wrap = [[UIView alloc] init];
+        [wrap addSubview:empty];
+        [NSLayoutConstraint activateConstraints:@[
+            [empty.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:28],
+            [empty.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-28],
+            [empty.centerXAnchor constraintEqualToAnchor:wrap.centerXAnchor],
+        ]];
+        [list addArrangedSubview:wrap];
+    } else {
+        for (NSUInteger i = 0; i < clients.count; i++) {
+            NSDictionary *c = clients[i];
+            BOOL blk = [c[@"blocked"] boolValue];
+            NSString *name = [c[@"alias"] length] ? c[@"alias"] : ([c[@"hostname"] length] ? c[@"hostname"] : ([c[@"vendor"] length] ? c[@"vendor"] : (c[@"ip"] ?: @"")));
+            NSString *ip = c[@"ip"] ?: @"";
+            NSString *mac = c[@"mac"] ?: @"";
+            uint64_t rx = [c[@"rx_bps"] unsignedLongLongValue];
+            uint64_t tx = [c[@"tx_bps"] unsignedLongLongValue];
+            NSString *sub = mac.length ? [NSString stringWithFormat:@"%@  %@", ip, mac] : ip;
+            NSString *val = blk ? AGL(@"已拦截", @"Blocked") : ((rx + tx > 0) ? AGFormatSpeed(rx + tx) : nil);
+
+            AGProRow *row = [AGProRow rowWithTitle:name
+                                          subtitle:sub
+                                            symbol:(blk ? @"hand.raised.fill" : @"laptopcomputer.and.iphone")
+                                       symbolColor:(blk ? [AGTheme accentRose] : [AGTheme accentBlue])
+                                             value:val
+                                       showChevron:YES
+                                       showDivider:(i + 1 < clients.count)];
+            if (blk) row.valueLabel.textColor = [AGTheme accentRose];
+            row.tag = (NSInteger)i;
+            [row addTarget:self action:@selector(clientRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+            [list addArrangedSubview:row];
+        }
+    }
+    [self.stack addArrangedSubview:card];
+}
+
+#pragma mark - Interfaces View
+
+- (void)rebuildBuckets {
     AGAppDataStore *store = [AGAppDataStore shared];
     NSString *resolved = store.gatewayStatus[@"effective_uplink"] ?: store.gatewayStatus[@"resolved_uplink"];
-    NSMutableArray *b0 = [NSMutableArray array];
-    NSMutableArray *b1 = [NSMutableArray array];
-    NSMutableArray *b2 = [NSMutableArray array];
+    NSMutableArray *b0 = [NSMutableArray array], *b1 = [NSMutableArray array], *b2 = [NSMutableArray array];
     for (NSDictionary *iface in store.interfaces) {
-        NSInteger bucket = AGAdapterGroupBucket(iface, resolved);
-        if (bucket == 0) [b0 addObject:iface];
-        else if (bucket == 1) [b1 addObject:iface];
+        NSInteger b = AGAdapterGroupBucket(iface, resolved);
+        if (b == 0) [b0 addObject:iface];
+        else if (b == 1) [b1 addObject:iface];
         else [b2 addObject:iface];
     }
     self.primaryIfaces = b0;
@@ -106,174 +202,123 @@
     self.idleIfaces = b2;
 }
 
-#pragma mark - Table Data Source
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    if (self.segment.selectedSegmentIndex == 0) return 1;
-    return self.showSystemIfaces ? 3 : 2;
-}
-
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (self.segment.selectedSegmentIndex == 0) {
-        NSUInteger cnt = [AGAppDataStore shared].clients.count;
-        return [NSString stringWithFormat:AGL(@"已连接设备 (%lu)", @"CONNECTED CLIENTS (%lu)"), (unsigned long)cnt];
-    }
-    if (section == 0) return AGL(@"主要网络接口", @"PRIMARY INTERFACES");
-    if (!self.showSystemIfaces) return AGL(@"更多接口", @"MORE");
-    if (section == 1) return [NSString stringWithFormat:AGL(@"系统后台通道 (%lu)", @"SYSTEM CHANNELS (%lu)"), (unsigned long)self.systemIfaces.count];
-    return [NSString stringWithFormat:AGL(@"空闲 / 未配置 (%lu)", @"IDLE / UNCONFIGURED (%lu)"), (unsigned long)self.idleIfaces.count];
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (self.segment.selectedSegmentIndex == 0) {
-        NSUInteger c = [AGAppDataStore shared].clients.count;
-        return c > 0 ? (NSInteger)c : 1;
-    }
-    if (section == 0) return (NSInteger)self.primaryIfaces.count;
-    if (!self.showSystemIfaces) return 1;
-    if (section == 1) return (NSInteger)self.systemIfaces.count;
-    return (NSInteger)self.idleIfaces.count;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (self.segment.selectedSegmentIndex == 0) {
-        return [self clientCellAtIndexPath:indexPath];
-    }
-    if (!self.showSystemIfaces && indexPath.section == 1) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
-        cell.backgroundColor = [AGTheme cardColor];
-        cell.textLabel.text = AGL(@"展开系统与空闲接口", @"Show System & Idle Interfaces");
-        cell.textLabel.textColor = [AGTheme accentBlue];
-        cell.textLabel.font = [AGTheme fontRounded:14.5 weight:UIFontWeightSemibold];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)(self.systemIfaces.count + self.idleIfaces.count)];
-        cell.detailTextLabel.font = [AGTheme fontMono:13.0 weight:UIFontWeightMedium];
-        return cell;
-    }
-    NSArray<NSDictionary *> *list = (indexPath.section == 0) ? self.primaryIfaces
-                                  : (indexPath.section == 1 ? self.systemIfaces : self.idleIfaces);
-    return [self interfaceCellForInfo:list[(NSUInteger)indexPath.row]];
-}
-
-- (UITableViewCell *)clientCellAtIndexPath:(NSIndexPath *)indexPath {
-    NSArray<NSDictionary *> *clients = [AGAppDataStore shared].clients;
-    if (clients.count == 0) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-        cell.backgroundColor = [AGTheme cardColor];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = AGL(@"暂无已连接的热点设备", @"No hotspot clients connected");
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [AGTheme textTertiary];
-        cell.textLabel.font = [AGTheme fontBody:14.0 weight:UIFontWeightMedium];
-        return cell;
-    }
-
-    NSDictionary *c = clients[(NSUInteger)indexPath.row];
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.backgroundColor = [AGTheme cardColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-
-    BOOL blocked = [c[@"blocked"] boolValue];
-    NSString *alias = c[@"alias"] ?: @"";
-    NSString *host = c[@"hostname"] ?: @"";
-    NSString *vendor = c[@"vendor"] ?: @"";
-    NSString *ip = c[@"ip"] ?: @"";
-    NSString *mac = c[@"mac"] ?: @"";
-    NSString *name = alias.length ? alias : (host.length ? host : (vendor.length ? vendor : ip));
-
-    UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightSemibold];
-    cell.imageView.image = [UIImage systemImageNamed:(blocked ? @"hand.raised.fill" : @"laptopcomputer.and.iphone") withConfiguration:icfg];
-    cell.imageView.tintColor = blocked ? [AGTheme accentRose] : [AGTheme accentBlue];
-
-    cell.textLabel.text = blocked ? [NSString stringWithFormat:@"%@ · %@", name, AGL(@"已拦截", @"Blocked")] : name;
-    cell.textLabel.font = [AGTheme fontBody:15.0 weight:UIFontWeightSemibold];
-    cell.textLabel.textColor = blocked ? [AGTheme accentRose] : [AGTheme textPrimary];
-
-    uint64_t rxBps = [c[@"rx_bps"] unsignedLongLongValue];
-    uint64_t txBps = [c[@"tx_bps"] unsignedLongLongValue];
-    NSMutableString *sub = [NSMutableString stringWithFormat:@"%@  %@", ip, mac.length ? mac : @""];
-    if (rxBps + txBps > 0) {
-        [sub appendFormat:@"\n↓ %@  ↑ %@", AGFormatSpeed(rxBps), AGFormatSpeed(txBps)];
-    }
-    cell.detailTextLabel.text = sub;
-    cell.detailTextLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightRegular];
-    cell.detailTextLabel.textColor = [AGTheme textSecondary];
-    cell.detailTextLabel.numberOfLines = 2;
-    return cell;
-}
-
-- (UITableViewCell *)interfaceCellForInfo:(NSDictionary *)iface {
+- (AGCardView *)makeInterfaceCardForList:(NSArray<NSDictionary *> *)list tagOffset:(NSInteger)tagOffset {
     AGAppDataStore *store = [AGAppDataStore shared];
     NSString *resolved = store.gatewayStatus[@"effective_uplink"] ?: store.gatewayStatus[@"resolved_uplink"];
     BOOL hsActive = [store.gatewayStatus[@"hotspot_active"] boolValue];
 
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-    cell.backgroundColor = [AGTheme cardColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    AGCardView *card = [[AGCardView alloc] init];
+    UIStackView *v = [[UIStackView alloc] init];
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    v.axis = UILayoutConstraintAxisVertical;
+    [card addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+        [v.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+        [v.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [v.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+        [v.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+    ]];
 
-    NSString *name = iface[@"name"] ?: @"";
-    NSString *kind = iface[@"kind"] ?: @"other";
-    NSString *v4 = iface[@"ipv4"] ?: @"";
-    BOOL up = [iface[@"up"] boolValue] && [iface[@"running"] boolValue];
-    BOOL isUplink = resolved.length && [name isEqualToString:resolved];
+    for (NSUInteger i = 0; i < list.count; i++) {
+        NSDictionary *iface = list[i];
+        NSString *name = iface[@"name"] ?: @"";
+        NSString *kind = iface[@"kind"] ?: @"other";
+        NSString *v4 = iface[@"ipv4"] ?: @"";
+        BOOL up = [iface[@"up"] boolValue] && [iface[@"running"] boolValue];
+        BOOL isUplink = resolved.length && [name isEqualToString:resolved];
 
-    NSString *sym = @"network";
-    UIColor *tint = up ? [AGTheme accentBlue] : [AGTheme textTertiary];
-    if ([kind isEqualToString:@"wifi"]) sym = @"wifi";
-    else if ([kind isEqualToString:@"vpn"]) { sym = @"lock.shield.fill"; tint = up ? [AGTheme accentViolet] : [AGTheme textTertiary]; }
-    else if ([kind isEqualToString:@"usb"]) { sym = @"cable.connector"; tint = up ? [AGTheme accentCyan] : [AGTheme textTertiary]; }
-    else if ([kind isEqualToString:@"cellular"]) { sym = @"antenna.radiowaves.left.and.right"; tint = up ? [AGTheme accentEmerald] : [AGTheme textTertiary]; }
-    else if ([kind isEqualToString:@"bridge"] || [kind isEqualToString:@"ap"]) { sym = @"personalhotspot"; tint = hsActive ? [AGTheme accentEmerald] : [AGTheme textTertiary]; }
+        NSString *sym = @"network";
+        UIColor *tint = up ? [AGTheme accentBlue] : [AGTheme textTertiary];
+        if ([kind isEqualToString:@"wifi"]) sym = @"wifi";
+        else if ([kind isEqualToString:@"vpn"]) { sym = @"lock.shield.fill"; tint = up ? [AGTheme accentViolet] : [AGTheme textTertiary]; }
+        else if ([kind isEqualToString:@"usb"]) { sym = @"cable.connector"; tint = up ? [AGTheme accentCyan] : [AGTheme textTertiary]; }
+        else if ([kind isEqualToString:@"cellular"]) { sym = @"antenna.radiowaves.left.and.right"; tint = up ? [AGTheme accentEmerald] : [AGTheme textTertiary]; }
+        else if ([kind isEqualToString:@"bridge"] || [kind isEqualToString:@"ap"]) { sym = @"personalhotspot"; tint = hsActive ? [AGTheme accentEmerald] : [AGTheme textTertiary]; }
 
-    UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
-    cell.imageView.image = [UIImage systemImageNamed:sym withConfiguration:icfg];
-    cell.imageView.tintColor = tint;
+        NSString *tag = AGIPv4DiagnosticTag(v4, AGAppIsZh(), NO);
+        NSString *sub = [NSString stringWithFormat:@"%@ · %@%@", name, v4.length ? v4 : @"--", tag.length ? [NSString stringWithFormat:@" [%@]", tag] : @""];
+        NSString *rightVal = isUplink ? AGL(@"当前出口", @"Uplink") : (up ? @"UP" : @"DOWN");
 
-    NSString *role = AGAdapterRoleBadge(iface, resolved, hsActive);
-    cell.textLabel.text = isUplink
-        ? [NSString stringWithFormat:@"%@ · %@", AGAdapterDisplayName(iface), AGL(@"当前出口", @"Uplink")]
-        : AGAdapterDisplayName(iface);
-    cell.textLabel.font = [AGTheme fontBody:15.0 weight:UIFontWeightSemibold];
-    cell.textLabel.textColor = isUplink ? [AGTheme accentEmerald] : [AGTheme textPrimary];
-
-    NSString *tag = AGIPv4DiagnosticTag(v4, AGAppIsZh(), NO);
-    NSMutableString *sub = [NSMutableString stringWithFormat:@"%@  %@", name, v4.length ? v4 : @"--"];
-    if (tag.length) [sub appendFormat:@" [%@]", tag];
-    if (role.length) [sub appendFormat:@" · %@", role];
-    uint64_t rx = [iface[@"rx_bytes"] unsignedLongLongValue];
-    uint64_t tx = [iface[@"tx_bytes"] unsignedLongLongValue];
-    if (rx + tx > 0) {
-        [sub appendFormat:@"\n↓ %@  ↑ %@", AGFormatBytes(rx), AGFormatBytes(tx)];
+        AGProRow *row = [AGProRow rowWithTitle:AGAdapterDisplayName(iface)
+                                      subtitle:sub
+                                        symbol:sym
+                                   symbolColor:tint
+                                         value:rightVal
+                                   showChevron:YES
+                                   showDivider:(i + 1 < list.count)];
+        if (isUplink) row.valueLabel.textColor = [AGTheme accentEmerald];
+        row.tag = tagOffset + (NSInteger)i;
+        [row addTarget:self action:@selector(interfaceRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [v addArrangedSubview:row];
     }
-    cell.detailTextLabel.text = sub;
-    cell.detailTextLabel.font = [AGTheme fontMono:11.5 weight:UIFontWeightRegular];
-    cell.detailTextLabel.textColor = [AGTheme textSecondary];
-    cell.detailTextLabel.numberOfLines = 2;
-    return cell;
+    return card;
 }
 
-#pragma mark - Selection & Actions
+- (void)renderInterfaces {
+    [self rebuildBuckets];
 
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.segment.selectedSegmentIndex == 0) {
-        NSArray<NSDictionary *> *clients = [AGAppDataStore shared].clients;
-        if (clients.count == 0) return;
-        [self presentClientActions:clients[(NSUInteger)indexPath.row]];
-        return;
+    [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"主要接口", @"PRIMARY INTERFACES") actionTitle:nil target:nil action:nil]];
+    if (self.primaryIfaces.count > 0) {
+        [self.stack addArrangedSubview:[self makeInterfaceCardForList:self.primaryIfaces tagOffset:0]];
     }
-    if (!self.showSystemIfaces && indexPath.section == 1) {
-        self.showSystemIfaces = YES;
-        [self.tableView reloadData];
-        return;
+
+    if (!self.showMoreIfaces) {
+        AGCardView *more = [[AGCardView alloc] init];
+        AGProRow *row = [AGProRow rowWithTitle:AGL(@"展开系统与空闲接口", @"Show System & Idle Channels")
+                                      subtitle:nil
+                                        symbol:@"ellipsis.circle"
+                                   symbolColor:[AGTheme textSecondary]
+                                         value:[NSString stringWithFormat:@"%lu", (unsigned long)(self.systemIfaces.count + self.idleIfaces.count)]
+                                   showChevron:YES
+                                   showDivider:NO];
+        [row addTarget:self action:@selector(expandMoreInterfaces) forControlEvents:UIControlEventTouchUpInside];
+        [more addSubview:row];
+        [NSLayoutConstraint activateConstraints:@[
+            [row.topAnchor constraintEqualToAnchor:more.topAnchor constant:2],
+            [row.leadingAnchor constraintEqualToAnchor:more.leadingAnchor],
+            [row.trailingAnchor constraintEqualToAnchor:more.trailingAnchor],
+            [row.bottomAnchor constraintEqualToAnchor:more.bottomAnchor constant:-2],
+        ]];
+        [self.stack addArrangedSubview:more];
+    } else {
+        if (self.systemIfaces.count > 0) {
+            [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"系统后台通道", @"SYSTEM CHANNELS") actionTitle:nil target:nil action:nil]];
+            [self.stack addArrangedSubview:[self makeInterfaceCardForList:self.systemIfaces tagOffset:1000]];
+        }
+        if (self.idleIfaces.count > 0) {
+            [self.stack addArrangedSubview:[AGTheme makeSectionHeaderRow:AGL(@"空闲 / 未配置", @"IDLE / UNCONFIGURED") actionTitle:nil target:nil action:nil]];
+            [self.stack addArrangedSubview:[self makeInterfaceCardForList:self.idleIfaces tagOffset:2000]];
+        }
     }
-    NSArray<NSDictionary *> *list = (indexPath.section == 0) ? self.primaryIfaces
-                                  : (indexPath.section == 1 ? self.systemIfaces : self.idleIfaces);
-    NSDictionary *iface = list[(NSUInteger)indexPath.row];
-    AGInterfaceDetailController *vc = [[AGInterfaceDetailController alloc] initWithInterfaceInfo:iface];
-    [self.navigationController pushViewController:vc animated:YES];
 }
 
-- (void)presentClientActions:(NSDictionary *)client {
+#pragma mark - Actions
+
+- (void)expandMoreInterfaces {
+    [AGTheme hapticLight];
+    self.showMoreIfaces = YES;
+    [self render];
+}
+
+- (void)interfaceRowTapped:(AGProRow *)sender {
+    [AGTheme hapticLight];
+    NSDictionary *iface = nil;
+    if (sender.tag < 1000 && sender.tag < (NSInteger)self.primaryIfaces.count) {
+        iface = self.primaryIfaces[(NSUInteger)sender.tag];
+    } else if (sender.tag >= 1000 && sender.tag < 2000 && (sender.tag - 1000) < (NSInteger)self.systemIfaces.count) {
+        iface = self.systemIfaces[(NSUInteger)(sender.tag - 1000)];
+    } else if (sender.tag >= 2000 && (sender.tag - 2000) < (NSInteger)self.idleIfaces.count) {
+        iface = self.idleIfaces[(NSUInteger)(sender.tag - 2000)];
+    }
+    if (!iface) return;
+    [self.navigationController pushViewController:[[AGInterfaceDetailController alloc] initWithInterfaceInfo:iface] animated:YES];
+}
+
+- (void)clientRowTapped:(AGProRow *)sender {
+    NSArray<NSDictionary *> *clients = [AGAppDataStore shared].clients;
+    if (sender.tag < 0 || sender.tag >= (NSInteger)clients.count) return;
+    [AGTheme hapticLight];
+    NSDictionary *client = clients[(NSUInteger)sender.tag];
     NSString *ip = client[@"ip"] ?: @"";
     NSString *mac = client[@"mac"] ?: @"";
     NSString *alias = client[@"alias"] ?: @"";
@@ -284,103 +329,46 @@
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:name
                                                                    message:[NSString stringWithFormat:@"%@\n%@", ip, mac]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
-
     if (mac.length > 0) {
         [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"设置设备备注", @"Rename Alias") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptRenameClient:mac currentAlias:alias];
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"设备备注", @"Alias") message:mac preferredStyle:UIAlertControllerStyleAlert];
+            [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = alias; tf.placeholder = AGL(@"留空清除", @"Empty to clear"); }];
+            [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+            [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *b) {
+                AGRpcAsync(@"clients.rename", @{ @"mac": mac, @"alias": ac.textFields.firstObject.text ?: @"" }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+                    if (err) [AGTheme showToast:err inView:self.view isError:YES];
+                    else [[AGAppDataStore shared] refreshAllWithCompletion:nil];
+                });
+            }]];
+            [self presentViewController:ac animated:YES completion:nil];
         }]];
         [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"绑定静态 DHCP IP", @"Pin Static DHCP IP") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self pinStaticDhcpForMac:mac ip:ip name:name];
+            AGRpcAsync(@"dhcp.static.add", @{ @"mac": mac, @"ip": ip, @"name": name }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+                [AGTheme showToast:(err ?: AGL(@"已绑定静态 DHCP", @"Static DHCP pinned")) inView:self.view isError:(err != nil)];
+            });
         }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"发送 Wake-on-LAN 唤醒", @"Send Wake-on-LAN") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            AGRpcAsync(@"network.wol", @{ @"mac": mac, @"interface": @"bridge100" }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
-                [AGTheme showToast:(err ?: AGL(@"已发送魔术包", @"Magic packet sent")) inView:self.view isError:(err != nil)];
+        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"发送 Wake-on-LAN", @"Send Wake-on-LAN") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            AGRpcAsync(@"network.wol", @{ @"mac": mac, @"interface": @"bridge100" }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
+                [AGTheme showToast:(err ?: AGL(@"魔术包已发送", @"Magic packet sent")) inView:self.view isError:(err != nil)];
             });
         }]];
     }
-
     if (ip.length > 0) {
-        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"配置 MITM 透明转发", @"MITM Transparent Redirect") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptMitmForClientIP:ip];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP 地址", @"Copy IP Address") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"复制 IP 地址", @"Copy IP") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [UIPasteboard generalPasteboard].string = ip;
             [AGTheme showToast:AGL(@"已复制 IP", @"IP Copied") inView:self.view isError:NO];
         }]];
-        NSString *blkTitle = blocked ? AGL(@"解除拦截", @"Unblock Client") : AGL(@"拦截此设备流量", @"Block Client");
-        [sheet addAction:[UIAlertAction actionWithTitle:blkTitle
+        [sheet addAction:[UIAlertAction actionWithTitle:(blocked ? AGL(@"解除拦截", @"Unblock") : AGL(@"拦截该设备", @"Block Client"))
                                                   style:(blocked ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive)
                                                 handler:^(UIAlertAction *a) {
-            NSString *method = blocked ? @"clients.unblock" : @"clients.block";
-            AGRpcAsync(method, @{ @"ip": ip }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
+            AGRpcAsync(blocked ? @"clients.unblock" : @"clients.block", @{ @"ip": ip }, ^(NSDictionary *r, NSDictionary *raw, NSString *err) {
                 if (err) [AGTheme showToast:err inView:self.view isError:YES];
-                else {
-                    [AGTheme hapticSuccess];
-                    [[AGAppDataStore shared] refreshAllWithCompletion:nil];
-                }
+                else { [AGTheme hapticSuccess]; [[AGAppDataStore shared] refreshAllWithCompletion:nil]; }
             });
         }]];
     }
-
     [sheet addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)promptRenameClient:(NSString *)mac currentAlias:(NSString *)currentAlias {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"设备备注", @"Client Alias")
-                                                                message:mac
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.text = currentAlias;
-        tf.placeholder = AGL(@"留空则清除备注", @"Leave empty to clear");
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"保存", @"Save") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *val = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-        AGRpcAsync(@"clients.rename", @{ @"mac": mac, @"alias": val }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
-            if (err) [AGTheme showToast:err inView:self.view isError:YES];
-            else [[AGAppDataStore shared] refreshAllWithCompletion:nil];
-        });
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)pinStaticDhcpForMac:(NSString *)mac ip:(NSString *)ip name:(NSString *)name {
-    AGRpcAsync(@"dhcp.static.add", @{ @"mac": mac, @"ip": ip, @"name": name ?: @"" }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
-        [AGTheme showToast:(err ?: AGL(@"已绑定静态 DHCP IP", @"Static DHCP lease pinned")) inView:self.view isError:(err != nil)];
-    });
-}
-
-- (void)promptMitmForClientIP:(NSString *)clientIP {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:AGL(@"MITM 透明转发", @"MITM Redirect")
-                                                                message:[NSString stringWithFormat:@"%@ (80, 443)", clientIP]
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = AGL(@"目标代理主机 IP (如 192.168.1.10)", @"Target host IP (e.g. 192.168.1.10)");
-        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-    }];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = AGL(@"目标端口 (如 8888)", @"Target port (e.g. 8888)");
-        tf.text = @"8888";
-        tf.keyboardType = UIKeyboardTypeNumberPad;
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [ac addAction:[UIAlertAction actionWithTitle:AGL(@"应用", @"Apply") style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSString *host = ac.textFields[0].text ?: @"";
-        NSInteger port = [ac.textFields[1].text integerValue];
-        if (host.length == 0 || port <= 0) return;
-        NSDictionary *rule = @{
-            @"client_ip": clientIP,
-            @"proto": @"tcp",
-            @"dst_ports": @[@80, @443],
-            @"target_host": host,
-            @"target_port": @(port),
-        };
-        AGRpcAsync(@"redirect.set", @{ @"rules": @[rule] }, ^(NSDictionary *res, NSDictionary *raw, NSString *err) {
-            [AGTheme showToast:(err ?: AGL(@"已启用透明转发", @"MITM redirect active")) inView:self.view isError:(err != nil)];
-        });
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end
