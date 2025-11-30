@@ -14,12 +14,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// uplink config cleanly when unplugged.
 @interface AGUsbWanWatcher : NSObject
 
-@property (nonatomic, readonly) BOOL enabled;
-@property (nonatomic, readonly) BOOL engaged;
-@property (nonatomic, weak, nullable) AGBridgeManager *bridgeManager;
-@property (nonatomic, weak, nullable) AGHotspotController *hotspotController;
-@property (nonatomic, copy, nullable) void (^onConfigMutated)(NSDictionary *updatedConfig);
-@property (nonatomic, copy, nullable) void (^onEvent)(NSString *eventType, NSDictionary *data);
+@property (atomic, readonly) BOOL enabled;
+@property (atomic, readonly) BOOL engaged;
+@property (atomic, weak, nullable) AGBridgeManager *bridgeManager;
+@property (atomic, weak, nullable) AGHotspotController *hotspotController;
+@property (atomic, copy, nullable) void (^onConfigMutated)(NSDictionary *updatedConfig);
+@property (atomic, copy, nullable) void (^onEvent)(NSString *eventType, NSDictionary *data);
 
 - (void)applyConfig:(NSDictionary *)config;
 - (void)stop;

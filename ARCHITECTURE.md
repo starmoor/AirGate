@@ -16,13 +16,19 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/hooks/wifi/WiFiHook.x` | Thin `wifid` hook: suppress SoftAP/MIS STA disassociation (`0x3ef`) and concurrency primary-rank demotion (`__WiFiDeviceManagerSetInterfaceRank`) | iOS hook |
 | `src/hooks/mis/MISHook.x` | Thin `misd` hook: uplink override, offline-cellular & AirplaneMode bypass (`SCPreferencesGetValue` + CT status/callback), max-hosts | iOS hook |
 | `src/daemon/main.m` | `airgated` entry point, signal handling, module lifecycle | Daemon |
-| `src/daemon/AGRpcServer.h,.m` | Event-driven Unix socket JSON-RPC 2.0 server | Daemon |
+| `src/daemon/AGRpcServer.h,.m` | Concurrent Unix socket JSON-RPC 2.0 server, NDJSON framing, event pub/sub, handler dispatch table, `rpc.methods` introspection, typed param helpers | Daemon |
+| `src/daemon/AGRpcHandlers+System.m` | RPC handlers for `system.*`, `rpc.methods`, `config.*`, `gateway.*`, `hotspot.*`, `failover.*`, `power.*`, `wifi.keepalive.*`, `events.subscribe`, runtime config apply | Daemon |
+| `src/daemon/AGRpcHandlers+Network.m` | RPC handlers for `network.*`, `bridge.*`, `route.static.*`, `arp.static.*`, `interface.*`, `dhcp.*`, `wifi.*`, `cellular.radio`, `lan.*` | Daemon |
+| `src/daemon/AGRpcHandlers+Services.m` | RPC handlers for `pf.*`, `clients.*`, `telemetry.*`, `redirect.*`, `dns_override.*`, `forward.*`, `capture.*`, `dns_snoop.*`, `tls_snoop.*`, `mdns.*`, `subnet_router.*`, `natpmp.*`, `upnp.*`, `usb_wan.*`, `local_dns.*`, `ipv6_gateway.*` | Daemon |
 | `src/daemon/AGNetworkMonitor.h,.m` | Bridge ARP clients, gateway status, `IP_BOUND_IF` probe, MTU ioctl | Daemon |
 | `src/daemon/AGNetTools.h,.m` | Classic net tools: IPv4 routes, `route get`, DNS show/flush, link up/down, ARP neighbors, multi-uplink probe | Daemon |
-| `src/daemon/AGNetConfigManager.h,.m` | Persistent static IPv4 routes (`PF_ROUTE`), static ARP, interface MAC override (`SIOCSIFLLADDR`), DHCP client control (`SystemConfiguration`), hotspot static DHCP leases (`bootpd`) | Daemon |
+| `src/daemon/AGNetConfigManager.h,.m` | Facade for persistent network config + interface MAC override (`SIOCSIFLLADDR`) | Daemon |
+| `src/daemon/AGRouteArpManager.h,.m` | Persistent static IPv4 routes (`PF_ROUTE`) & static ARP bindings with canonical dirty tracking | Daemon |
+| `src/daemon/AGDhcpConfigManager.h,.m` | DHCP client control (`SystemConfiguration` + `SIOCAIFADDR` fallback) & hotspot static DHCP leases (`bootpd`) | Daemon |
 | `src/daemon/AGHotspotController.h,.m` | Personal Hotspot toggle (`Netrb` + `MobileWiFi`) and idle auto-off watcher | Daemon |
-| `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions for iOS SDK | Daemon |
-| `src/daemon/AGPfEngine.h,.m` | `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, static & NAT-PMP port forwarding, VPN inbound subnet router pass + masquerade) | Daemon |
+| `src/daemon/AGRouteCompat.h` | XNU routing & BPF ABI definitions + shared `ROUNDUP` macro for iOS SDK | Daemon |
+| `src/daemon/AGPfEngine.h,.m` | Thread-safe `PacketFilter.framework` PF anchors (client block, MITM `rdr`, DNS hijack, static & NAT-PMP/UPnP port forwarding, VPN inbound subnet router pass + masquerade) | Daemon |
+| `src/daemon/AGPfStateInspector.h,.m` | On-demand `/dev/pf` `DIOCGETSTATES` active state table snapshot & filtering | Daemon |
 | `src/daemon/AGTelemetry.h,.m` | DHCP lease parser, OUI vendor lookup, client aliases, opt-in bridge & per-client BPF telemetry | Daemon |
 | `src/daemon/AGCapture.h,.m` | Opt-in on-demand `/dev/bpf*` pcap file capture and zero-disk live pcap streaming (`capture.stream`) | Daemon |
 | `src/daemon/AGFailoverWatcher.h,.m` | Opt-in uplink health watcher with debounced fallback to backup interface | Daemon |
@@ -33,7 +39,8 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGLocalDnsServer.h,.m` | Opt-in local LAN DNS resolver (`.lan` static hosts + auto-registered static DHCP leases + upstream forwarding, wired via PF `rdr` on `bridge100:53`) | Daemon |
 | `src/daemon/AGIpv6Gateway.h,.m` | Opt-in IPv6 gateway passthrough (upstream `/64` prefix SLAAC Router Advertisements on `bridge100`, NDP proxy, `net.inet6.ip6.forwarding` lifecycle) | Daemon |
 | `src/daemon/AGLanScanner.h,.m` | On-demand LAN alive host scanner (ICMP sweep + kernel ARP harvest, capped at `/24`) and parallel non-blocking TCP port scanner (24 common or custom ranges) | Daemon |
-| `src/daemon/AGUpnpIgdServer.h,.m` | Opt-in UPnP IGD v1 server (SSDP UDP `239.255.255.250:1900` + HTTP/SOAP `WANIPConnection:1`) sharing `AGPfEngine` dynamic port forwards alongside NAT-PMP/PCP | Daemon |
+| `src/daemon/AGUpnpIgdServer.h,.m` | Opt-in UPnP IGD v1 server (SSDP UDP `239.255.255.250:1900` + concurrent HTTP/SOAP `WANIPConnection:1`) sharing `AGPfEngine` dynamic port forwards alongside NAT-PMP/PCP | Daemon |
+| `src/daemon/AGUpnpXml.h,.m` | UPnP IGD XML/SOAP builders, strict XML tag parser, and HTTP framing helpers | Daemon |
 | `src/daemon/AGWifiKeepAlive.h,.m` | Opt-in lock-screen Wi-Fi keep-alive (`off` / `hotspot` / `always`) using IOKit sleep assertions + `MobileWiFi` background/WoW client; auto-suspends on PowerGuard | Daemon |
 | `src/daemon/AGPowerGuard.h,.m` | Event-driven battery & iOS Low Power Mode guard (`IOKit` + Darwin notify); defaults to `system` (follow system) | Daemon |
 | `src/daemon/AGGatewayTuning.h,.m` | XNU kernel TCP/IP & bridge sysctl tuning (TTL, bridge MSS, ECN, TFO, buffers) + stack telemetry & default restore | Daemon |
@@ -45,7 +52,9 @@ AirGate is a modular mobile network gateway subsystem. It decouples the platform
 | `src/daemon/AGNatPmpServer.h,.m` | Opt-in RFC 6886 (NAT-PMP v0) & RFC 6887 (PCP v2 MAP) UDP :5351 automatic port-mapping server backed by `AGPfEngine` dynamic rules | Daemon |
 | `src/daemon/AGUsbWanWatcher.h,.m` | Opt-in event-driven (`SCDynamicStore`) USB Ethernet WAN takeover watcher (NAT or L2 bridge portable router mode, auto-restore on unplug) | Daemon |
 | `src/daemon/AGTopologyBuilder.h,.m` | On-demand smart network topology snapshot & anomaly synthesizer (`network.topology` RPC) | Daemon |
-| `src/cli/main.m` | `airgatectl` CLI (`iproute2`-style + `topology [--mermaid]` + `watch` event stream + `reset` + `--json`) | CLI |
+| `src/cli/main.m` | `airgatectl` entry point, global flags (`--json`, `--brief`, `--help`), standardized exit codes (`0`/`1`/`2`/`3`), `watch` & `capture stream` | CLI |
+| `src/cli/AGCliCommands.h,.m` | Strict CLI subcommand parser (`iproute2`-style + `topology` + `methods` + `reset`) | CLI |
+| `src/cli/AGCliFormatters.h,.m` | Human-readable & JSON output formatters for `airgatectl` | CLI |
 | `src/prefs/AGPrefsController.m` | `AirGatePrefs` Settings bundle (standalone basic controls + reset, zh/en) | UI |
 | `src/app/main.m` | 4-tab `UITabBarController` shell (`Gateway`, `Network`, `Inspect`, `Tools`) with foreground/background telemetry lifecycle | UI |
 | `src/app/AGAppTheme.h,.m` | Apple Pro design system (`AGCardView`, `AGCapsuleToggle`, `AGMetricTile`, `AGProRow`, `AGPillLabel`, hierarchical SF Symbols, glass toast) | UI |

@@ -26,6 +26,7 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
 }
 
 @implementation AGGatewayTuning {
+    dispatch_queue_t _queue;
     NSMutableDictionary<NSString *, NSNumber *> *_defaults;
     NSMutableSet<NSString *> *_modifiedKeys;
 }
@@ -33,14 +34,17 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _queue = dispatch_queue_create("com.starmoor.airgate.gatewaytuning", DISPATCH_QUEUE_SERIAL);
         _defaults = [NSMutableDictionary dictionary];
         _modifiedKeys = [NSMutableSet set];
-        [self captureInitialDefaults];
+        dispatch_sync(_queue, ^{
+            [self captureInitialDefaultsLocked];
+        });
     }
     return self;
 }
 
-- (void)captureInitialDefaults {
+- (void)captureInitialDefaultsLocked {
     const char *keys[] = {
         "net.inet.ip.ttl",
         "net.link.bridge.tso_reduce_mss_forwarding",
@@ -59,7 +63,7 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
     AGLog(@"GatewayTuning captured defaults: %@", _defaults);
 }
 
-- (BOOL)applyKey:(const char *)sysctlName desired:(int)desired unsetValue:(int)unsetVal min:(int)minVal max:(int)maxVal error:(NSError **)error {
+- (BOOL)applyKeyLocked:(const char *)sysctlName desired:(int)desired unsetValue:(int)unsetVal min:(int)minVal max:(int)maxVal error:(NSError **)error {
     NSNumber *defNum = _defaults[@(sysctlName)];
     int target = (desired == unsetVal) ? (defNum ? defNum.intValue : unsetVal) : desired;
     if (desired == unsetVal && !defNum) return YES;
@@ -91,41 +95,45 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
 }
 
 - (BOOL)applyConfig:(NSDictionary *)config error:(NSError **)error {
-    BOOL enabled = [config[@"enabled"] boolValue];
-    if (!enabled) {
-        [self restoreDefaults];
-        return YES;
-    }
+    __block BOOL ok = YES;
+    __block NSError *firstErr = nil;
+    dispatch_sync(_queue, ^{
+        BOOL enabled = [config[@"enabled"] boolValue];
+        if (!enabled) {
+            [self restoreDefaultsLocked];
+            ok = YES;
+            return;
+        }
 
-    NSDictionary *gw = [config[@"gateway"] isKindOfClass:[NSDictionary class]] ? config[@"gateway"] : @{};
-    int ipTtl       = gw[@"ip_ttl"] ? [gw[@"ip_ttl"] intValue] : 0;
-    int mssReduce   = gw[@"bridge_mss_reduce"] ? [gw[@"bridge_mss_reduce"] intValue] : -1;
-    int ecnOut      = gw[@"tcp_ecn_out"] ? [gw[@"tcp_ecn_out"] intValue] : -1;
-    int ecnIn       = gw[@"tcp_ecn_in"] ? [gw[@"tcp_ecn_in"] intValue] : -1;
-    int fastopen    = gw[@"tcp_fastopen"] ? [gw[@"tcp_fastopen"] intValue] : -1;
-    int rcvBufMax   = gw[@"tcp_autorcvbufmax"] ? [gw[@"tcp_autorcvbufmax"] intValue] : 0;
-    int sndBufMax   = gw[@"tcp_autosndbufmax"] ? [gw[@"tcp_autosndbufmax"] intValue] : 0;
+        NSDictionary *gw = [config[@"gateway"] isKindOfClass:[NSDictionary class]] ? config[@"gateway"] : @{};
+        int ipTtl       = gw[@"ip_ttl"] ? [gw[@"ip_ttl"] intValue] : 0;
+        int mssReduce   = gw[@"bridge_mss_reduce"] ? [gw[@"bridge_mss_reduce"] intValue] : -1;
+        int ecnOut      = gw[@"tcp_ecn_out"] ? [gw[@"tcp_ecn_out"] intValue] : -1;
+        int ecnIn       = gw[@"tcp_ecn_in"] ? [gw[@"tcp_ecn_in"] intValue] : -1;
+        int fastopen    = gw[@"tcp_fastopen"] ? [gw[@"tcp_fastopen"] intValue] : -1;
+        int rcvBufMax   = gw[@"tcp_autorcvbufmax"] ? [gw[@"tcp_autorcvbufmax"] intValue] : 0;
+        int sndBufMax   = gw[@"tcp_autosndbufmax"] ? [gw[@"tcp_autosndbufmax"] intValue] : 0;
 
-    NSError *firstErr = nil;
-    NSError *tmpErr = nil;
+        NSError *tmpErr = nil;
 
-    if (![self applyKey:"net.inet.ip.ttl" desired:ipTtl unsetValue:0 min:1 max:255 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.link.bridge.tso_reduce_mss_forwarding" desired:mssReduce unsetValue:-1 min:0 max:512 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.inet.tcp.ecn_initiate_out" desired:ecnOut unsetValue:-1 min:0 max:2 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.inet.tcp.ecn_negotiate_in" desired:ecnIn unsetValue:-1 min:0 max:2 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.inet.tcp.fastopen" desired:fastopen unsetValue:-1 min:0 max:3 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.inet.tcp.autorcvbufmax" desired:rcvBufMax unsetValue:0 min:65536 max:16777216 error:&tmpErr] && !firstErr) firstErr = tmpErr;
-    if (![self applyKey:"net.inet.tcp.autosndbufmax" desired:sndBufMax unsetValue:0 min:65536 max:16777216 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.ip.ttl" desired:ipTtl unsetValue:0 min:1 max:255 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.link.bridge.tso_reduce_mss_forwarding" desired:mssReduce unsetValue:-1 min:0 max:512 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.tcp.ecn_initiate_out" desired:ecnOut unsetValue:-1 min:0 max:2 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.tcp.ecn_negotiate_in" desired:ecnIn unsetValue:-1 min:0 max:2 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.tcp.fastopen" desired:fastopen unsetValue:-1 min:0 max:3 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.tcp.autorcvbufmax" desired:rcvBufMax unsetValue:0 min:65536 max:16777216 error:&tmpErr] && !firstErr) firstErr = tmpErr;
+        if (![self applyKeyLocked:"net.inet.tcp.autosndbufmax" desired:sndBufMax unsetValue:0 min:65536 max:16777216 error:&tmpErr] && !firstErr) firstErr = tmpErr;
 
-    if (firstErr) {
-        AGLog(@"GatewayTuning apply warning: %@", firstErr.localizedDescription);
-        if (error) *error = firstErr;
-        return NO;
-    }
-    return YES;
+        if (firstErr) {
+            AGLog(@"GatewayTuning apply warning: %@", firstErr.localizedDescription);
+            ok = NO;
+        }
+    });
+    if (!ok && error) *error = firstErr;
+    return ok;
 }
 
-- (void)restoreDefaults {
+- (void)restoreDefaultsLocked {
     if (_modifiedKeys.count == 0) return;
     for (NSString *key in [_modifiedKeys copy]) {
         NSNumber *defNum = _defaults[key];
@@ -140,7 +148,18 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
     AGLog(@"GatewayTuning restored modified sysctl defaults");
 }
 
+- (void)restoreDefaults {
+    dispatch_sync(_queue, ^{
+        [self restoreDefaultsLocked];
+    });
+}
+
 - (NSDictionary *)snapshotWithConfig:(NSDictionary *)config {
+    __block NSDictionary *defaultsSnap = nil;
+    dispatch_sync(_queue, ^{
+        defaultsSnap = [self->_defaults copy];
+    });
+
     NSDictionary *gw = [config[@"gateway"] isKindOfClass:[NSDictionary class]] ? config[@"gateway"] : @{};
 
     int ipTtl = 0, mssReduce = 0, ecnOut = 0, ecnIn = 0, fastopen = 0, rcvMax = 0, sndMax = 0;
@@ -181,13 +200,13 @@ static BOOL AGWriteSysctlInt(const char *name, int val, NSError **error) {
             @"tcp_autosndbufmax": @(sndMax)
         },
         @"defaults": @{
-            @"ip_ttl": _defaults[@"net.inet.ip.ttl"] ?: @64,
-            @"bridge_mss_reduce": _defaults[@"net.link.bridge.tso_reduce_mss_forwarding"] ?: @110,
-            @"tcp_ecn_out": _defaults[@"net.inet.tcp.ecn_initiate_out"] ?: @2,
-            @"tcp_ecn_in": _defaults[@"net.inet.tcp.ecn_negotiate_in"] ?: @2,
-            @"tcp_fastopen": _defaults[@"net.inet.tcp.fastopen"] ?: @3,
-            @"tcp_autorcvbufmax": _defaults[@"net.inet.tcp.autorcvbufmax"] ?: @4194304,
-            @"tcp_autosndbufmax": _defaults[@"net.inet.tcp.autosndbufmax"] ?: @4194304
+            @"ip_ttl": defaultsSnap[@"net.inet.ip.ttl"] ?: @64,
+            @"bridge_mss_reduce": defaultsSnap[@"net.link.bridge.tso_reduce_mss_forwarding"] ?: @110,
+            @"tcp_ecn_out": defaultsSnap[@"net.inet.tcp.ecn_initiate_out"] ?: @2,
+            @"tcp_ecn_in": defaultsSnap[@"net.inet.tcp.ecn_negotiate_in"] ?: @2,
+            @"tcp_fastopen": defaultsSnap[@"net.inet.tcp.fastopen"] ?: @3,
+            @"tcp_autorcvbufmax": defaultsSnap[@"net.inet.tcp.autorcvbufmax"] ?: @4194304,
+            @"tcp_autosndbufmax": defaultsSnap[@"net.inet.tcp.autosndbufmax"] ?: @4194304
         },
         @"stack_stats": @{
             @"ip_forwarding": @(ipFwd != 0),

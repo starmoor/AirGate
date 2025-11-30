@@ -2,6 +2,7 @@
 #import "AGLog.h"
 #import <dlfcn.h>
 #import <notify.h>
+#import <stdatomic.h>
 
 typedef CFTypeRef (*AG_IOPSCopyPowerSourcesInfo_fn)(void);
 typedef CFArrayRef (*AG_IOPSCopyPowerSourcesList_fn)(CFTypeRef blob);
@@ -38,9 +39,11 @@ static void AGLoadIOKitPower(void) {
     NSInteger _batteryPercent; // -1 if unknown
     BOOL _charging;
 
-    BOOL _triggered;
+    _Atomic(BOOL) _triggered;
+    BOOL _pausedHeavy;
+    BOOL _disabledHotspot;
     NSString *_triggerReason;
-    NSArray<NSString *> *_pausedModules;
+    NSMutableArray<NSString *> *_pausedModules;
     time_t _lastActionTs;
 }
 
@@ -53,7 +56,7 @@ static void AGLoadIOKitPower(void) {
         _pctToken = NOTIFY_TOKEN_INVALID;
         _srcToken = NOTIFY_TOKEN_INVALID;
         _batteryPercent = -1;
-        _pausedModules = @[];
+        _pausedModules = [NSMutableArray array];
         AGLoadIOKitPower();
     }
     return self;
@@ -64,7 +67,7 @@ static void AGLoadIOKitPower(void) {
 }
 
 - (BOOL)triggered {
-    return _triggered;
+    return atomic_load(&_triggered);
 }
 
 - (void)registerNotifications {
@@ -105,13 +108,19 @@ static void AGLoadIOKitPower(void) {
 }
 
 - (void)sampleHardwareStateLocked {
-    // Low Power Mode: combine Darwin notify state and NSProcessInfo
-    BOOL lpm = [NSProcessInfo processInfo].isLowPowerModeEnabled;
+    // Low Power Mode: use Darwin notify state as authoritative when available,
+    // falling back to NSProcessInfo only if notify_get_state fails.
+    BOOL lpm = NO;
+    BOOL gotNotify = NO;
     if (_lpmToken != NOTIFY_TOKEN_INVALID) {
         uint64_t state = 0;
         if (notify_get_state(_lpmToken, &state) == NOTIFY_STATUS_OK) {
-            lpm = (state != 0) || lpm;
+            lpm = (state != 0);
+            gotNotify = YES;
         }
+    }
+    if (!gotNotify) {
+        lpm = [NSProcessInfo processInfo].isLowPowerModeEnabled;
     }
     _lowPowerMode = lpm;
 
@@ -169,17 +178,25 @@ static void AGLoadIOKitPower(void) {
             [self sampleAndEvaluateLocked];
         } else {
             [self unregisterNotifications];
-            if (self->_triggered) {
-                self->_triggered = NO;
+            if (atomic_load(&self->_triggered)) {
+                BOOL needRestoreHeavy = self->_pausedHeavy;
+                atomic_store(&self->_triggered, NO);
+                self->_pausedHeavy = NO;
+                self->_disabledHotspot = NO;
                 self->_triggerReason = nil;
-                self->_pausedModules = @[];
+                [self->_pausedModules removeAllObjects];
                 self->_lastActionTs = time(NULL);
                 AGLog(@"PowerGuard disarmed and cleared");
-                if (self.onClear) {
-                    self.onClear();
+                NSArray<NSString *> *(^stateCb)(BOOL, BOOL, BOOL, NSString *) = self.onStateChanged;
+                void (^clearCb)(void) = self.onClear;
+                if (stateCb) {
+                    (void)stateCb(NO, NO, needRestoreHeavy, @"");
+                } else if (needRestoreHeavy && clearCb) {
+                    clearCb();
                 }
-                if (self.onEvent) {
-                    self.onEvent(@"power.guard_cleared", @{
+                void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+                if (evCb) {
+                    evCb(@"power.guard_cleared", @{
                         @"battery_percent": @(self->_batteryPercent),
                         @"charging": @(self->_charging),
                         @"low_power_mode": @(self->_lowPowerMode)
@@ -193,9 +210,11 @@ static void AGLoadIOKitPower(void) {
 - (void)stop {
     dispatch_sync(_queue, ^{
         [self unregisterNotifications];
-        self->_triggered = NO;
+        atomic_store(&self->_triggered, NO);
+        self->_pausedHeavy = NO;
+        self->_disabledHotspot = NO;
         self->_triggerReason = nil;
-        self->_pausedModules = @[];
+        [self->_pausedModules removeAllObjects];
     });
 }
 
@@ -215,37 +234,94 @@ static void AGLoadIOKitPower(void) {
         }
     }
 
-    if (shouldTrigger && !_triggered) {
-        _triggered = YES;
+    BOOL wasTriggered = atomic_load(&_triggered);
+    BOOL wantPauseHeavy = shouldTrigger && _pauseHeavyOnLpm;
+    BOOL wantDisableHotspot = shouldTrigger && _disableHotspotOnLpm;
+
+    if (shouldTrigger && !wasTriggered) {
+        atomic_store(&_triggered, YES);
+        _pausedHeavy = wantPauseHeavy;
+        _disabledHotspot = wantDisableHotspot;
         _triggerReason = reason;
         _lastActionTs = time(NULL);
         NSArray<NSString *> *paused = @[];
-        if (self.onTrigger) {
-            paused = self.onTrigger(_pauseHeavyOnLpm, _disableHotspotOnLpm, reason) ?: @[];
+        NSArray<NSString *> *(^stateCb)(BOOL, BOOL, BOOL, NSString *) = self.onStateChanged;
+        NSArray<NSString *> *(^trigCb)(BOOL, BOOL, NSString *) = self.onTrigger;
+        if (stateCb) {
+            paused = stateCb(wantPauseHeavy, wantDisableHotspot, NO, reason) ?: @[];
+        } else if (trigCb) {
+            paused = trigCb(wantPauseHeavy, wantDisableHotspot, reason) ?: @[];
         }
-        _pausedModules = paused;
+        [_pausedModules setArray:paused];
         AGLog(@"PowerGuard triggered (reason=%@, battery=%ld%%, lpm=%d, paused=%@)",
-              reason, (long)_batteryPercent, _lowPowerMode, [paused componentsJoinedByString:@","]);
-        if (self.onEvent) {
-            self.onEvent(@"power.guard_triggered", @{
+              reason, (long)_batteryPercent, _lowPowerMode, [_pausedModules componentsJoinedByString:@","]);
+        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+        if (evCb) {
+            evCb(@"power.guard_triggered", @{
                 @"reason": reason ?: @"",
                 @"battery_percent": @(_batteryPercent),
                 @"low_power_mode": @(_lowPowerMode),
-                @"paused_modules": paused
+                @"paused_modules": [_pausedModules copy]
             });
         }
-    } else if (!shouldTrigger && _triggered) {
-        _triggered = NO;
+    } else if (shouldTrigger && wasTriggered) {
+        BOOL needPauseHeavy = wantPauseHeavy && !_pausedHeavy;
+        BOOL needRestoreHeavy = !wantPauseHeavy && _pausedHeavy;
+        BOOL needDisableHotspot = wantDisableHotspot && !_disabledHotspot;
+        _triggerReason = reason;
+        if (needPauseHeavy || needRestoreHeavy || needDisableHotspot) {
+            _pausedHeavy = wantPauseHeavy;
+            _disabledHotspot = wantDisableHotspot;
+            _lastActionTs = time(NULL);
+            NSArray<NSString *> *deltaPaused = @[];
+            NSArray<NSString *> *(^stateCb)(BOOL, BOOL, BOOL, NSString *) = self.onStateChanged;
+            NSArray<NSString *> *(^trigCb)(BOOL, BOOL, NSString *) = self.onTrigger;
+            void (^clearCb)(void) = self.onClear;
+            if (stateCb) {
+                deltaPaused = stateCb(needPauseHeavy, needDisableHotspot, needRestoreHeavy, reason) ?: @[];
+            } else {
+                if (needRestoreHeavy && clearCb) {
+                    clearCb();
+                }
+                if ((needPauseHeavy || needDisableHotspot) && trigCb) {
+                    deltaPaused = trigCb(needPauseHeavy, needDisableHotspot, reason) ?: @[];
+                }
+            }
+            if (needRestoreHeavy) {
+                BOOL hadHotspot = [_pausedModules containsObject:@"hotspot"];
+                [_pausedModules removeAllObjects];
+                if (hadHotspot && _disabledHotspot) {
+                    [_pausedModules addObject:@"hotspot"];
+                }
+            }
+            for (NSString *mod in deltaPaused) {
+                if (![_pausedModules containsObject:mod]) {
+                    [_pausedModules addObject:mod];
+                }
+            }
+            AGLog(@"PowerGuard reconciled while triggered (pauseHeavy=%d, disableHotspot=%d, restoreHeavy=%d, paused=%@)",
+                  needPauseHeavy, needDisableHotspot, needRestoreHeavy, [_pausedModules componentsJoinedByString:@","]);
+        }
+    } else if (!shouldTrigger && wasTriggered) {
+        BOOL needRestoreHeavy = _pausedHeavy;
+        atomic_store(&_triggered, NO);
+        _pausedHeavy = NO;
+        _disabledHotspot = NO;
         _triggerReason = nil;
-        _pausedModules = @[];
+        [_pausedModules removeAllObjects];
         _lastActionTs = time(NULL);
         AGLog(@"PowerGuard cleared (battery=%ld%%, charging=%d, lpm=%d)",
               (long)_batteryPercent, _charging, _lowPowerMode);
-        if (self.onClear) {
-            self.onClear();
+        NSArray<NSString *> *(^stateCb)(BOOL, BOOL, BOOL, NSString *) = self.onStateChanged;
+        void (^clearCb)(void) = self.onClear;
+        if (stateCb) {
+            (void)stateCb(NO, NO, needRestoreHeavy, @"");
+        } else if (needRestoreHeavy && clearCb) {
+            clearCb();
         }
-        if (self.onEvent) {
-            self.onEvent(@"power.guard_cleared", @{
+        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+        if (evCb) {
+            evCb(@"power.guard_cleared", @{
                 @"battery_percent": @(_batteryPercent),
                 @"charging": @(_charging),
                 @"low_power_mode": @(_lowPowerMode)
@@ -266,9 +342,9 @@ static void AGLoadIOKitPower(void) {
             @"low_power_mode": @(self->_lowPowerMode),
             @"battery_percent": @(self->_batteryPercent),
             @"charging": @(self->_charging),
-            @"triggered": @(self->_triggered),
+            @"triggered": @(atomic_load(&self->_triggered)),
             @"trigger_reason": self->_triggerReason ?: @"",
-            @"paused_modules": self->_pausedModules ?: @[],
+            @"paused_modules": [self->_pausedModules copy] ?: @[],
             @"last_action_ts": @((long long)self->_lastActionTs)
         };
     });

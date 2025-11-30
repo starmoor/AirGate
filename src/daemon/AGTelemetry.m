@@ -48,6 +48,9 @@
     int _bpfFd;
     uint8_t *_bpfBuf;
     u_int _bpfBufLen;
+    uint32_t _bridgeIp;
+    uint32_t _bridgeMask;
+    NSDictionary *_cachedConfig;
     NSMutableDictionary<NSString *, AGClientStat *> *_clientStats;
     int _netChangeToken;
 }
@@ -58,6 +61,8 @@
         _queue = dispatch_queue_create("com.starmoor.airgate.telemetry", DISPATCH_QUEUE_SERIAL);
         _intervalMs = 2000;
         _bpfFd = -1;
+        _bridgeIp = (172u << 24) | (20u << 16) | (10u << 8) | 1u;
+        _bridgeMask = 0xFFFFFF00u;
         _netChangeToken = NOTIFY_TOKEN_INVALID;
         _clientStats = [NSMutableDictionary dictionary];
     }
@@ -65,11 +70,30 @@
 }
 
 - (void)dealloc {
-    [self stop];
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_timer) {
+        dispatch_source_cancel(_timer);
+        _timer = nil;
+    }
+    if (_bpfFd >= 0) {
+        close(_bpfFd);
+        _bpfFd = -1;
+    }
+    if (_bpfBuf) {
+        free(_bpfBuf);
+        _bpfBuf = NULL;
+    }
 }
 
 - (BOOL)running {
-    return _timer != nil;
+    __block BOOL isRunning = NO;
+    dispatch_sync(_queue, ^{
+        isRunning = (self->_timer != nil);
+    });
+    return isRunning;
 }
 
 - (void)registerBridgeWatcherLocked {
@@ -106,9 +130,11 @@
 }
 
 - (void)applyConfig:(NSDictionary *)config {
+    NSDictionary *cfgCopy = [config copy];
     dispatch_async(_queue, ^{
-        BOOL en = [config[@"enabled"] boolValue] && [config[@"telemetry"][@"enabled"] boolValue];
-        uint64_t iv = [config[@"telemetry"][@"interval_ms"] unsignedLongLongValue];
+        self->_cachedConfig = cfgCopy;
+        BOOL en = [cfgCopy[@"enabled"] boolValue] && [cfgCopy[@"telemetry"][@"enabled"] boolValue];
+        uint64_t iv = [cfgCopy[@"telemetry"][@"interval_ms"] unsignedLongLongValue];
         if (iv < 500) iv = 2000;
         if (iv > 30000) iv = 30000;
 
@@ -177,25 +203,68 @@
     u_int immediate = 1;
     (void)ioctl(fd, AG_BIOCIMMEDIATE, &immediate);
 
+    uint8_t *buf = (uint8_t *)malloc(bufLen);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+
     _bpfFd = fd;
     _bpfBufLen = bufLen;
-    _bpfBuf = (uint8_t *)malloc(bufLen);
+    _bpfBuf = buf;
     AGLog(@"Per-client BPF accounting opened on bridge100 (buf=%u)", bufLen);
+}
+
+static BOOL AGReadBridgeIPv4Subnet(uint32_t *outIpHost, uint32_t *outMaskHost) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return NO;
+    BOOL found = NO;
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || !ifa->ifa_netmask) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET || ifa->ifa_netmask->sa_family != AF_INET) continue;
+        if (strcmp(ifa->ifa_name, "bridge100") != 0) continue;
+        uint32_t ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+        if (ip != 0 && mask != 0) {
+            if (outIpHost) *outIpHost = ip;
+            if (outMaskHost) *outMaskHost = mask;
+            found = YES;
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return found;
 }
 
 - (void)drainPerClientBpfLockedWithDt:(double)dt {
     if (_bpfFd < 0 || !_bpfBuf) return;
 
+    uint32_t gwIp = _bridgeIp;
+    uint32_t mask = _bridgeMask;
+    uint32_t net = gwIp & mask;
+    uint32_t bcast = net | (~mask);
+
     // Drain up to 8 buffers per tick to keep CPU bounded
     for (int pass = 0; pass < 8; pass++) {
         ssize_t n = read(_bpfFd, _bpfBuf, _bpfBufLen);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                [self closeBpfLocked];
+            }
+            break;
+        }
+        if (n == 0) break;
 
         uint8_t *ptr = _bpfBuf;
         uint8_t *end = _bpfBuf + n;
-        while (ptr + sizeof(struct ag_bpf_hdr) <= end) {
+        while ((size_t)(end - ptr) >= sizeof(struct ag_bpf_hdr)) {
             struct ag_bpf_hdr *bh = (struct ag_bpf_hdr *)ptr;
-            if (bh->bh_hdrlen == 0 || ptr + bh->bh_hdrlen + bh->bh_caplen > end) break;
+            size_t avail = (size_t)(end - ptr);
+            if (bh->bh_hdrlen < sizeof(struct ag_bpf_hdr) ||
+                bh->bh_hdrlen > avail ||
+                bh->bh_caplen > avail - bh->bh_hdrlen) {
+                break;
+            }
 
             const uint8_t *pkt = ptr + bh->bh_hdrlen;
             uint32_t caplen = bh->bh_caplen;
@@ -208,23 +277,33 @@
                     uint16_t ipLen = (uint16_t)((ip[2] << 8) | ip[3]);
                     uint64_t bytes = (ipLen > 0) ? ipLen : datalen;
 
-                    // Hotspot subnet: 172.20.10.x (gateway is .1, broadcast is .255)
-                    if (ip[12] == 172 && ip[13] == 20 && ip[14] == 10 && ip[15] != 1 && ip[15] != 255) {
-                        NSString *srcIp = [NSString stringWithFormat:@"172.20.10.%u", ip[15]];
-                        AGClientStat *st = _clientStats[srcIp];
-                        if (!st) { st = [[AGClientStat alloc] init]; _clientStats[srcIp] = st; }
-                        st.txBytes += bytes; // client upload
+                    uint32_t srcHost = ((uint32_t)ip[12] << 24) | ((uint32_t)ip[13] << 16) | ((uint32_t)ip[14] << 8) | (uint32_t)ip[15];
+                    uint32_t dstHost = ((uint32_t)ip[16] << 24) | ((uint32_t)ip[17] << 16) | ((uint32_t)ip[18] << 8) | (uint32_t)ip[19];
+
+                    if ((srcHost & mask) == net && srcHost != gwIp && srcHost != net && srcHost != bcast) {
+                        char ipStrBuf[INET_ADDRSTRLEN] = {0};
+                        if (inet_ntop(AF_INET, ip + 12, ipStrBuf, sizeof(ipStrBuf))) {
+                            NSString *srcIp = [NSString stringWithUTF8String:ipStrBuf];
+                            AGClientStat *st = _clientStats[srcIp];
+                            if (!st) { st = [[AGClientStat alloc] init]; _clientStats[srcIp] = st; }
+                            st.txBytes += bytes; // client upload
+                        }
                     }
-                    if (ip[16] == 172 && ip[17] == 20 && ip[18] == 10 && ip[19] != 1 && ip[19] != 255) {
-                        NSString *dstIp = [NSString stringWithFormat:@"172.20.10.%u", ip[19]];
-                        AGClientStat *st = _clientStats[dstIp];
-                        if (!st) { st = [[AGClientStat alloc] init]; _clientStats[dstIp] = st; }
-                        st.rxBytes += bytes; // client download
+                    if ((dstHost & mask) == net && dstHost != gwIp && dstHost != net && dstHost != bcast) {
+                        char ipStrBuf[INET_ADDRSTRLEN] = {0};
+                        if (inet_ntop(AF_INET, ip + 16, ipStrBuf, sizeof(ipStrBuf))) {
+                            NSString *dstIp = [NSString stringWithUTF8String:ipStrBuf];
+                            AGClientStat *st = _clientStats[dstIp];
+                            if (!st) { st = [[AGClientStat alloc] init]; _clientStats[dstIp] = st; }
+                            st.rxBytes += bytes; // client download
+                        }
                     }
                 }
             }
 
-            ptr += AG_BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
+            size_t step = AG_BPF_WORDALIGN((size_t)bh->bh_hdrlen + (size_t)bh->bh_caplen);
+            if (step == 0 || step > avail) break;
+            ptr += step;
         }
     }
 
@@ -294,6 +373,11 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
 - (void)sampleCountersLocked {
     BOOL bridgePresent = (if_nametoindex("bridge100") != 0);
     if (bridgePresent) {
+        uint32_t bIp = 0, bMask = 0;
+        if (AGReadBridgeIPv4Subnet(&bIp, &bMask)) {
+            _bridgeIp = bIp;
+            _bridgeMask = bMask;
+        }
         [self openBpfIfNeededLocked];
     } else {
         [self closeBpfLocked];
@@ -306,7 +390,7 @@ static BOOL AGReadInterfaceBytes(const char *ifname, uint64_t *rxOut, uint64_t *
     uint64_t bRx = 0, bTx = 0;
     BOOL hasBridge = bridgePresent && AGReadInterfaceBytes("bridge100", &bRx, &bTx);
 
-    NSDictionary *cfg = AGConfigLoad();
+    NSDictionary *cfg = _cachedConfig ?: AGConfigLoad();
     NSString *uplink = AGResolveUplinkInterface(cfg) ?: @"pdp_ip0";
     BOOL uplinkChanged = (_lastUplinkName == nil || ![_lastUplinkName isEqualToString:uplink]);
     uint64_t uRx = 0, uTx = 0;

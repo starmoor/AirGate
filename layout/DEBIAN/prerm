@@ -1,24 +1,39 @@
 #!/bin/sh
-if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-    if [ -f "/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
-        PREFIX="/var/jb"
-    else
-        PREFIX=""
+
+resolve_prefix() {
+    if command -v jbroot >/dev/null 2>&1; then
+        _jb="$(jbroot / 2>/dev/null || true)"
+        _jb="${_jb%/}"
+        if [ -n "$_jb" ] && [ -f "${_jb}/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
+            printf '%s\n' "$_jb"
+            return 0
+        fi
     fi
+    for _cand in /var/containers/Bundle/Application/.jbroot-*; do
+        if [ -f "${_cand}/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
+            printf '%s\n' "$_cand"
+            return 0
+        fi
+    done
+    if [ -f "/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" ]; then
+        printf '%s\n' "/var/jb"
+        return 0
+    fi
+    printf '%s\n' ""
+}
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    PREFIX="$(resolve_prefix)"
     PLIST="${PREFIX}/Library/LaunchDaemons/com.starmoor.airgated.plist"
     launchctl bootout system/com.starmoor.airgated 2>/dev/null || launchctl unload "$PLIST" 2>/dev/null || true
     sleep 1
 
     rm -f "${PREFIX}/var/run/airgate.sock"
-    rm -f "${PREFIX}/var/tmp/airgate-"*.log
+    rm -f "${PREFIX}/var/tmp/airgate-"*.log "${PREFIX}/var/tmp/airgate-"*.log.1
     rm -f "${PREFIX}/var/tmp/airgate-"*.pcap
     if [ "$1" = "purge" ]; then
         rm -f "${PREFIX}/var/mobile/Library/Preferences/com.starmoor.airgate.json"
-        rm -f "${PREFIX}/var/mobile/Library/Preferences/com.starmoor.airgate.json.tmp"
+        rm -f "${PREFIX}/var/mobile/Library/Preferences/com.starmoor.airgate.json.tmp"*
     fi
-
-    uicache -u "${PREFIX}/Applications/AirGate.app" 2>/dev/null || true
-    launchctl kickstart -k system/com.apple.wifid 2>/dev/null || true
-    launchctl kickstart -k system/com.apple.MobileInternetSharing 2>/dev/null || true
 fi
 exit 0

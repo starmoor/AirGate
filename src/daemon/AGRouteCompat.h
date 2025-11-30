@@ -54,6 +54,10 @@
 #define RTAX_MAX     8
 #endif
 
+#ifndef ROUNDUP
+#define ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
+#endif
+
 struct ag_rt_metrics {
     u_int32_t rmx_locks;
     u_int32_t rmx_mtu;

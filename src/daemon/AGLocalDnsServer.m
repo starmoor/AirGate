@@ -2,8 +2,10 @@
 #import "AGLog.h"
 #import <arpa/inet.h>
 #import <netinet/in.h>
+#import <stdatomic.h>
+#import <stdlib.h>
 #import <sys/socket.h>
-#import <sys/time.h>
+#import <time.h>
 #import <unistd.h>
 
 static const NSUInteger kAGMaxPendingQueries = 128;
@@ -18,9 +20,9 @@ typedef struct {
 } AGPendingDnsQuery;
 
 static uint64_t AGDnsNowMs(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
 static NSString *AGSanitizeHostLabel(NSString *raw) {
@@ -43,18 +45,25 @@ static NSString *AGSanitizeHostLabel(NSString *raw) {
 static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
                             NSString **outQname, uint16_t *outQtype, size_t *outQuestionEnd) {
     if (len < 17) return NO;
+    uint16_t qdcount = (uint16_t)((buf[4] << 8) | buf[5]);
+    if (qdcount < 1) return NO;
+
     size_t pos = 12;
+    BOOL terminated = NO;
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     while (pos < len) {
         uint8_t l = buf[pos++];
-        if (l == 0) break;
+        if (l == 0) {
+            terminated = YES;
+            break;
+        }
         if ((l & 0xC0) != 0 || pos + l > len) return NO;
         NSString *lbl = [[NSString alloc] initWithBytes:buf + pos length:l encoding:NSUTF8StringEncoding];
         if (!lbl) return NO;
         [labels addObject:lbl];
         pos += l;
     }
-    if (pos + 4 > len) return NO;
+    if (!terminated || pos + 4 > len) return NO;
     uint16_t qtype = (uint16_t)((buf[pos] << 8) | buf[pos + 1]);
     if (outQname) *outQname = [[labels componentsJoinedByString:@"."] lowercaseString];
     if (outQtype) *outQtype = qtype;
@@ -69,9 +78,10 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     dispatch_source_t _listenSource;
     dispatch_source_t _upstreamSource;
 
-    BOOL _enabled;
+    _Atomic(BOOL) _enabled;
+    _Atomic(BOOL) _active;
     NSString *_domain;
-    uint16_t _listenPort;
+    _Atomic(uint16_t) _listenPort;
     NSString *_upstreamIp;
     struct sockaddr_in _upstreamAddr;
     BOOL _autoDhcpHosts;
@@ -81,7 +91,6 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     NSMutableDictionary<NSString *, NSMutableDictionary<NSString *, NSString *> *> *_table;
 
     AGPendingDnsQuery _pending[kAGMaxPendingQueries];
-    uint16_t _nextUpTxId;
 
     uint64_t _localHits;
     uint64_t _forwardedQueries;
@@ -94,20 +103,40 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
         _queue = dispatch_queue_create("com.starmoor.airgate.localdns", DISPATCH_QUEUE_SERIAL);
         _listenFd = -1;
         _upstreamFd = -1;
+        atomic_init(&_enabled, NO);
+        atomic_init(&_active, NO);
+        atomic_init(&_listenPort, 5354);
         _domain = @"lan";
-        _listenPort = 5354;
         _upstreamIp = @"223.5.5.5";
         _autoDhcpHosts = YES;
         _configuredHosts = @{};
         _table = [NSMutableDictionary dictionary];
-        _nextUpTxId = 1;
     }
     return self;
 }
 
-- (BOOL)enabled { return _enabled; }
-- (BOOL)active { return _listenFd >= 0; }
-- (uint16_t)listenPort { return _listenPort; }
+- (void)dealloc {
+    if (_listenSource) {
+        dispatch_source_cancel(_listenSource);
+        _listenSource = nil;
+    } else if (_listenFd >= 0) {
+        close(_listenFd);
+    }
+    _listenFd = -1;
+
+    if (_upstreamSource) {
+        dispatch_source_cancel(_upstreamSource);
+        _upstreamSource = nil;
+    } else if (_upstreamFd >= 0) {
+        close(_upstreamFd);
+    }
+    _upstreamFd = -1;
+    atomic_store(&_active, NO);
+}
+
+- (BOOL)enabled { return atomic_load(&_enabled); }
+- (BOOL)active { return atomic_load(&_active); }
+- (uint16_t)listenPort { return atomic_load(&_listenPort); }
 
 - (NSDictionary *)status {
     __block NSDictionary *st = nil;
@@ -118,10 +147,10 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
             eff[k] = entry[@"v4"] ?: entry[@"v6"] ?: @"";
         }
         st = @{
-            @"enabled": @(self->_enabled),
-            @"active": @(self->_listenFd >= 0),
+            @"enabled": @(atomic_load(&self->_enabled)),
+            @"active": @(atomic_load(&self->_active)),
             @"domain": self->_domain ?: @"lan",
-            @"listen_port": @(self->_listenPort),
+            @"listen_port": @(atomic_load(&self->_listenPort)),
             @"upstream": self->_upstreamIp ?: @"",
             @"auto_dhcp_hosts": @(self->_autoDhcpHosts),
             @"host_count": @(self->_table.count),
@@ -158,10 +187,10 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
         NSArray *dhcpLeases = [config[@"network"][@"static_dhcp_leases"] isKindOfClass:[NSArray class]]
                               ? config[@"network"][@"static_dhcp_leases"] : @[];
 
-        BOOL needRestart = (self->_listenFd >= 0 && (uint16_t)port != self->_listenPort);
-        self->_enabled = on;
+        BOOL needRestart = (self->_listenFd >= 0 && (uint16_t)port != atomic_load(&self->_listenPort));
+        atomic_store(&self->_enabled, on);
         self->_domain = [dom copy];
-        self->_listenPort = (uint16_t)port;
+        atomic_store(&self->_listenPort, (uint16_t)port);
         self->_upstreamIp = [up copy];
         self->_autoDhcpHosts = autoDhcp;
         self->_configuredHosts = [hosts copy];
@@ -190,7 +219,7 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
 
 - (void)stop {
     dispatch_sync(_queue, ^{
-        self->_enabled = NO;
+        atomic_store(&self->_enabled, NO);
         [self stopLocked];
     });
 }
@@ -250,6 +279,7 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
 }
 
 - (void)startLocked {
+    uint16_t port = atomic_load(&_listenPort);
     int lfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (lfd < 0) {
         AGLog(@"LocalDNS socket() failed: %s", strerror(errno));
@@ -261,10 +291,10 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(_listenPort);
+    addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        AGLog(@"LocalDNS bind(:%u) failed: %s", _listenPort, strerror(errno));
+        AGLog(@"LocalDNS bind(:%u) failed: %s", port, strerror(errno));
         close(lfd);
         return;
     }
@@ -285,35 +315,43 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     dispatch_source_set_event_handler(_listenSource, ^{
         [weakSelf handleClientPacketLocked];
     });
+    dispatch_source_set_cancel_handler(_listenSource, ^{
+        close(lfd);
+    });
     dispatch_resume(_listenSource);
 
     _upstreamSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)ufd, 0, _queue);
     dispatch_source_set_event_handler(_upstreamSource, ^{
         [weakSelf handleUpstreamPacketLocked];
     });
+    dispatch_source_set_cancel_handler(_upstreamSource, ^{
+        close(ufd);
+    });
     dispatch_resume(_upstreamSource);
 
+    atomic_store(&_active, YES);
     AGLog(@"LocalDNS active on :%u (domain=.%@, hosts=%lu, upstream=%@)",
-          _listenPort, _domain, (unsigned long)_table.count, _upstreamIp);
+          port, _domain, (unsigned long)_table.count, _upstreamIp);
 }
 
 - (void)stopLocked {
     if (_listenSource) {
         dispatch_source_cancel(_listenSource);
         _listenSource = nil;
+    } else if (_listenFd >= 0) {
+        close(_listenFd);
     }
+    _listenFd = -1;
+
     if (_upstreamSource) {
         dispatch_source_cancel(_upstreamSource);
         _upstreamSource = nil;
-    }
-    if (_listenFd >= 0) {
-        close(_listenFd);
-        _listenFd = -1;
-    }
-    if (_upstreamFd >= 0) {
+    } else if (_upstreamFd >= 0) {
         close(_upstreamFd);
-        _upstreamFd = -1;
     }
+    _upstreamFd = -1;
+
+    atomic_store(&_active, NO);
     memset(_pending, 0, sizeof(_pending));
 }
 
@@ -380,6 +418,22 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
            (struct sockaddr *)clientAddr, sizeof(*clientAddr));
 }
 
+- (uint16_t)generateUpstreamTxIdLocked:(uint64_t)nowMs {
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint16_t cand = (uint16_t)(arc4random_uniform(65535) + 1);
+        BOOL collision = NO;
+        for (NSUInteger i = 0; i < kAGMaxPendingQueries; i++) {
+            if (_pending[i].inUse && (nowMs - _pending[i].tsMs) <= kAGPendingTimeoutMs &&
+                _pending[i].upTxId == cand) {
+                collision = YES;
+                break;
+            }
+        }
+        if (!collision) return cand;
+    }
+    return (uint16_t)(arc4random_uniform(65535) + 1);
+}
+
 - (void)handleClientPacketLocked {
     if (_listenFd < 0) return;
 
@@ -428,19 +482,17 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     if (slot < 0) slot = oldestSlot;
 
     uint16_t origTx = (uint16_t)((buf[0] << 8) | buf[1]);
-    uint16_t upTx = _nextUpTxId++;
-    if (upTx == 0) upTx = _nextUpTxId++;
-
-    _pending[slot].inUse = YES;
-    _pending[slot].upTxId = upTx;
-    _pending[slot].origTxId = origTx;
-    _pending[slot].clientAddr = clientAddr;
-    _pending[slot].tsMs = now;
+    uint16_t upTx = [self generateUpstreamTxIdLocked:now];
 
     buf[0] = (uint8_t)(upTx >> 8);
     buf[1] = (uint8_t)(upTx & 0xFF);
     if (sendto(_upstreamFd, buf, (size_t)n, MSG_DONTWAIT,
                (struct sockaddr *)&_upstreamAddr, sizeof(_upstreamAddr)) > 0) {
+        _pending[slot].inUse = YES;
+        _pending[slot].upTxId = upTx;
+        _pending[slot].origTxId = origTx;
+        _pending[slot].clientAddr = clientAddr;
+        _pending[slot].tsMs = now;
         _forwardedQueries++;
     }
 }
@@ -449,8 +501,16 @@ static BOOL AGParseQuestion(const uint8_t *buf, size_t len,
     if (_upstreamFd < 0 || _listenFd < 0) return;
 
     uint8_t buf[2048];
-    ssize_t n = recvfrom(_upstreamFd, buf, sizeof(buf), MSG_DONTWAIT, NULL, NULL);
+    struct sockaddr_in from;
+    socklen_t fromLen = sizeof(from);
+    ssize_t n = recvfrom(_upstreamFd, buf, sizeof(buf), MSG_DONTWAIT,
+                         (struct sockaddr *)&from, &fromLen);
     if (n < 12) return;
+    if (from.sin_family != AF_INET ||
+        from.sin_addr.s_addr != _upstreamAddr.sin_addr.s_addr ||
+        from.sin_port != _upstreamAddr.sin_port) {
+        return;
+    }
 
     uint16_t upTx = (uint16_t)((buf[0] << 8) | buf[1]);
     for (NSUInteger i = 0; i < kAGMaxPendingQueries; i++) {

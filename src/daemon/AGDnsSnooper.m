@@ -8,6 +8,8 @@
 #import <unistd.h>
 
 static const NSUInteger kAGMaxDnsLogs = 200;
+static const u_int kAGDltNull = 0;
+static const u_int kAGDltRaw = 12;
 
 @implementation AGDnsSnooper {
     dispatch_queue_t _queue;
@@ -16,6 +18,7 @@ static const NSUInteger kAGMaxDnsLogs = 200;
     int _bpfFd;
     uint8_t *_buf;
     u_int _bufLen;
+    u_int _dlt;
     NSString *_interface;
     time_t _startTime;
     uint64_t _totalQueries;
@@ -27,13 +30,37 @@ static const NSUInteger kAGMaxDnsLogs = 200;
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.dnssnoop", DISPATCH_QUEUE_SERIAL);
         _bpfFd = -1;
+        _dlt = AG_DLT_EN10MB;
         _logs = [NSMutableArray array];
     }
     return self;
 }
 
+- (void)dealloc {
+    if (_timeoutTimer) {
+        dispatch_source_cancel(_timeoutTimer);
+        _timeoutTimer = nil;
+    }
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+        _bpfFd = -1;
+    } else if (_bpfFd >= 0) {
+        close(_bpfFd);
+        _bpfFd = -1;
+    }
+    if (_buf) {
+        free(_buf);
+        _buf = NULL;
+    }
+}
+
 - (BOOL)active {
-    return _bpfFd >= 0;
+    __block BOOL isActive = NO;
+    dispatch_sync(_queue, ^{
+        isActive = (self->_bpfFd >= 0);
+    });
+    return isActive;
 }
 
 - (NSDictionary *)status {
@@ -115,17 +142,35 @@ static const NSUInteger kAGMaxDnsLogs = 200;
         u_int immediate = 1;
         (void)ioctl(fd, AG_BIOCIMMEDIATE, &immediate);
 
+        u_int dlt = AG_DLT_EN10MB;
+        if (ioctl(fd, AG_BIOCGDLT, &dlt) < 0) {
+            dlt = AG_DLT_EN10MB;
+        }
+
+        uint8_t *buf = (uint8_t *)malloc(bufLen);
+        if (!buf) {
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Failed to allocate BPF buffer" }];
+            return;
+        }
+
         self->_bpfFd = fd;
         self->_bufLen = bufLen;
-        self->_buf = (uint8_t *)malloc(bufLen);
+        self->_buf = buf;
+        self->_dlt = dlt;
         self->_interface = [iface copy];
         self->_startTime = time(NULL);
         self->_totalQueries = 0;
 
         __weak typeof(self) weakSelf = self;
-        self->_readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self->_queue);
+        int bpfFd = fd;
+        self->_readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)bpfFd, 0, self->_queue);
         dispatch_source_set_event_handler(self->_readSource, ^{
             [weakSelf drainBpfLocked];
+        });
+        dispatch_source_set_cancel_handler(self->_readSource, ^{
+            if (bpfFd >= 0) close(bpfFd);
         });
         dispatch_resume(self->_readSource);
 
@@ -168,70 +213,135 @@ static NSString *AGDnsQTypeName(uint16_t qtype) {
 - (void)drainBpfLocked {
     if (_bpfFd < 0 || !_buf) return;
     ssize_t n = read(_bpfFd, _buf, _bufLen);
-    if (n <= 0) return;
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            AGLog(@"DNS snooper BPF read error on %@: %s", _interface, strerror(errno));
+            [self stopLocked];
+        }
+        return;
+    }
+    if (n == 0) return;
 
     uint8_t *ptr = _buf;
     uint8_t *end = _buf + n;
-    while (ptr + sizeof(struct ag_bpf_hdr) <= end) {
+    while ((size_t)(end - ptr) >= sizeof(struct ag_bpf_hdr)) {
         struct ag_bpf_hdr *bh = (struct ag_bpf_hdr *)ptr;
-        if (bh->bh_hdrlen == 0 || ptr + bh->bh_hdrlen + bh->bh_caplen > end) break;
+        size_t avail = (size_t)(end - ptr);
+        if (bh->bh_hdrlen < sizeof(struct ag_bpf_hdr) ||
+            bh->bh_hdrlen > avail ||
+            bh->bh_caplen > avail - bh->bh_hdrlen) {
+            break;
+        }
 
         const uint8_t *pkt = ptr + bh->bh_hdrlen;
         uint32_t caplen = bh->bh_caplen;
 
-        // Ethernet (14B) + IPv4 (20B+) + UDP (8B) + DNS Header (12B)
-        if (caplen >= 54 && pkt[12] == 0x08 && pkt[13] == 0x00) {
-            const uint8_t *ip = pkt + 14;
+        const uint8_t *ip = NULL;
+        uint32_t ipLen = 0;
+        int ipVer = 0;
+
+        if (_dlt == AG_DLT_EN10MB && caplen >= 14) {
+            uint16_t ethType = ((uint16_t)pkt[12] << 8) | pkt[13];
+            if (ethType == 0x0800) {
+                ip = pkt + 14;
+                ipLen = caplen - 14;
+                ipVer = 4;
+            } else if (ethType == 0x86DD) {
+                ip = pkt + 14;
+                ipLen = caplen - 14;
+                ipVer = 6;
+            }
+        } else if (_dlt == kAGDltNull && caplen >= 4) {
+            uint32_t fam = 0;
+            memcpy(&fam, pkt, 4);
+            if (fam == AF_INET) {
+                ip = pkt + 4;
+                ipLen = caplen - 4;
+                ipVer = 4;
+            } else if (fam == AF_INET6) {
+                ip = pkt + 4;
+                ipLen = caplen - 4;
+                ipVer = 6;
+            }
+        } else if (_dlt == kAGDltRaw && caplen >= 20) {
+            uint8_t v = pkt[0] >> 4;
+            if (v == 4 || v == 6) {
+                ip = pkt;
+                ipLen = caplen;
+                ipVer = v;
+            }
+        }
+
+        const uint8_t *udp = NULL;
+        uint32_t udpLen = 0;
+        char srcBuf[INET6_ADDRSTRLEN] = {0};
+
+        if (ipVer == 4 && ipLen >= 20) {
             uint8_t ihl = (ip[0] & 0x0F) * 4;
-            uint8_t proto = ip[9];
-            if (proto == 17 && ihl >= 20 && 14 + ihl + 8 + 12 <= caplen) {
-                const uint8_t *udp = ip + ihl;
-                uint16_t dstPort = ((uint16_t)udp[2] << 8) | udp[3];
-                if (dstPort == 53) {
-                    const uint8_t *dns = udp + 8;
-                    uint32_t dnsLen = caplen - (14 + ihl + 8);
-                    // QR bit == 0 means Query, QDCOUNT >= 1
-                    uint16_t flags = ((uint16_t)dns[2] << 8) | dns[3];
-                    uint16_t qdcount = ((uint16_t)dns[4] << 8) | dns[5];
-                    if ((flags & 0x8000) == 0 && qdcount >= 1) {
-                        NSMutableString *qname = [NSMutableString string];
-                        uint32_t pos = 12;
-                        while (pos < dnsLen) {
-                            uint8_t labLen = dns[pos++];
-                            if (labLen == 0) break;
-                            if (labLen > 63 || pos + labLen > dnsLen) {
-                                qname = nil;
-                                break;
-                            }
-                            if (qname.length > 0) [qname appendString:@"."];
-                            NSString *seg = [[NSString alloc] initWithBytes:dns + pos length:labLen encoding:NSASCIIStringEncoding];
-                            if (!seg) { qname = nil; break; }
-                            [qname appendString:seg];
-                            pos += labLen;
+            if (ip[9] == 17 && ihl >= 20 && ihl + 8 + 12 <= ipLen) {
+                udp = ip + ihl;
+                udpLen = ipLen - ihl;
+                inet_ntop(AF_INET, ip + 12, srcBuf, sizeof(srcBuf));
+            }
+        } else if (ipVer == 6 && ipLen >= 40) {
+            if (ip[6] == 17 && 40 + 8 + 12 <= ipLen) {
+                udp = ip + 40;
+                udpLen = ipLen - 40;
+                inet_ntop(AF_INET6, ip + 8, srcBuf, sizeof(srcBuf));
+            }
+        }
+
+        if (udp && udpLen >= 20) {
+            uint16_t dstPort = ((uint16_t)udp[2] << 8) | udp[3];
+            if (dstPort == 53) {
+                const uint8_t *dns = udp + 8;
+                uint32_t dnsLen = udpLen - 8;
+                // QR bit == 0 means Query, QDCOUNT >= 1
+                uint16_t flags = ((uint16_t)dns[2] << 8) | dns[3];
+                uint16_t qdcount = ((uint16_t)dns[4] << 8) | dns[5];
+                if ((flags & 0x8000) == 0 && qdcount >= 1) {
+                    NSMutableString *qname = [NSMutableString string];
+                    uint32_t pos = 12;
+                    while (pos < dnsLen) {
+                        uint8_t labLen = dns[pos++];
+                        if (labLen == 0) break;
+                        if (labLen > 63 || pos + labLen > dnsLen) {
+                            qname = nil;
+                            break;
                         }
-                        if (qname.length > 0 && pos + 4 <= dnsLen) {
-                            uint16_t qtype = ((uint16_t)dns[pos] << 8) | dns[pos + 1];
-                            char srcBuf[INET_ADDRSTRLEN] = {0};
-                            inet_ntop(AF_INET, ip + 12, srcBuf, sizeof(srcBuf));
-                            NSDictionary *entry = @{
-                                @"ts": @((long long)bh->bh_tstamp.tv_sec),
-                                @"client_ip": [NSString stringWithUTF8String:srcBuf],
-                                @"domain": qname,
-                                @"qtype": AGDnsQTypeName(qtype)
-                            };
-                            _totalQueries++;
-                            [_logs addObject:entry];
-                            if (_logs.count > kAGMaxDnsLogs) {
-                                [_logs removeObjectAtIndex:0];
-                            }
-                            AGDnsSnoopEventBlock cb = self.onQuery;
-                            if (cb) cb(entry);
+                        if (qname.length > 0) [qname appendString:@"."];
+                        NSString *seg = [[NSString alloc] initWithBytes:dns + pos length:labLen encoding:NSASCIIStringEncoding];
+                        if (!seg) { qname = nil; break; }
+                        [qname appendString:seg];
+                        pos += labLen;
+                    }
+                    if (qname.length > 0 && pos + 4 <= dnsLen) {
+                        uint16_t qtype = ((uint16_t)dns[pos] << 8) | dns[pos + 1];
+                        NSDictionary *entry = @{
+                            @"ts": @((long long)bh->bh_tstamp.tv_sec),
+                            @"client_ip": [NSString stringWithUTF8String:srcBuf],
+                            @"domain": qname,
+                            @"qtype": AGDnsQTypeName(qtype)
+                        };
+                        _totalQueries++;
+                        [_logs addObject:entry];
+                        if (_logs.count > kAGMaxDnsLogs) {
+                            [_logs removeObjectAtIndex:0];
+                        }
+                        AGDnsSnoopEventBlock cb = [self.onQuery copy];
+                        if (cb) {
+                            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                                cb(entry);
+                            });
                         }
                     }
                 }
             }
         }
-        ptr += AG_BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
+
+        size_t step = AG_BPF_WORDALIGN((size_t)bh->bh_hdrlen + (size_t)bh->bh_caplen);
+        if (step == 0 || step > avail) break;
+        ptr += step;
     }
 }
 
@@ -243,14 +353,14 @@ static NSString *AGDnsQTypeName(uint16_t qtype) {
     if (_readSource) {
         dispatch_source_cancel(_readSource);
         _readSource = nil;
-    }
-    if (_bpfFd >= 0) {
+        _bpfFd = -1;
+    } else if (_bpfFd >= 0) {
         close(_bpfFd);
         _bpfFd = -1;
     }
     if (_buf) {
         free(_buf);
-        _buf = nil;
+        _buf = NULL;
     }
 }
 

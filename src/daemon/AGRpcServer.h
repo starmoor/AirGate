@@ -27,6 +27,53 @@
 @class AGUpnpIgdServer;
 @class AGWifiKeepAlive;
 
+typedef NSDictionary *(^AGRpcHandler)(id reqId, NSDictionary *params, int clientFd, BOOL *keepOpen, BOOL *handoff);
+
+static inline NSString *AGParamString(NSDictionary *params, NSString *key, NSString *fallback) {
+    id val = params[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : fallback;
+}
+
+static inline NSNumber *AGParamNumber(NSDictionary *params, NSString *key) {
+    id val = params[key];
+    return [val isKindOfClass:[NSNumber class]] ? (NSNumber *)val : nil;
+}
+
+static inline BOOL AGParamBool(NSDictionary *params, NSString *key, BOOL fallback) {
+    id val = params[key];
+    return [val isKindOfClass:[NSNumber class]] ? [(NSNumber *)val boolValue] : fallback;
+}
+
+static inline NSInteger AGParamIntClamped(NSDictionary *params, NSString *key, NSInteger fallback, NSInteger minVal, NSInteger maxVal) {
+    id val = params[key];
+    if (![val isKindOfClass:[NSNumber class]]) return fallback;
+    NSInteger v = [(NSNumber *)val integerValue];
+    if (v < minVal) return minVal;
+    if (v > maxVal) return maxVal;
+    return v;
+}
+
+static inline uint64_t AGParamUInt64Clamped(NSDictionary *params, NSString *key, uint64_t fallback, uint64_t minVal, uint64_t maxVal) {
+    id val = params[key];
+    if (![val isKindOfClass:[NSNumber class]]) return fallback;
+    long long raw = [(NSNumber *)val longLongValue];
+    if (raw < 0) return minVal;
+    uint64_t v = (uint64_t)raw;
+    if (v < minVal) return minVal;
+    if (v > maxVal) return maxVal;
+    return v;
+}
+
+static inline NSDictionary *AGParamDict(NSDictionary *params, NSString *key) {
+    id val = params[key];
+    return [val isKindOfClass:[NSDictionary class]] ? (NSDictionary *)val : nil;
+}
+
+static inline NSArray *AGParamArray(NSDictionary *params, NSString *key) {
+    id val = params[key];
+    return [val isKindOfClass:[NSArray class]] ? (NSArray *)val : nil;
+}
+
 @interface AGRpcServer : NSObject
 
 @property (nonatomic, strong) AGTelemetry *telemetry;
@@ -55,8 +102,23 @@
 @property (nonatomic, strong) AGWifiKeepAlive *wifiKeepAlive;
 
 - (BOOL)startAtPath:(NSString *)socketPath error:(NSError **)error;
-- (void)applyRuntimeConfig:(NSDictionary *)cfg;
 - (void)publishEvent:(NSString *)type data:(NSDictionary *)data;
 - (void)stop;
+
+@end
+
+@interface AGRpcServer (Handlers)
+
+- (void)applyRuntimeConfig:(NSDictionary *)cfg;
+- (NSDictionary *)errorResponse:(id)reqId code:(NSInteger)code message:(NSString *)msg;
+- (NSDictionary *)okResponse:(id)reqId result:(id)result;
+- (NSDictionary *)performConfigMutation:(NSDictionary *(^)(void))block;
+- (NSUInteger)subscriberCount;
+- (time_t)startTime;
+- (NSArray<NSString *> *)registeredMethodNames;
+
+- (void)registerSystemHandlers:(NSMutableDictionary<NSString *, AGRpcHandler> *)handlers;
+- (void)registerNetworkHandlers:(NSMutableDictionary<NSString *, AGRpcHandler> *)handlers;
+- (void)registerServiceHandlers:(NSMutableDictionary<NSString *, AGRpcHandler> *)handlers;
 
 @end

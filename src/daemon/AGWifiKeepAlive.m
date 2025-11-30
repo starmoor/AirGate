@@ -3,6 +3,7 @@
 #import <dlfcn.h>
 #import <net/if.h>
 #import <notify.h>
+#import <stdatomic.h>
 #import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <unistd.h>
@@ -61,7 +62,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
     NSString *_mode; // "off" | "hotspot" | "always"
     BOOL _suspendedByPowerGuard;
 
-    BOOL _engaged;
+    _Atomic(BOOL) _engaged;
     time_t _engagedSince;
     AG_IOPMAssertionID _sysAssertionId;
     BOOL _sysAssertionActive;
@@ -77,7 +78,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _queue = dispatch_queue_create("com.starmoor.airgate.wifikeyalive", DISPATCH_QUEUE_SERIAL);
+        _queue = dispatch_queue_create("com.starmoor.airgate.wifikeepalive", DISPATCH_QUEUE_SERIAL);
         _mode = @"off";
         _netChangeToken = NOTIFY_TOKEN_INVALID;
         _lastError = @"";
@@ -91,7 +92,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (BOOL)active {
-    return _engaged;
+    return atomic_load(&_engaged);
 }
 
 - (void)registerWatchersLocked {
@@ -123,7 +124,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (void)engageLocked {
-    if (_engaged) return;
+    if (atomic_load(&_engaged)) return;
     _lastError = @"";
 
     // 1. IOKit PreventUserIdleSystemSleep assertion
@@ -172,14 +173,16 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
         }
     }
 
-    _engaged = (_sysAssertionActive || _netAssertionActive || _wifiClient != NULL);
-    if (_engaged) {
+    BOOL nowEngaged = (_sysAssertionActive || _netAssertionActive || _wifiClient != NULL);
+    atomic_store(&_engaged, nowEngaged);
+    if (nowEngaged) {
         _engagedSince = time(NULL);
         AGLog(@"WiFiKeepAlive engaged (mode=%@, sysAssert=%d[%u], netAssert=%d[%u], wifiClient=%d, wow=%d)",
               _mode, _sysAssertionActive, _sysAssertionId, _netAssertionActive, _netAssertionId,
               _wifiClient != NULL, _wifiWowRequested);
-        if (self.onEvent) {
-            self.onEvent(@"wifi_keepalive.changed", @{
+        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+        if (evCb) {
+            evCb(@"wifi_keepalive.changed", @{
                 @"mode": _mode ?: @"off",
                 @"active": @YES
             });
@@ -188,7 +191,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (void)releaseLocked {
-    BOOL wasEngaged = _engaged;
+    BOOL wasEngaged = atomic_load(&_engaged);
 
     if (_sysAssertionActive && pIOPMAssertionRelease) {
         pIOPMAssertionRelease(_sysAssertionId);
@@ -210,13 +213,14 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
         _wifiClient = NULL;
     }
     _wifiWowRequested = NO;
-    _engaged = NO;
+    atomic_store(&_engaged, NO);
     _engagedSince = 0;
 
     if (wasEngaged) {
         AGLog(@"WiFiKeepAlive released (mode=%@, powerGuard=%d)", _mode, _suspendedByPowerGuard);
-        if (self.onEvent) {
-            self.onEvent(@"wifi_keepalive.changed", @{
+        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+        if (evCb) {
+            evCb(@"wifi_keepalive.changed", @{
                 @"mode": _mode ?: @"off",
                 @"active": @NO
             });
@@ -292,7 +296,7 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
         BOOL en0Up = AGIsIfUpRunning("en0");
         st = @{
             @"mode": self->_mode ?: @"off",
-            @"active": @(self->_engaged),
+            @"active": @(atomic_load(&self->_engaged)),
             @"suspended_by_power_guard": @(self->_suspendedByPowerGuard),
             @"sys_assertion_active": @(self->_sysAssertionActive),
             @"sys_assertion_id": @(self->_sysAssertionId),

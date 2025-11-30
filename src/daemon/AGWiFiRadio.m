@@ -4,22 +4,65 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+static const char *AGStripObjCTypeQualifiers(const char *t) {
+    while (t && *t && strchr("rnNoORV", *t)) t++;
+    return t ?: "";
+}
+
 static id AGMsgObj(id obj, const char *selName) {
+    if (!obj) return nil;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return nil;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return nil;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return nil;
+    char code = AGStripObjCTypeQualifiers(retType)[0];
+    free(retType);
+    if (code != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
 static NSInteger AGMsgInt(id obj, const char *selName, NSInteger fallback) {
+    if (!obj) return fallback;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return fallback;
-    return ((NSInteger (*)(id, SEL))objc_msgSend)(obj, sel);
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return fallback;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return fallback;
+    char code = AGStripObjCTypeQualifiers(retType)[0];
+    free(retType);
+    switch (code) {
+        case 'B': return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel) ? 1 : 0;
+        case 'c': return (NSInteger)((signed char (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'C': return (NSInteger)((unsigned char (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 's': return (NSInteger)((short (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'S': return (NSInteger)((unsigned short (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'i': return (NSInteger)((int (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'I': return (NSInteger)((unsigned int (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'l': return (NSInteger)((long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'L': return (NSInteger)((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'q': return (NSInteger)((long long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'Q': return (NSInteger)((unsigned long long (*)(id, SEL))objc_msgSend)(obj, sel);
+        default:  return fallback;
+    }
 }
 
 static double AGMsgDouble(id obj, const char *selName, double fallback) {
+    if (!obj) return fallback;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return fallback;
-    return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return fallback;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return fallback;
+    char code = AGStripObjCTypeQualifiers(retType)[0];
+    free(retType);
+    if (code == 'd') {
+        return ((double (*)(id, SEL))objc_msgSend)(obj, sel);
+    }
+    if (code == 'f') {
+        return (double)((float (*)(id, SEL))objc_msgSend)(obj, sel);
+    }
+    return fallback;
 }
 
 static NSString *AGFormatPHYMode(NSInteger mode) {
@@ -73,28 +116,27 @@ static NSArray<NSNumber *> *AGParsePerAntennaRSSI(id raw) {
     return out;
 }
 
+static void AGLoadCoreWiFiOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/PrivateFrameworks/CoreWiFi.framework/CoreWiFi", RTLD_LAZY);
+        if (!handle) {
+            AGLog(@"AGWiFiRadio: CoreWiFi dlopen failed: %s", dlerror());
+        }
+    });
+}
+
 @implementation AGWiFiRadio {
     dispatch_queue_t _queue;
-    void *_coreWifiHandle;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.wifiradio", DISPATCH_QUEUE_SERIAL);
-        _coreWifiHandle = dlopen("/System/Library/PrivateFrameworks/CoreWiFi.framework/CoreWiFi", RTLD_LAZY);
-        if (!_coreWifiHandle) {
-            AGLog(@"AGWiFiRadio: CoreWiFi dlopen failed: %s", dlerror());
-        }
+        AGLoadCoreWiFiOnce();
     }
     return self;
-}
-
-- (void)dealloc {
-    if (_coreWifiHandle) {
-        dlclose(_coreWifiHandle);
-        _coreWifiHandle = NULL;
-    }
 }
 
 - (id)createActivatedInterface {

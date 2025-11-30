@@ -2,6 +2,7 @@
 #import "AGLog.h"
 #import <arpa/inet.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <ifaddrs.h>
 #import <math.h>
 #import <net/if.h>
@@ -118,6 +119,8 @@ static NSString *AGBroadcastForInterface(NSString *iface) {
     if (fd < 0) {
         return @{@"ok": @NO, @"host": host, @"error": [NSString stringWithFormat:@"socket failed: %s", strerror(errno)]};
     }
+    int fdFlags = fcntl(fd, F_GETFL, 0);
+    if (fdFlags >= 0) fcntl(fd, F_SETFL, fdFlags | O_NONBLOCK);
     if (ifindex > 0) {
         setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
     }
@@ -159,11 +162,16 @@ static NSString *AGBroadcastForInterface(NSString *iface) {
                 if (rem <= 0) break;
                 struct pollfd pfd = { .fd = fd, .events = POLLIN };
                 int pr = poll(&pfd, 1, (int)rem);
+                if (pr < 0 && errno == EINTR) continue;
                 if (pr <= 0) break;
 
                 struct sockaddr_in from;
                 socklen_t fromLen = sizeof(from);
                 ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &fromLen);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                    break;
+                }
                 if (n < (ssize_t)(sizeof(struct ip) + 8)) continue;
 
                 struct ip *ipHdr = (struct ip *)rx;
@@ -267,6 +275,8 @@ static NSString *AGBroadcastForInterface(NSString *iface) {
     if (fd < 0) {
         return @{@"ok": @NO, @"host": host, @"error": [NSString stringWithFormat:@"socket failed: %s", strerror(errno)]};
     }
+    int fdFlags = fcntl(fd, F_GETFL, 0);
+    if (fdFlags >= 0) fcntl(fd, F_SETFL, fdFlags | O_NONBLOCK);
     if (ifindex > 0) {
         setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
     }
@@ -307,11 +317,16 @@ static NSString *AGBroadcastForInterface(NSString *iface) {
                 if (rem <= 0) break;
                 struct pollfd pfd = { .fd = fd, .events = POLLIN };
                 int pr = poll(&pfd, 1, (int)rem);
+                if (pr < 0 && errno == EINTR) continue;
                 if (pr <= 0) break;
 
                 struct sockaddr_in from;
                 socklen_t fromLen = sizeof(from);
                 ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &fromLen);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+                    break;
+                }
                 if (n < (ssize_t)(sizeof(struct ip) + 8)) continue;
 
                 struct ip *ipHdr = (struct ip *)rx;
@@ -336,7 +351,7 @@ static NSString *AGBroadcastForInterface(NSString *iface) {
                     if ((size_t)n < innerOff + 20) continue;
                     struct ip *innerIP = (struct ip *)(rx + innerOff);
                     size_t innerIPLen = (size_t)innerIP->ip_hl * 4;
-                    if (innerIPLen < 20 || (size_t)n < innerOff + innerIPLen + 8) continue;
+                    if (innerIP->ip_p != IPPROTO_ICMP || innerIPLen < 20 || (size_t)n < innerOff + innerIPLen + 8) continue;
                     struct icmp *innerIcmp = (struct icmp *)(rx + innerOff + innerIPLen);
                     if (ntohs(innerIcmp->icmp_id) == icmpID &&
                         ntohs(innerIcmp->icmp_seq) == (uint16_t)ttl) {

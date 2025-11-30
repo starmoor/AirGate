@@ -33,11 +33,20 @@ static NSString *AGRunCommandStdout(NSString *execPath, NSArray<NSString *> *arg
     posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
     if (devnull >= 0) {
         posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&actions, devnull);
     }
     posix_spawn_file_actions_addclose(&actions, pipefd[1]);
 
     NSUInteger argc = args.count + 1;
     char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    if (!argv) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        if (devnull >= 0) close(devnull);
+        if (outExitCode) *outExitCode = -1;
+        return @"";
+    }
     argv[0] = (char *)execPath.UTF8String;
     for (NSUInteger i = 0; i < args.count; i++) {
         argv[i + 1] = (char *)args[i].UTF8String;
@@ -66,9 +75,12 @@ static NSString *AGRunCommandStdout(NSString *execPath, NSArray<NSString *> *arg
     close(pipefd[0]);
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t wp = 0;
+    do {
+        wp = waitpid(pid, &status, 0);
+    } while (wp < 0 && errno == EINTR);
     if (outExitCode) {
-        *outExitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        *outExitCode = (wp == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
     }
     return [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
 }
@@ -86,15 +98,25 @@ static NSString *AGNormalizeMAC(NSString *raw) {
 }
 
 @implementation AGBridgeManager {
+    dispatch_queue_t _queue;
     NSMutableSet<NSString *> *_attachedMembers;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _queue = dispatch_queue_create("com.starmoor.airgate.bridge", DISPATCH_QUEUE_SERIAL);
         _attachedMembers = [NSMutableSet set];
     }
     return self;
+}
+
+- (NSSet<NSString *> *)attachedMembersSnapshot {
+    __block NSSet<NSString *> *snap = nil;
+    dispatch_sync(_queue, ^{
+        snap = [self->_attachedMembers copy];
+    });
+    return snap ?: [NSSet set];
 }
 
 - (NSArray<NSDictionary *> *)listIPv6NeighborsForInterface:(NSString *)ifnameFilter {
@@ -138,6 +160,7 @@ static NSString *AGNormalizeMAC(NSString *raw) {
 }
 
 - (NSDictionary *)bridgeInfoWithConfig:(NSDictionary *)config {
+    NSSet<NSString *> *attachedSnap = [self attachedMembersSnapshot];
     int rc = 0;
     NSString *out = AGRunCommandStdout(@"/usr/sbin/ifconfig", @[@"bridge100"], &rc);
     if (rc != 0 || out.length == 0) {
@@ -147,7 +170,7 @@ static NSString *AGNormalizeMAC(NSString *raw) {
             @"members": @[],
             @"mac_table": @[],
             @"ipv6_neighbors": @[],
-            @"attached_usb_members": _attachedMembers.allObjects ?: @[]
+            @"attached_usb_members": attachedSnap.allObjects ?: @[]
         };
     }
 
@@ -262,7 +285,7 @@ static NSString *AGNormalizeMAC(NSString *raw) {
                 [members addObject:@{
                     @"name": mName,
                     @"flags": mFlags,
-                    @"managed": @([_attachedMembers containsObject:mName])
+                    @"managed": @([attachedSnap containsObject:mName])
                 }];
             }
         }
@@ -283,12 +306,12 @@ static NSString *AGNormalizeMAC(NSString *raw) {
         @"members": members,
         @"mac_table": macTable,
         @"ipv6_neighbors": ndpBridge,
-        @"attached_usb_members": _attachedMembers.allObjects ?: @[]
+        @"attached_usb_members": attachedSnap.allObjects ?: @[]
     };
 }
 
 - (BOOL)setBridgeMember:(NSString *)ifname attached:(BOOL)attach error:(NSError **)error {
-    if (ifname.length == 0 || if_nametoindex(ifname.UTF8String) == 0) {
+    if (ifname.length == 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGateBridge"
                                          code:-32602
@@ -312,7 +335,28 @@ static NSString *AGNormalizeMAC(NSString *raw) {
         return NO;
     }
 
-    if (if_nametoindex("bridge100") == 0) {
+    BOOL ifaceExists = (if_nametoindex(ifname.UTF8String) != 0);
+    BOOL bridgeExists = (if_nametoindex("bridge100") != 0);
+
+    if (!attach && (!ifaceExists || !bridgeExists)) {
+        dispatch_sync(_queue, ^{
+            [self->_attachedMembers removeObject:ifname];
+        });
+        AGLog(@"Bridge member deletem: %@ already absent (iface=%d, bridge=%d), cleared tracking",
+              ifname, ifaceExists, bridgeExists);
+        return YES;
+    }
+
+    if (!ifaceExists) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"AirGateBridge"
+                                         code:-32602
+                                     userInfo:@{ NSLocalizedDescriptionKey: @"Interface not found" }];
+        }
+        return NO;
+    }
+
+    if (!bridgeExists) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGateBridge"
                                          code:-32004
@@ -333,23 +377,30 @@ static NSString *AGNormalizeMAC(NSString *raw) {
         return NO;
     }
 
-    if (attach) {
-        [_attachedMembers addObject:ifname];
-    } else {
-        [_attachedMembers removeObject:ifname];
-    }
+    dispatch_sync(_queue, ^{
+        if (attach) {
+            [self->_attachedMembers addObject:ifname];
+        } else {
+            [self->_attachedMembers removeObject:ifname];
+        }
+    });
     AGLog(@"Bridge member %@: %@", op, ifname);
     return YES;
 }
 
 - (void)detachTrackedMembers {
-    NSArray<NSString *> *list = _attachedMembers.allObjects;
+    __block NSArray<NSString *> *list = nil;
+    dispatch_sync(_queue, ^{
+        list = self->_attachedMembers.allObjects;
+        [self->_attachedMembers removeAllObjects];
+    });
     for (NSString *ifname in list) {
-        int rc = 0;
-        (void)AGRunCommandStdout(@"/usr/sbin/ifconfig", @[@"bridge100", @"deletem", ifname], &rc);
-        AGLog(@"Bridge detached tracked member %@ (rc=%d)", ifname, rc);
+        if (if_nametoindex("bridge100") != 0 && if_nametoindex(ifname.UTF8String) != 0) {
+            int rc = 0;
+            (void)AGRunCommandStdout(@"/usr/sbin/ifconfig", @[@"bridge100", @"deletem", ifname], &rc);
+            AGLog(@"Bridge detached tracked member %@ (rc=%d)", ifname, rc);
+        }
     }
-    [_attachedMembers removeAllObjects];
 }
 
 @end

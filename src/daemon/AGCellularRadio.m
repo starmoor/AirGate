@@ -4,22 +4,72 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+static const char *AGCTStripTypeQualifiers(const char *t) {
+    while (t && *t && strchr("rnNoORV", *t)) t++;
+    return t ?: "";
+}
+
 static id AGCTMsgObj(id obj, const char *selName) {
+    if (!obj) return nil;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return nil;
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return nil;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return nil;
+    char code = AGCTStripTypeQualifiers(retType)[0];
+    free(retType);
+    if (code != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
 static NSInteger AGCTMsgInt(id obj, const char *selName, NSInteger fallback) {
+    if (!obj) return fallback;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return fallback;
-    return ((NSInteger (*)(id, SEL))objc_msgSend)(obj, sel);
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return fallback;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return fallback;
+    char code = AGCTStripTypeQualifiers(retType)[0];
+    free(retType);
+    switch (code) {
+        case 'B': return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel) ? 1 : 0;
+        case 'c': return (NSInteger)((signed char (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'C': return (NSInteger)((unsigned char (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 's': return (NSInteger)((short (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'S': return (NSInteger)((unsigned short (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'i': return (NSInteger)((int (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'I': return (NSInteger)((unsigned int (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'l': return (NSInteger)((long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'L': return (NSInteger)((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'q': return (NSInteger)((long long (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'Q': return (NSInteger)((unsigned long long (*)(id, SEL))objc_msgSend)(obj, sel);
+        default:  return fallback;
+    }
 }
 
 static BOOL AGCTMsgBool(id obj, const char *selName, BOOL fallback) {
+    if (!obj) return fallback;
     SEL sel = sel_registerName(selName);
-    if (!obj || ![obj respondsToSelector:sel]) return fallback;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) return fallback;
+    char *retType = method_copyReturnType(m);
+    if (!retType) return fallback;
+    char code = AGCTStripTypeQualifiers(retType)[0];
+    free(retType);
+    switch (code) {
+        case 'B': return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+        case 'c': return ((signed char (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'C': return ((unsigned char (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 's': return ((short (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'S': return ((unsigned short (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'i': return ((int (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'I': return ((unsigned int (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'l': return ((long (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'L': return ((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'q': return ((long long (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        case 'Q': return ((unsigned long long (*)(id, SEL))objc_msgSend)(obj, sel) != 0;
+        default:  return fallback;
+    }
 }
 
 static NSString *AGCTFormatRAT(NSString *raw) {
@@ -131,28 +181,30 @@ static NSDictionary *AGCTParseCellDict(NSDictionary *raw) {
     return d;
 }
 
+static void AGLoadCoreTelephonyOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+        if (!handle) {
+            AGLog(@"AGCellularRadio: CoreTelephony dlopen failed: %s", dlerror());
+        }
+    });
+}
+
 @implementation AGCellularRadio {
     dispatch_queue_t _queue;
-    void *_ctHandle;
+    dispatch_queue_t _ctQueue;
+    id _ctClient;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.cellular", DISPATCH_QUEUE_SERIAL);
-        _ctHandle = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
-        if (!_ctHandle) {
-            AGLog(@"AGCellularRadio: CoreTelephony dlopen failed: %s", dlerror());
-        }
+        _ctQueue = dispatch_queue_create("com.starmoor.airgate.ct.req", DISPATCH_QUEUE_SERIAL);
+        AGLoadCoreTelephonyOnce();
     }
     return self;
-}
-
-- (void)dealloc {
-    if (_ctHandle) {
-        dlclose(_ctHandle);
-        _ctHandle = NULL;
-    }
 }
 
 - (NSDictionary<NSString *, id> *)radioInfo {
@@ -164,19 +216,21 @@ static NSDictionary *AGCTParseCellDict(NSDictionary *raw) {
 }
 
 - (NSDictionary<NSString *, id> *)queryRadioInfoLocked {
-    Class ctcCls = NSClassFromString(@"CoreTelephonyClient");
-    if (!ctcCls) {
-        return @{@"available": @NO, @"error": @"CoreTelephonyClient class unavailable"};
+    if (!_ctClient) {
+        Class ctcCls = NSClassFromString(@"CoreTelephonyClient");
+        if (!ctcCls) {
+            return @{@"available": @NO, @"error": @"CoreTelephonyClient class unavailable"};
+        }
+        SEL initSel = sel_registerName("initWithQueue:");
+        if (![ctcCls instancesRespondToSelector:initSel]) {
+            return @{@"available": @NO, @"error": @"CoreTelephonyClient initWithQueue unsupported"};
+        }
+        _ctClient = ((id (*)(id, SEL, dispatch_queue_t))objc_msgSend)([ctcCls alloc], initSel, _ctQueue);
+        if (!_ctClient) {
+            return @{@"available": @NO, @"error": @"Failed to create CoreTelephonyClient"};
+        }
     }
-    dispatch_queue_t ctq = dispatch_queue_create("com.starmoor.airgate.ct.req", DISPATCH_QUEUE_SERIAL);
-    SEL initSel = sel_registerName("initWithQueue:");
-    if (![ctcCls instancesRespondToSelector:initSel]) {
-        return @{@"available": @NO, @"error": @"CoreTelephonyClient initWithQueue unsupported"};
-    }
-    id client = ((id (*)(id, SEL, dispatch_queue_t))objc_msgSend)([ctcCls alloc], initSel, ctq);
-    if (!client) {
-        return @{@"available": @NO, @"error": @"Failed to create CoreTelephonyClient"};
-    }
+    id client = _ctClient;
 
     NSError *subErr = nil;
     id subInfo = nil;
@@ -316,13 +370,14 @@ static NSDictionary *AGCTParseCellDict(NSDictionary *raw) {
                 cellInfoObj = info;
                 dispatch_semaphore_signal(sem);
             });
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            id completedCellInfo = (timedOut == 0) ? cellInfoObj : nil;
 
-            NSArray *rawCells = AGCTMsgObj(cellInfoObj, "legacyInfo");
-            if (![rawCells isKindOfClass:[NSArray class]]) {
+            NSArray *rawCells = completedCellInfo ? AGCTMsgObj(completedCellInfo, "legacyInfo") : nil;
+            if (completedCellInfo && ![rawCells isKindOfClass:[NSArray class]]) {
                 // Fallback KVC on "legacyInfo" or "info"
                 @try {
-                    rawCells = [cellInfoObj valueForKey:@"legacyInfo"];
+                    rawCells = [completedCellInfo valueForKey:@"legacyInfo"];
                 } @catch (NSException *ex) {
                     rawCells = nil;
                 }

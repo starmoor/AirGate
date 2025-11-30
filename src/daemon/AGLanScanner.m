@@ -49,37 +49,88 @@ static NSString *AGFormatIPv4(uint32_t hostOrderIp) {
 }
 
 static NSString *AGServiceNameForPort(uint16_t port) {
-    switch (port) {
-        case 21: return @"ftp";
-        case 22: return @"ssh";
-        case 23: return @"telnet";
-        case 53: return @"dns";
-        case 80: return @"http";
-        case 139: return @"netbios";
-        case 443: return @"https";
-        case 445: return @"smb";
-        case 548: return @"afp";
-        case 554: return @"rtsp";
-        case 631: return @"ipp";
-        case 1080: return @"socks";
-        case 1883: return @"mqtt";
-        case 3306: return @"mysql";
-        case 3389: return @"rdp";
-        case 5000: return @"upnp-http";
-        case 5353: return @"mdns";
-        case 5900: return @"vnc";
-        case 6379: return @"redis";
-        case 7890: return @"proxy";
-        case 8080: return @"http-alt";
-        case 8443: return @"https-alt";
-        case 9090: return @"admin";
-        case 62078: return @"iphone-sync";
-        default: {
-            struct servent *se = getservbyport(htons(port), "tcp");
-            if (se && se->s_name) return [NSString stringWithUTF8String:se->s_name];
-            return @"";
+    static const struct {
+        uint16_t port;
+        const char *name;
+    } kCommonServices[] = {
+        { 20, "ftp-data" },
+        { 21, "ftp" },
+        { 22, "ssh" },
+        { 23, "telnet" },
+        { 25, "smtp" },
+        { 53, "dns" },
+        { 67, "dhcp" },
+        { 68, "dhcp" },
+        { 80, "http" },
+        { 110, "pop3" },
+        { 111, "rpcbind" },
+        { 123, "ntp" },
+        { 135, "msrpc" },
+        { 137, "netbios-ns" },
+        { 138, "netbios-dgm" },
+        { 139, "netbios" },
+        { 143, "imap" },
+        { 161, "snmp" },
+        { 389, "ldap" },
+        { 443, "https" },
+        { 445, "smb" },
+        { 465, "smtps" },
+        { 514, "syslog" },
+        { 548, "afp" },
+        { 554, "rtsp" },
+        { 587, "submission" },
+        { 631, "ipp" },
+        { 636, "ldaps" },
+        { 873, "rsync" },
+        { 993, "imaps" },
+        { 995, "pop3s" },
+        { 1080, "socks" },
+        { 1433, "mssql" },
+        { 1521, "oracle" },
+        { 1883, "mqtt" },
+        { 2049, "nfs" },
+        { 2375, "docker" },
+        { 2376, "docker-tls" },
+        { 3000, "http-dev" },
+        { 3306, "mysql" },
+        { 3389, "rdp" },
+        { 5000, "upnp-http" },
+        { 5353, "mdns" },
+        { 5432, "postgresql" },
+        { 5900, "vnc" },
+        { 6379, "redis" },
+        { 7890, "proxy" },
+        { 8000, "http-alt" },
+        { 8080, "http-alt" },
+        { 8443, "https-alt" },
+        { 8883, "mqtts" },
+        { 9000, "http-alt" },
+        { 9090, "admin" },
+        { 9200, "elasticsearch" },
+        { 27017, "mongodb" },
+        { 62078, "iphone-sync" },
+    };
+    for (size_t i = 0; i < sizeof(kCommonServices) / sizeof(kCommonServices[0]); i++) {
+        if (kCommonServices[i].port == port) {
+            return [NSString stringWithUTF8String:kCommonServices[i].name];
         }
     }
+    return @"";
+}
+
+static BOOL AGParseStrictPortNumber(NSString *s, NSInteger *outPort) {
+    NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    if (t.length == 0 || t.length > 5) return NO;
+    const char *cs = t.UTF8String;
+    if (!cs) return NO;
+    for (const char *c = cs; *c != '\0'; c++) {
+        if (*c < '0' || *c > '9') return NO;
+    }
+    char *endptr = NULL;
+    long val = strtol(cs, &endptr, 10);
+    if (endptr == cs || *endptr != '\0' || val < 1 || val > 65535) return NO;
+    if (outPort) *outPort = (NSInteger)val;
+    return YES;
 }
 
 static NSArray<NSNumber *> *AGDefaultScanPorts(void) {
@@ -101,9 +152,10 @@ static NSArray<NSNumber *> *AGParsePortSpec(NSString *spec, NSError **error) {
         if (p.length == 0) continue;
         NSRange dash = [p rangeOfString:@"-"];
         if (dash.location != NSNotFound) {
-            NSInteger start = [[p substringToIndex:dash.location] integerValue];
-            NSInteger end = [[p substringFromIndex:dash.location + 1] integerValue];
-            if (start < 1 || end > 65535 || start > end) {
+            NSString *left = [p substringToIndex:dash.location];
+            NSString *right = [p substringFromIndex:dash.location + 1];
+            NSInteger start = 0, end = 0;
+            if (!AGParseStrictPortNumber(left, &start) || !AGParseStrictPortNumber(right, &end) || start > end) {
                 if (error) *error = [NSError errorWithDomain:@"AGLanScanner" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid port range: %@", p]}];
                 return nil;
             }
@@ -112,8 +164,8 @@ static NSArray<NSNumber *> *AGParsePortSpec(NSString *spec, NSError **error) {
                 if (set.count >= 512) break;
             }
         } else {
-            NSInteger port = [p integerValue];
-            if (port < 1 || port > 65535) {
+            NSInteger port = 0;
+            if (!AGParseStrictPortNumber(p, &port)) {
                 if (error) *error = [NSError errorWithDomain:@"AGLanScanner" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Invalid port: %@", p]}];
                 return nil;
             }
@@ -304,6 +356,7 @@ static NSDictionary<NSString *, NSString *> *AGBuildKnownHostnames(void) {
             if (rem <= 0) break;
             struct pollfd pfd = { .fd = sock, .events = POLLIN, .revents = 0 };
             int pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0) break;
 
             for (;;) {
@@ -317,6 +370,7 @@ static NSDictionary<NSString *, NSString *> *AGBuildKnownHostnames(void) {
                     if (n < (ssize_t)sizeof(struct ip)) continue;
                     struct ip *iph = (struct ip *)rxBuf;
                     icmpOff = (size_t)iph->ip_hl * 4;
+                    if (icmpOff < 20) continue;
                 }
                 if ((size_t)n < icmpOff + 8) continue;
                 const uint8_t *icmp = rxBuf + icmpOff;
@@ -517,6 +571,7 @@ static NSDictionary<NSString *, NSString *> *AGBuildKnownHostnames(void) {
             double rem = deadline - AGNowMs();
             if (rem <= 0) break;
             int pr = poll(pfds, (nfds_t)count, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0) break;
 
             for (NSUInteger i = 0; i < count; i++) {

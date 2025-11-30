@@ -1,10 +1,17 @@
 #import "AGConfig.h"
+#import "AGLog.h"
 #import "AGPaths.h"
 #import <arpa/inet.h>
+#import <errno.h>
+#import <fcntl.h>
 #import <ifaddrs.h>
+#import <limits.h>
 #import <net/if.h>
 #import <net/if_dl.h>
 #import <netinet/in.h>
+#import <os/lock.h>
+#import <stdlib.h>
+#import <string.h>
 #import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
@@ -118,13 +125,66 @@ NSDictionary *AGConfigDefault(void) {
     };
 }
 
-NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch) {
-    NSMutableDictionary *merged = [base mutableCopy];
-    for (NSString *key in patch) {
+static BOOL AGValueMatchesSchemaType(id val, id schemaVal) {
+    if (!val || val == [NSNull null]) return NO;
+    if ([schemaVal isKindOfClass:[NSDictionary class]]) {
+        return [val isKindOfClass:[NSDictionary class]];
+    }
+    if ([schemaVal isKindOfClass:[NSNumber class]]) {
+        return [val isKindOfClass:[NSNumber class]];
+    }
+    if ([schemaVal isKindOfClass:[NSArray class]]) {
+        return [val isKindOfClass:[NSArray class]];
+    }
+    if ([schemaVal isKindOfClass:[NSString class]]) {
+        return [val isKindOfClass:[NSString class]];
+    }
+    return YES;
+}
+
+static NSDictionary *AGConfigMergeWithSchema(NSDictionary *base, NSDictionary *patch, NSDictionary *schema) {
+    NSMutableDictionary *merged = [base isKindOfClass:[NSDictionary class]]
+        ? [base mutableCopy]
+        : [NSMutableDictionary dictionary];
+    if (![patch isKindOfClass:[NSDictionary class]]) {
+        return [merged copy];
+    }
+
+    BOOL isFreeFormMap = ([schema isKindOfClass:[NSDictionary class]] && schema.count == 0);
+    for (id rawKey in patch) {
+        if (![rawKey isKindOfClass:[NSString class]]) continue;
+        NSString *key = (NSString *)rawKey;
         id patchVal = patch[key];
+        if (!patchVal || patchVal == [NSNull null]) continue;
+
         id baseVal = merged[key];
-        if ([baseVal isKindOfClass:[NSDictionary class]] && [patchVal isKindOfClass:[NSDictionary class]]) {
-            merged[key] = AGConfigMerge(baseVal, patchVal);
+        if (isFreeFormMap) {
+            merged[key] = patchVal;
+            continue;
+        }
+
+        id schemaVal = [schema isKindOfClass:[NSDictionary class]] ? schema[key] : nil;
+        if (schemaVal) {
+            if (!AGValueMatchesSchemaType(patchVal, schemaVal)) {
+                continue;
+            }
+            if ([schemaVal isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *subBase = [baseVal isKindOfClass:[NSDictionary class]]
+                    ? baseVal
+                    : (NSDictionary *)schemaVal;
+                merged[key] = AGConfigMergeWithSchema(subBase, patchVal, schemaVal);
+            } else {
+                merged[key] = patchVal;
+            }
+        } else if (baseVal) {
+            if (!AGValueMatchesSchemaType(patchVal, baseVal)) {
+                continue;
+            }
+            if ([baseVal isKindOfClass:[NSDictionary class]]) {
+                merged[key] = AGConfigMergeWithSchema(baseVal, patchVal, nil);
+            } else {
+                merged[key] = patchVal;
+            }
         } else {
             merged[key] = patchVal;
         }
@@ -132,7 +192,101 @@ NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch) {
     return [merged copy];
 }
 
-#import <os/lock.h>
+NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch) {
+    return AGConfigMergeWithSchema(base, patch, AGConfigDefault());
+}
+
+static BOOL AGValidatePatchWithSchema(NSDictionary *patch, NSDictionary *schema, NSString *prefix, NSError **error) {
+    if (![patch isKindOfClass:[NSDictionary class]]) {
+        if (error) {
+            NSString *desc = prefix.length > 0
+                ? [NSString stringWithFormat:@"Field '%@' must be an object", prefix]
+                : @"Config patch must be a JSON object";
+            *error = [NSError errorWithDomain:@"AirGateConfig"
+                                         code:1
+                                     userInfo:@{ NSLocalizedDescriptionKey: desc }];
+        }
+        return NO;
+    }
+
+    BOOL isFreeFormMap = ([schema isKindOfClass:[NSDictionary class]] && schema.count == 0);
+    for (id rawKey in patch) {
+        if (![rawKey isKindOfClass:[NSString class]]) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"AirGateConfig"
+                                             code:1
+                                         userInfo:@{ NSLocalizedDescriptionKey: @"Config keys must be strings" }];
+            }
+            return NO;
+        }
+        NSString *key = (NSString *)rawKey;
+        NSString *fieldPath = prefix.length > 0
+            ? [NSString stringWithFormat:@"%@.%@", prefix, key]
+            : key;
+        id val = patch[key];
+        if (!val || val == [NSNull null]) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"AirGateConfig"
+                                             code:1
+                                         userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Field '%@' must not be null", fieldPath] }];
+            }
+            return NO;
+        }
+        if (isFreeFormMap) {
+            continue;
+        }
+
+        id schemaVal = [schema isKindOfClass:[NSDictionary class]] ? schema[key] : nil;
+        if (!schemaVal) {
+            continue;
+        }
+        if ([schemaVal isKindOfClass:[NSDictionary class]]) {
+            if (![val isKindOfClass:[NSDictionary class]]) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"AirGateConfig"
+                                                 code:1
+                                             userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Field '%@' must be an object", fieldPath] }];
+                }
+                return NO;
+            }
+            if (!AGValidatePatchWithSchema(val, schemaVal, fieldPath, error)) {
+                return NO;
+            }
+        } else if ([schemaVal isKindOfClass:[NSNumber class]]) {
+            if (![val isKindOfClass:[NSNumber class]]) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"AirGateConfig"
+                                                 code:1
+                                             userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Field '%@' must be a number or boolean", fieldPath] }];
+                }
+                return NO;
+            }
+        } else if ([schemaVal isKindOfClass:[NSArray class]]) {
+            if (![val isKindOfClass:[NSArray class]]) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"AirGateConfig"
+                                                 code:1
+                                             userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Field '%@' must be an array", fieldPath] }];
+                }
+                return NO;
+            }
+        } else if ([schemaVal isKindOfClass:[NSString class]]) {
+            if (![val isKindOfClass:[NSString class]]) {
+                if (error) {
+                    *error = [NSError errorWithDomain:@"AirGateConfig"
+                                                 code:1
+                                             userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Field '%@' must be a string", fieldPath] }];
+                }
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+BOOL AGConfigValidatePatch(NSDictionary *patch, NSError **error) {
+    return AGValidatePatchWithSchema(patch, AGConfigDefault(), @"", error);
+}
 
 static os_unfair_lock gConfigCacheLock = OS_UNFAIR_LOCK_INIT;
 static NSDictionary *gCachedConfig = nil;
@@ -140,16 +294,41 @@ static struct timespec gCachedMtime = {0, 0};
 static off_t gCachedSize = -1;
 static ino_t gCachedIno = 0;
 
+static NSDictionary *AGConfigFallbackOrCached(void) {
+    os_unfair_lock_lock(&gConfigCacheLock);
+    NSDictionary *cached = gCachedConfig;
+    os_unfair_lock_unlock(&gConfigCacheLock);
+    if (cached) {
+        return cached;
+    }
+    NSMutableDictionary *safe = [AGConfigDefault() mutableCopy];
+    safe[@"enabled"] = @NO;
+    return [safe copy];
+}
+
 NSDictionary *AGConfigLoad(void) {
     NSString *path = AGConfigPath();
+    int fd = open(path.UTF8String, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        if (e == ENOENT) {
+            os_unfair_lock_lock(&gConfigCacheLock);
+            gCachedConfig = nil;
+            gCachedSize = -1;
+            gCachedIno = 0;
+            os_unfair_lock_unlock(&gConfigCacheLock);
+            return AGConfigDefault();
+        }
+        AGLog(@"AGConfigLoad: failed to open %@: %s", path, strerror(e));
+        return AGConfigFallbackOrCached();
+    }
+
     struct stat st;
-    if (stat(path.UTF8String, &st) != 0) {
-        os_unfair_lock_lock(&gConfigCacheLock);
-        gCachedConfig = nil;
-        gCachedSize = -1;
-        gCachedIno = 0;
-        os_unfair_lock_unlock(&gConfigCacheLock);
-        return AGConfigDefault();
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        AGLog(@"AGConfigLoad: fstat failed for %@: %s", path, strerror(e));
+        return AGConfigFallbackOrCached();
     }
 
     os_unfair_lock_lock(&gConfigCacheLock);
@@ -160,16 +339,42 @@ NSDictionary *AGConfigLoad(void) {
         gCachedMtime.tv_nsec == st.st_mtimespec.tv_nsec) {
         NSDictionary *hit = gCachedConfig;
         os_unfair_lock_unlock(&gConfigCacheLock);
+        close(fd);
         return hit;
     }
     os_unfair_lock_unlock(&gConfigCacheLock);
 
-    NSDictionary *defaults = AGConfigDefault();
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return defaults;
+    NSUInteger cap = (st.st_size > 0 && st.st_size < 4 * 1024 * 1024) ? (NSUInteger)st.st_size : 4096;
+    NSMutableData *data = [NSMutableData dataWithCapacity:cap];
+    uint8_t buf[8192];
+    int readErr = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n > 0) {
+            [data appendBytes:buf length:(NSUInteger)n];
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            readErr = errno;
+            break;
+        }
+    }
+    close(fd);
 
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![obj isKindOfClass:[NSDictionary class]]) return defaults;
+    if (readErr != 0) {
+        AGLog(@"AGConfigLoad: read failed for %@: %s", path, strerror(readErr));
+        return AGConfigFallbackOrCached();
+    }
+
+    NSError *jsonErr = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        AGLog(@"AGConfigLoad: failed to parse %@: %@", path, jsonErr.localizedDescription ?: @"root is not an object");
+        return AGConfigFallbackOrCached();
+    }
+
+    NSDictionary *defaults = AGConfigDefault();
     NSDictionary *merged = AGConfigMerge(defaults, obj);
 
     os_unfair_lock_lock(&gConfigCacheLock);
@@ -194,12 +399,65 @@ BOOL AGConfigSave(NSDictionary *config, NSError **error) {
                                                      error:error];
     if (!data) return NO;
 
-    NSString *tmpPath = [path stringByAppendingString:@".tmp"];
-    if (![data writeToFile:tmpPath options:0 error:error]) return NO;
-    chmod(tmpPath.UTF8String, 0644);
-    if (rename(tmpPath.UTF8String, path.UTF8String) != 0) {
+    NSString *tmpTemplate = [path stringByAppendingString:@".tmp.XXXXXX"];
+    char tmpPath[PATH_MAX];
+    if (strlcpy(tmpPath, tmpTemplate.UTF8String, sizeof(tmpPath)) >= sizeof(tmpPath)) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENAMETOOLONG userInfo:nil];
+        }
+        return NO;
+    }
+
+    int fd = mkstemp(tmpPath);
+    if (fd < 0) {
         if (error) {
             *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        }
+        return NO;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t remaining = (size_t)data.length;
+    while (remaining > 0) {
+        ssize_t w = write(fd, bytes, remaining);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            unlink(tmpPath);
+            if (error) {
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
+            }
+            return NO;
+        }
+        bytes += w;
+        remaining -= (size_t)w;
+    }
+
+    if (fchmod(fd, 0644) != 0 || fsync(fd) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(tmpPath);
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
+        }
+        return NO;
+    }
+
+    if (close(fd) != 0) {
+        int e = errno;
+        unlink(tmpPath);
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
+        }
+        return NO;
+    }
+
+    if (rename(tmpPath, path.UTF8String) != 0) {
+        int e = errno;
+        unlink(tmpPath);
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
         }
         return NO;
     }
@@ -276,11 +534,19 @@ NSArray<NSDictionary *> *AGListInterfaces(void) {
             char buf[INET_ADDRSTRLEN] = {0};
             struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
             if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
-                entry[@"ipv4"] = [NSString stringWithUTF8String:buf];
-            }
-            if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
-                uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
-                entry[@"ipv4_prefix"] = @(__builtin_popcount(mask));
+                NSString *v4 = [NSString stringWithUTF8String:buf];
+                NSString *existingV4 = entry[@"ipv4"];
+                BOOL preferNew = (existingV4.length == 0) ||
+                                 (AGIsLinkLocalV4(existingV4) && !AGIsLinkLocalV4(v4));
+                if (preferNew) {
+                    entry[@"ipv4"] = v4;
+                    if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                        uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+                        entry[@"ipv4_prefix"] = @(__builtin_popcount(mask));
+                    } else {
+                        entry[@"ipv4_prefix"] = @0;
+                    }
+                }
             }
         } else if (family == AF_INET6) {
             char buf[INET6_ADDRSTRLEN] = {0};
@@ -333,6 +599,16 @@ static NSString *AGFindActiveByKind(NSArray<NSDictionary *> *ifaces, NSString *k
     return nil;
 }
 
+static BOOL AGIsInterfaceUpAndRunning(NSArray<NSDictionary *> *ifaces, NSString *name) {
+    if (name.length == 0) return NO;
+    for (NSDictionary *info in ifaces) {
+        if ([info[@"name"] isEqualToString:name]) {
+            return [info[@"up"] boolValue] && [info[@"running"] boolValue];
+        }
+    }
+    return NO;
+}
+
 NSString *AGResolveUplinkInterface(NSDictionary *config) {
     if (![config[@"enabled"] boolValue]) return nil;
 
@@ -345,7 +621,7 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
     NSArray<NSDictionary *> *ifaces = AGListInterfaces();
 
     if ([mode isEqualToString:@"interface"]) {
-        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+        if (AGIsInterfaceUpAndRunning(ifaces, explicitIf)) {
             return explicitIf;
         }
         return nil;
@@ -358,7 +634,7 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
         ? [NSSet setWithArray:rawExcluded] : [NSSet set];
 
     if ([mode isEqualToString:@"vpn"]) {
-        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+        if (AGIsInterfaceUpAndRunning(ifaces, explicitIf)) {
             return explicitIf;
         }
         // Prefer utun* with an assigned IPv4 not in excluded_utuns (reserves role separation for managed tunnels)
@@ -372,7 +648,7 @@ NSString *AGResolveUplinkInterface(NSDictionary *config) {
         return nil;
     }
     if ([mode isEqualToString:@"usb"]) {
-        if (explicitIf.length > 0 && if_nametoindex(explicitIf.UTF8String) != 0) {
+        if (AGIsInterfaceUpAndRunning(ifaces, explicitIf)) {
             return explicitIf;
         }
         return AGFindActiveByKind(ifaces, @"usb", YES);

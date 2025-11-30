@@ -8,9 +8,10 @@
 @property (nonatomic, readonly) NSUInteger currentIdleSec;
 @property (nonatomic, readonly) BOOL carPlayActive;
 @property (nonatomic, readonly) BOOL carPlayYieldEnabled;
-@property (nonatomic, copy) void (^onEvent)(NSString *eventType, NSDictionary *data);
+@property (atomic, copy) void (^onEvent)(NSString *eventType, NSDictionary *data);
 
 - (void)applyConfig:(NSDictionary *)config;
+- (void)restoreDefaults;
 - (void)stop;
 
 /// Programmatically enable or disable iOS Personal Hotspot via Netrb + MobileWiFi.

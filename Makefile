@@ -31,13 +31,13 @@ AirGateMIS_LDFLAGS = $(COMMON_LDFLAGS)
 
 TOOL_NAME = airgated airgatectl
 
-airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGNetworkMonitor.m src/daemon/AGNetTools.m src/daemon/AGNetConfigManager.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGCapture.m src/daemon/AGHotspotController.m src/daemon/AGFailoverWatcher.m src/daemon/AGDnsSnooper.m src/daemon/AGTlsSnooper.m src/daemon/AGMdnsReflector.m src/daemon/AGBonjourBrowser.m src/daemon/AGLocalDnsServer.m src/daemon/AGIpv6Gateway.m src/daemon/AGLanScanner.m src/daemon/AGUpnpIgdServer.m src/daemon/AGWifiKeepAlive.m src/daemon/AGPowerGuard.m src/daemon/AGGatewayTuning.m src/daemon/AGBridgeManager.m src/daemon/AGWiFiRadio.m src/daemon/AGCellularRadio.m src/daemon/AGEgressInspector.m src/daemon/AGDiagnostics.m src/daemon/AGNatPmpServer.m src/daemon/AGUsbWanWatcher.m src/daemon/AGTopologyBuilder.m src/shared/AGConfig.m src/shared/AGIPv4Classifier.m src/shared/AGLog.m
+airgated_FILES = src/daemon/main.m src/daemon/AGRpcServer.m src/daemon/AGRpcHandlers+System.m src/daemon/AGRpcHandlers+Network.m src/daemon/AGRpcHandlers+Services.m src/daemon/AGNetworkMonitor.m src/daemon/AGNetTools.m src/daemon/AGNetConfigManager.m src/daemon/AGRouteArpManager.m src/daemon/AGDhcpConfigManager.m src/daemon/AGTelemetry.m src/daemon/AGPfEngine.m src/daemon/AGPfStateInspector.m src/daemon/AGCapture.m src/daemon/AGHotspotController.m src/daemon/AGFailoverWatcher.m src/daemon/AGDnsSnooper.m src/daemon/AGTlsSnooper.m src/daemon/AGMdnsReflector.m src/daemon/AGBonjourBrowser.m src/daemon/AGLocalDnsServer.m src/daemon/AGIpv6Gateway.m src/daemon/AGLanScanner.m src/daemon/AGUpnpIgdServer.m src/daemon/AGUpnpXml.m src/daemon/AGWifiKeepAlive.m src/daemon/AGPowerGuard.m src/daemon/AGGatewayTuning.m src/daemon/AGBridgeManager.m src/daemon/AGWiFiRadio.m src/daemon/AGCellularRadio.m src/daemon/AGEgressInspector.m src/daemon/AGDiagnostics.m src/daemon/AGNatPmpServer.m src/daemon/AGUsbWanWatcher.m src/daemon/AGTopologyBuilder.m src/shared/AGConfig.m src/shared/AGIPv4Classifier.m src/shared/AGLog.m
 airgated_CFLAGS = $(COMMON_CFLAGS)
 airgated_LDFLAGS = $(COMMON_LDFLAGS) -lresolv
 airgated_CODESIGN_FLAGS = -Sentitlements.plist
 airgated_INSTALL_PATH = /usr/libexec
 
-airgatectl_FILES = src/cli/main.m src/shared/AGRpcClient.m
+airgatectl_FILES = src/cli/main.m src/cli/AGCliCommands.m src/cli/AGCliFormatters.m src/shared/AGRpcClient.m
 airgatectl_CFLAGS = $(COMMON_CFLAGS)
 airgatectl_LDFLAGS = $(COMMON_LDFLAGS)
 airgatectl_CODESIGN_FLAGS = -Sentitlements.plist
@@ -65,7 +65,7 @@ include $(THEOS_MAKE_PATH)/bundle.mk
 include $(THEOS_MAKE_PATH)/application.mk
 
 before-package::
-	chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst" "$(THEOS_STAGING_DIR)/DEBIAN/prerm" 2>/dev/null || true
+	chmod 755 "$(THEOS_STAGING_DIR)/DEBIAN/postinst" "$(THEOS_STAGING_DIR)/DEBIAN/prerm" "$(THEOS_STAGING_DIR)/DEBIAN/postrm" 2>/dev/null || true
 	chmod 644 "$(THEOS_STAGING_DIR)/Library/LaunchDaemons/com.starmoor.airgated.plist" "$(THEOS_STAGING_DIR)/var/jb/Library/LaunchDaemons/com.starmoor.airgated.plist" 2>/dev/null || true
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 	find "$(THEOS_STAGING_DIR)" -type f \( -name "*.dylib" -o -name "AirGatePrefs" \) -exec ldid -S {} +

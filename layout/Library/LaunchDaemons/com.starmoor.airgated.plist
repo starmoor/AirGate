@@ -12,8 +12,6 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
-	<key>ProcessType</key>
-	<string>Background</string>
 	<key>StandardOutPath</key>
 	<string>/dev/null</string>
 	<key>StandardErrorPath</key>

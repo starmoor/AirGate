@@ -14,21 +14,20 @@
 #import <sys/sysctl.h>
 #import <unistd.h>
 
-#ifndef ROUNDUP
-#define ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
-#endif
-
 static NSString *AGFormatSockaddr(struct sockaddr *sa) {
     if (!sa) return @"";
     if (sa->sa_family == AF_INET) {
+        if (sa->sa_len < offsetof(struct sockaddr_in, sin_addr) + sizeof(struct in_addr)) return @"";
         char buf[INET_ADDRSTRLEN] = {0};
         struct sockaddr_in *sin = (struct sockaddr_in *)sa;
         if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
             return [NSString stringWithUTF8String:buf];
         }
     } else if (sa->sa_family == AF_LINK) {
+        if (sa->sa_len < offsetof(struct sockaddr_dl, sdl_data)) return @"";
         struct sockaddr_dl *sdl = (struct sockaddr_dl *)sa;
-        if (sdl->sdl_nlen > 0 && sdl->sdl_nlen < IFNAMSIZ) {
+        if (sdl->sdl_nlen > 0 && sdl->sdl_nlen < IFNAMSIZ &&
+            offsetof(struct sockaddr_dl, sdl_data) + sdl->sdl_nlen <= sa->sa_len) {
             return [[NSString alloc] initWithBytes:sdl->sdl_data length:sdl->sdl_nlen encoding:NSUTF8StringEncoding] ?: @"";
         }
         return [NSString stringWithFormat:@"link#%u", sdl->sdl_index];
@@ -64,21 +63,25 @@ NSArray<NSDictionary *> *AGListRoutes(void) {
     size_t needed = 0;
     if (sysctl(mib, 6, NULL, &needed, NULL, 0) < 0 || needed == 0) return @[];
 
-    uint8_t *buf = (uint8_t *)malloc(needed);
+    size_t allocSize = needed + needed / 4 + 4096;
+    uint8_t *buf = (uint8_t *)malloc(allocSize);
     if (!buf) return @[];
-    if (sysctl(mib, 6, buf, &needed, NULL, 0) < 0) {
+    size_t actual = allocSize;
+    if (sysctl(mib, 6, buf, &actual, NULL, 0) < 0) {
         free(buf);
         return @[];
     }
 
     NSMutableArray<NSDictionary *> *routes = [NSMutableArray array];
     uint8_t *next = buf;
-    uint8_t *lim = buf + needed;
+    uint8_t *lim = buf + actual;
 
-    while (next < lim) {
+    while (next + sizeof(struct ag_rt_msghdr) <= lim) {
         struct ag_rt_msghdr *rtm = (struct ag_rt_msghdr *)next;
-        if (rtm->rtm_msglen == 0) break;
-        next += rtm->rtm_msglen;
+        if (rtm->rtm_msglen < sizeof(struct ag_rt_msghdr)) break;
+        uint8_t *msgEnd = next + rtm->rtm_msglen;
+        if (msgEnd > lim) break;
+        next = msgEnd;
 
         if (!(rtm->rtm_flags & RTF_UP)) continue;
         if (rtm->rtm_flags & RTF_LLINFO) continue;
@@ -87,9 +90,16 @@ NSArray<NSDictionary *> *AGListRoutes(void) {
         uint8_t *cp = (uint8_t *)(rtm + 1);
         for (int i = 0; i < RTAX_MAX; i++) {
             if (rtm->rtm_addrs & (1 << i)) {
+                if (cp + 2 > msgEnd) break;
                 struct sockaddr *sa = (struct sockaddr *)cp;
+                if (sa->sa_len > 0 && (size_t)sa->sa_len > (size_t)(msgEnd - cp)) break;
                 rti_info[i] = sa;
-                cp += ROUNDUP(sa->sa_len);
+                size_t step = ROUNDUP(sa->sa_len);
+                if (step > (size_t)(msgEnd - cp)) {
+                    cp = msgEnd;
+                    break;
+                }
+                cp += step;
             }
         }
 
@@ -200,16 +210,18 @@ BOOL AGFlushDnsCache(NSError **error) {
         return NO;
     }
 
-    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(size);
+    size_t allocSize = size + size / 4 + 4096;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(allocSize);
     if (!procs) return NO;
-    if (sysctl(mib, 4, procs, &size, NULL, 0) < 0) {
+    size_t actual = allocSize;
+    if (sysctl(mib, 4, procs, &actual, NULL, 0) < 0) {
         int e = errno;
         free(procs);
         if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:e userInfo:nil];
         return NO;
     }
 
-    NSUInteger count = size / sizeof(struct kinfo_proc);
+    NSUInteger count = actual / sizeof(struct kinfo_proc);
     BOOL signaled = NO;
     for (NSUInteger i = 0; i < count; i++) {
         if (strcmp(procs[i].kp_proc.p_comm, "mDNSResponder") == 0) {
@@ -270,27 +282,44 @@ NSArray<NSDictionary *> *AGListNeighbors(NSString *ifnameFilter) {
     size_t needed = 0;
     if (sysctl(mib, 6, NULL, &needed, NULL, 0) < 0 || needed == 0) return @[];
 
-    uint8_t *buf = (uint8_t *)malloc(needed);
+    size_t allocSize = needed + needed / 4 + 4096;
+    uint8_t *buf = (uint8_t *)malloc(allocSize);
     if (!buf) return @[];
-    if (sysctl(mib, 6, buf, &needed, NULL, 0) < 0) {
+    size_t actual = allocSize;
+    if (sysctl(mib, 6, buf, &actual, NULL, 0) < 0) {
         free(buf);
         return @[];
     }
 
     NSMutableArray<NSDictionary *> *neighbors = [NSMutableArray array];
     uint8_t *next = buf;
-    uint8_t *lim = buf + needed;
+    uint8_t *lim = buf + actual;
 
-    while (next < lim) {
+    while (next + sizeof(struct ag_rt_msghdr) <= lim) {
         struct ag_rt_msghdr *rtm = (struct ag_rt_msghdr *)next;
-        if (rtm->rtm_msglen == 0) break;
-        next += rtm->rtm_msglen;
+        if (rtm->rtm_msglen < sizeof(struct ag_rt_msghdr)) break;
+        uint8_t *msgEnd = next + rtm->rtm_msglen;
+        if (msgEnd > lim) break;
+        next = msgEnd;
 
         if (filterIdx != 0 && rtm->rtm_index != filterIdx) continue;
+        if ((rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) != (RTA_DST | RTA_GATEWAY)) continue;
 
-        struct ag_sockaddr_inarp *sin = (struct ag_sockaddr_inarp *)(rtm + 1);
-        struct sockaddr_dl *sdl = (struct sockaddr_dl *)((uint8_t *)sin + ROUNDUP(sin->sin_len));
-        if (sin->sin_family != AF_INET || sdl->sdl_family != AF_LINK || sdl->sdl_alen != 6) continue;
+        uint8_t *cp = (uint8_t *)(rtm + 1);
+        if (cp + sizeof(struct ag_sockaddr_inarp) > msgEnd) continue;
+        struct ag_sockaddr_inarp *sin = (struct ag_sockaddr_inarp *)cp;
+        if (sin->sin_family != AF_INET) continue;
+
+        size_t sinStep = ROUNDUP(sin->sin_len);
+        if (sinStep > (size_t)(msgEnd - cp)) continue;
+        cp += sinStep;
+
+        if (cp + offsetof(struct sockaddr_dl, sdl_data) > msgEnd) continue;
+        struct sockaddr_dl *sdl = (struct sockaddr_dl *)cp;
+        if (sdl->sdl_family != AF_LINK || sdl->sdl_alen != 6) continue;
+        if ((size_t)(offsetof(struct sockaddr_dl, sdl_data) + sdl->sdl_nlen + sdl->sdl_alen) > (size_t)(msgEnd - cp)) {
+            continue;
+        }
 
         char ipBuf[INET_ADDRSTRLEN] = {0};
         if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
@@ -343,10 +372,15 @@ NSArray<NSDictionary *> *AGProbeAllUplinks(NSString *host, uint16_t port) {
     }
     dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC));
 
-    [results sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+    __block NSMutableArray<NSDictionary *> *snapshot = nil;
+    dispatch_sync(syncQ, ^{
+        snapshot = [results mutableCopy];
+    });
+
+    [snapshot sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         BOOL okA = [a[@"ok"] boolValue], okB = [b[@"ok"] boolValue];
         if (okA != okB) return okA ? NSOrderedAscending : NSOrderedDescending;
         return [a[@"rtt_ms"] compare:b[@"rtt_ms"]];
     }];
-    return results;
+    return snapshot;
 }

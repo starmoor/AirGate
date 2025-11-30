@@ -4,10 +4,11 @@
 
 @interface AGPowerGuard : NSObject
 
-@property (nonatomic, readonly) BOOL triggered;
-@property (nonatomic, copy) NSArray<NSString *> *(^onTrigger)(BOOL pauseHeavy, BOOL disableHotspot, NSString *reason);
-@property (nonatomic, copy) void (^onClear)(void);
-@property (nonatomic, copy) void (^onEvent)(NSString *eventType, NSDictionary *data);
+@property (atomic, readonly) BOOL triggered;
+@property (atomic, copy) NSArray<NSString *> *(^onTrigger)(BOOL pauseHeavy, BOOL disableHotspot, NSString *reason);
+@property (atomic, copy) void (^onClear)(void);
+@property (atomic, copy) NSArray<NSString *> *(^onStateChanged)(BOOL pauseHeavy, BOOL disableHotspot, BOOL restoreHeavy, NSString *reason);
+@property (atomic, copy) void (^onEvent)(NSString *eventType, NSDictionary *data);
 
 - (void)applyConfig:(NSDictionary *)config;
 - (void)stop;

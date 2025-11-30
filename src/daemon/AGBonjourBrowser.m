@@ -7,16 +7,16 @@
 #import <netinet/in.h>
 #import <poll.h>
 #import <sys/socket.h>
-#import <sys/time.h>
+#import <time.h>
 #import <unistd.h>
 
 static NSString *const kAGBonjourGroup = @"224.0.0.251";
 static const uint16_t kAGBonjourPort = 5353;
 
 static uint64_t AGBonjourNowMs(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000ULL);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
 }
 
 static NSString *AGNormalizeDomain(NSString *name) {
@@ -42,13 +42,16 @@ static BOOL AGParseDnsName(const uint8_t *buf, size_t len, size_t offset,
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     size_t pos = offset;
     size_t endOffset = 0;
+    size_t uncompressedLen = 0;
     BOOL jumped = NO;
+    BOOL terminated = NO;
     int jumps = 0;
 
     while (pos < len) {
         uint8_t c = buf[pos];
         if (c == 0) {
             if (!jumped) endOffset = pos + 1;
+            terminated = YES;
             break;
         }
         if ((c & 0xC0) == 0xC0) {
@@ -65,6 +68,8 @@ static BOOL AGParseDnsName(const uint8_t *buf, size_t len, size_t offset,
         if ((c & 0xC0) != 0) return NO;
         pos++;
         if (pos + c > len) return NO;
+        uncompressedLen += (size_t)c + 1;
+        if (uncompressedLen > 255) return NO;
         NSString *label = [[NSString alloc] initWithBytes:buf + pos length:c encoding:NSUTF8StringEncoding];
         if (!label) {
             label = [[NSString alloc] initWithBytes:buf + pos length:c encoding:NSISOLatin1StringEncoding] ?: @"";
@@ -73,7 +78,7 @@ static BOOL AGParseDnsName(const uint8_t *buf, size_t len, size_t offset,
         pos += c;
     }
 
-    if (!jumped && endOffset == 0) return NO;
+    if (!terminated) return NO;
     if (outName) *outName = [labels componentsJoinedByString:@"."];
     if (outNextOffset) *outNextOffset = endOffset;
     return YES;
@@ -226,7 +231,7 @@ static NSData *AGBuildMdnsQuery(NSString *qname, uint16_t qtype, uint16_t txId) 
     };
 
     // Parsed DNS-SD tables
-    // instanceFull -> { name, type, interface }
+    // instanceFull (lowercased) -> { full_name, name, type, interface }
     NSMutableDictionary<NSString *, NSMutableDictionary *> *instances = [NSMutableDictionary dictionary];
     // instanceFull (lowercased) -> { host, port }
     NSMutableDictionary<NSString *, NSDictionary *> *srvMap = [NSMutableDictionary dictionary];
@@ -257,10 +262,10 @@ static NSData *AGBuildMdnsQuery(NSString *qname, uint16_t qtype, uint16_t txId) 
         if (!pass2Sent && now >= pass2At) {
             pass2Sent = YES;
             // Pass 2: resolve missing SRV/TXT for discovered instances, and A for SRV hosts
-            for (NSString *instKey in instances) {
-                NSString *lc = instKey.lowercaseString;
-                if (!srvMap[lc]) sendQueryAllIfs(instKey, 33); // SRV
-                if (!txtMap[lc]) sendQueryAllIfs(instKey, 16); // TXT
+            for (NSString *lc in instances) {
+                NSString *fullName = instances[lc][@"full_name"] ?: lc;
+                if (!srvMap[lc]) sendQueryAllIfs(fullName, 33); // SRV
+                if (!txtMap[lc]) sendQueryAllIfs(fullName, 16); // TXT
             }
             for (NSDictionary *srv in srvMap.allValues) {
                 NSString *host = srv[@"host"];
@@ -341,15 +346,18 @@ static NSData *AGBuildMdnsQuery(NSString *qname, uint16_t qtype, uint16_t txId) 
 
             if (rtype == 12) { // PTR
                 NSString *target = nil;
-                if (AGParseDnsName(buf, (size_t)n, rdataPos, &target, nil) && target.length > 0) {
+                size_t ptrEnd = 0;
+                if (AGParseDnsName(buf, (size_t)n, rdataPos, &target, &ptrEnd) &&
+                    ptrEnd <= rdataPos + rdlen && target.length > 0) {
                     NSString *normTarget = AGNormalizeDomain(target);
-                    if (!instances[normTarget]) {
+                    NSString *lcTarget = normTarget.lowercaseString;
+                    if (!instances[lcTarget]) {
                         NSString *displayName = normTarget;
                         NSString *suffix = [@"." stringByAppendingString:normOwner];
-                        if ([normTarget.lowercaseString hasSuffix:suffix.lowercaseString] && normTarget.length > suffix.length) {
+                        if ([lcTarget hasSuffix:suffix.lowercaseString] && normTarget.length > suffix.length) {
                             displayName = [normTarget substringToIndex:normTarget.length - suffix.length];
                         }
-                        instances[normTarget] = [@{
+                        instances[lcTarget] = [@{
                             @"full_name": normTarget,
                             @"name": displayName,
                             @"type": normOwner,
@@ -360,7 +368,9 @@ static NSData *AGBuildMdnsQuery(NSString *qname, uint16_t qtype, uint16_t txId) 
             } else if (rtype == 33 && rdlen >= 6) { // SRV
                 uint16_t port = (uint16_t)((buf[rdataPos + 4] << 8) | buf[rdataPos + 5]);
                 NSString *targetHost = nil;
-                if (AGParseDnsName(buf, (size_t)n, rdataPos + 6, &targetHost, nil) && targetHost.length > 0) {
+                size_t srvEnd = 0;
+                if (AGParseDnsName(buf, (size_t)n, rdataPos + 6, &targetHost, &srvEnd) &&
+                    srvEnd <= rdataPos + rdlen && targetHost.length > 0) {
                     srvMap[lcOwner] = @{
                         @"host": AGNormalizeDomain(targetHost),
                         @"port": @(port)
@@ -402,9 +412,9 @@ static NSData *AGBuildMdnsQuery(NSString *qname, uint16_t qtype, uint16_t txId) 
     close(fd);
 
     NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
-    for (NSString *fullName in instances) {
-        NSDictionary *meta = instances[fullName];
-        NSString *lc = fullName.lowercaseString;
+    for (NSString *lc in instances) {
+        NSDictionary *meta = instances[lc];
+        NSString *fullName = meta[@"full_name"] ?: lc;
         NSDictionary *srv = srvMap[lc];
         NSString *host = srv[@"host"] ?: @"";
         NSNumber *port = srv[@"port"] ?: @0;

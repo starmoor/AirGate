@@ -16,9 +16,26 @@
 #ifndef IPV6_RECVPKTINFO
 #define IPV6_RECVPKTINFO 61
 #endif
+#ifndef IPV6_HOPLIMIT
+#define IPV6_HOPLIMIT 47
+#endif
+#ifndef IPV6_RECVHOPLIMIT
+#define IPV6_RECVHOPLIMIT 37
+#endif
+#import <stdatomic.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <time.h>
 #import <unistd.h>
+
+static const NSTimeInterval kAGLanClientTtlSec = 1800.0;
+static const NSUInteger kAGMaxTrackedLanClients = 256;
+
+static NSTimeInterval AGIpv6MonotonicSec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (NSTimeInterval)ts.tv_sec + (NSTimeInterval)ts.tv_nsec / 1e9;
+}
 
 static int AGReadIp6Forwarding(void) {
     int val = 0;
@@ -38,6 +55,17 @@ static BOOL AGIsGlobalOrUlaV6(const struct in6_addr *addr) {
     }
     uint8_t b0 = addr->s6_addr[0];
     return ((b0 & 0xE0) == 0x20) || ((b0 & 0xFE) == 0xFC); // 2000::/3 or fc00::/7
+}
+
+static void AGSolicitedNodeGroup(const struct in6_addr *addr, struct in6_addr *outGroup) {
+    memset(outGroup, 0, sizeof(*outGroup));
+    outGroup->s6_addr[0] = 0xFF;
+    outGroup->s6_addr[1] = 0x02;
+    outGroup->s6_addr[11] = 0x01;
+    outGroup->s6_addr[12] = 0xFF;
+    outGroup->s6_addr[13] = addr->s6_addr[13];
+    outGroup->s6_addr[14] = addr->s6_addr[14];
+    outGroup->s6_addr[15] = addr->s6_addr[15];
 }
 
 static BOOL AGGetInterfaceMac(NSString *ifName, uint8_t outMac[6]) {
@@ -84,7 +112,8 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     dispatch_source_t _raTimer;
     int _netChangeToken;
 
-    BOOL _enabled;
+    _Atomic(BOOL) _enabled;
+    _Atomic(BOOL) _active;
     NSDictionary *_lastConfig;
     NSString *_configuredUpstream;
 
@@ -100,6 +129,11 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     uint8_t _lanMac[6];
     BOOL _hasLanMac;
 
+    // Tracked LAN client global/ULA IPv6 addresses (16-byte NSData -> monotonic last-seen sec)
+    NSMutableDictionary<NSData *, NSNumber *> *_lanClients;
+    // Solicited-node multicast groups (16-byte NSData) joined on _wanIndex
+    NSMutableSet<NSData *> *_joinedSolNodeGroups;
+
     BOOL _savedIp6Fwd;
     int _origIp6Fwd;
     BOOL _flippedIp6Fwd;
@@ -114,17 +148,40 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         _queue = dispatch_queue_create("com.starmoor.airgate.ipv6gw", DISPATCH_QUEUE_SERIAL);
         _sockFd = -1;
         _netChangeToken = NOTIFY_TOKEN_INVALID;
+        atomic_init(&_enabled, NO);
+        atomic_init(&_active, NO);
         _configuredUpstream = @"auto";
+        _lanClients = [NSMutableDictionary dictionary];
+        _joinedSolNodeGroups = [NSMutableSet set];
     }
     return self;
 }
 
 - (void)dealloc {
-    [self stop];
+    if (_netChangeToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_netChangeToken);
+        _netChangeToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_raTimer) {
+        dispatch_source_cancel(_raTimer);
+        _raTimer = nil;
+    }
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+    } else if (_sockFd >= 0) {
+        close(_sockFd);
+    }
+    _sockFd = -1;
+    atomic_store(&_active, NO);
+    if (_flippedIp6Fwd) {
+        AGWriteIp6Forwarding(_origIp6Fwd);
+        _flippedIp6Fwd = NO;
+    }
 }
 
-- (BOOL)enabled { return _enabled; }
-- (BOOL)active { return _sockFd >= 0 && _hasPrefix && _lanIndex > 0; }
+- (BOOL)enabled { return atomic_load(&_enabled); }
+- (BOOL)active { return atomic_load(&_active); }
 
 - (NSString *)prefixStringLocked {
     if (!_hasPrefix) return @"";
@@ -139,8 +196,8 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     __block NSDictionary *st = nil;
     dispatch_sync(_queue, ^{
         st = @{
-            @"enabled": @(self->_enabled),
-            @"active": @(self->_sockFd >= 0 && self->_hasPrefix && self->_lanIndex > 0),
+            @"enabled": @(atomic_load(&self->_enabled)),
+            @"active": @(atomic_load(&self->_active)),
             @"configured_upstream_if": self->_configuredUpstream ?: @"auto",
             @"upstream_if": self->_wanIf ?: @"",
             @"lan_if": self->_lanIf ?: @"",
@@ -197,7 +254,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         NSString *up = [v6[@"upstream_if"] isKindOfClass:[NSString class]] ? v6[@"upstream_if"] : @"auto";
         if (up.length == 0) up = @"auto";
 
-        self->_enabled = on;
+        atomic_store(&self->_enabled, on);
         self->_configuredUpstream = [up copy];
 
         if (!on) {
@@ -211,13 +268,13 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
 
 - (void)stop {
     dispatch_sync(_queue, ^{
-        self->_enabled = NO;
+        atomic_store(&self->_enabled, NO);
         [self stopLocked];
     });
 }
 
 - (void)ensureTimerLocked {
-    if (_raTimer) return;
+    if (_raTimer || !_hasPrefix || _sockFd < 0) return;
     __weak typeof(self) weakSelf = self;
     _raTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
     dispatch_source_set_timer(_raTimer,
@@ -226,6 +283,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
                               2 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(_raTimer, ^{
         [weakSelf reconcileLocked];
+        [weakSelf pruneLanClientsLocked];
         if (weakSelf && weakSelf.active) {
             [weakSelf sendRouterAdvertisementWithLifetime:1800];
         }
@@ -240,20 +298,125 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     }
 }
 
+- (void)closeSocketLocked {
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+    } else if (_sockFd >= 0) {
+        close(_sockFd);
+    }
+    _sockFd = -1;
+    atomic_store(&_active, NO);
+}
+
+- (void)clearLanClientsLockedForWanIndex:(unsigned int)wanIdx {
+    if (_sockFd >= 0 && wanIdx > 0) {
+        for (NSData *grpKey in _joinedSolNodeGroups) {
+            struct ipv6_mreq mreq;
+            memset(&mreq, 0, sizeof(mreq));
+            memcpy(&mreq.ipv6mr_multiaddr, grpKey.bytes, sizeof(struct in6_addr));
+            mreq.ipv6mr_interface = wanIdx;
+            setsockopt(_sockFd, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &mreq, sizeof(mreq));
+        }
+    }
+    [_joinedSolNodeGroups removeAllObjects];
+    [_lanClients removeAllObjects];
+}
+
+- (void)pruneLanClientsLocked {
+    if (_lanClients.count == 0) return;
+    NSTimeInterval now = AGIpv6MonotonicSec();
+    NSMutableArray<NSData *> *expired = [NSMutableArray array];
+    for (NSData *key in _lanClients) {
+        if ((now - _lanClients[key].doubleValue) > kAGLanClientTtlSec) {
+            [expired addObject:key];
+        }
+    }
+    if (expired.count == 0) return;
+    [_lanClients removeObjectsForKeys:expired];
+
+    // Recompute needed solicited-node groups and leave unused ones
+    NSMutableSet<NSData *> *stillNeeded = [NSMutableSet set];
+    for (NSData *key in _lanClients) {
+        struct in6_addr addr;
+        memcpy(&addr, key.bytes, sizeof(addr));
+        struct in6_addr solNode;
+        AGSolicitedNodeGroup(&addr, &solNode);
+        [stillNeeded addObject:[NSData dataWithBytes:&solNode length:sizeof(solNode)]];
+    }
+    NSMutableSet<NSData *> *toLeave = [_joinedSolNodeGroups mutableCopy];
+    [toLeave minusSet:stillNeeded];
+    for (NSData *grpKey in toLeave) {
+        if (_sockFd >= 0 && _wanIndex > 0) {
+            struct ipv6_mreq mreq;
+            memset(&mreq, 0, sizeof(mreq));
+            memcpy(&mreq.ipv6mr_multiaddr, grpKey.bytes, sizeof(struct in6_addr));
+            mreq.ipv6mr_interface = _wanIndex;
+            setsockopt(_sockFd, IPPROTO_IPV6, IPV6_LEAVE_GROUP, &mreq, sizeof(mreq));
+        }
+        [_joinedSolNodeGroups removeObject:grpKey];
+    }
+}
+
+- (void)trackLanClientAddressLocked:(const struct in6_addr *)addr {
+    if (!_hasPrefix || !addr) return;
+    if (!AGIsGlobalOrUlaV6(addr)) return;
+    if (memcmp(addr->s6_addr, _prefix, 8) != 0) return;
+    if (memcmp(addr, &_wanAddr, sizeof(struct in6_addr)) == 0) return;
+
+    NSData *key = [NSData dataWithBytes:addr length:sizeof(struct in6_addr)];
+    if (!_lanClients[key] && _lanClients.count >= kAGMaxTrackedLanClients) {
+        [self pruneLanClientsLocked];
+        if (_lanClients.count >= kAGMaxTrackedLanClients) {
+            // Evict oldest entry
+            NSData *oldestKey = nil;
+            NSTimeInterval oldestTs = DBL_MAX;
+            for (NSData *k in _lanClients) {
+                NSTimeInterval ts = _lanClients[k].doubleValue;
+                if (ts < oldestTs) {
+                    oldestTs = ts;
+                    oldestKey = k;
+                }
+            }
+            if (oldestKey) [_lanClients removeObjectForKey:oldestKey];
+        }
+    }
+    _lanClients[key] = @(AGIpv6MonotonicSec());
+
+    struct in6_addr solNode;
+    AGSolicitedNodeGroup(addr, &solNode);
+    NSData *grpKey = [NSData dataWithBytes:&solNode length:sizeof(solNode)];
+    if (![_joinedSolNodeGroups containsObject:grpKey] && _sockFd >= 0 && _wanIndex > 0) {
+        struct ipv6_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        mreq.ipv6mr_multiaddr = solNode;
+        mreq.ipv6mr_interface = _wanIndex;
+        if (setsockopt(_sockFd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq)) == 0 || errno == EADDRINUSE) {
+            [_joinedSolNodeGroups addObject:grpKey];
+        }
+    }
+}
+
+- (BOOL)isTrackedLanClientLocked:(const struct in6_addr *)addr {
+    if (!addr) return NO;
+    NSData *key = [NSData dataWithBytes:addr length:sizeof(struct in6_addr)];
+    NSNumber *ts = _lanClients[key];
+    if (!ts) return NO;
+    if ((AGIpv6MonotonicSec() - ts.doubleValue) > kAGLanClientTtlSec) {
+        [_lanClients removeObjectForKey:key];
+        return NO;
+    }
+    return YES;
+}
+
 - (void)stopLocked {
     [self unregisterBridgeWatcherLocked];
     if (_sockFd >= 0 && _hasPrefix && _lanIndex > 0) {
         [self sendRouterAdvertisementWithLifetime:0];
     }
     [self stopTimerLocked];
-    if (_readSource) {
-        dispatch_source_cancel(_readSource);
-        _readSource = nil;
-    }
-    if (_sockFd >= 0) {
-        close(_sockFd);
-        _sockFd = -1;
-    }
+    [self clearLanClientsLockedForWanIndex:_wanIndex];
+    [self closeSocketLocked];
     _wanIf = nil;
     _lanIf = nil;
     _wanIndex = 0;
@@ -264,20 +427,25 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     [self ensureIp6ForwardingLocked:NO];
 }
 
+- (void)joinAllRoutersOnLanIndexLocked:(unsigned int)lanIdx {
+    if (_sockFd < 0 || lanIdx == 0) return;
+    struct ipv6_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    inet_pton(AF_INET6, "ff02::2", &mreq.ipv6mr_multiaddr);
+    mreq.ipv6mr_interface = lanIdx;
+    if (setsockopt(_sockFd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq)) < 0 && errno != EADDRINUSE) {
+        AGLog(@"IPv6Gateway join ff02::2 on ifindex %u failed: %s", lanIdx, strerror(errno));
+    }
+}
+
 - (void)reconcileLocked {
-    if (!_enabled) return;
+    if (!atomic_load(&_enabled)) return;
 
     unsigned int lanIdx = if_nametoindex("bridge100");
     if (lanIdx == 0) {
         [self stopTimerLocked];
-        if (_readSource) {
-            dispatch_source_cancel(_readSource);
-            _readSource = nil;
-        }
-        if (_sockFd >= 0) {
-            close(_sockFd);
-            _sockFd = -1;
-        }
+        [self clearLanClientsLockedForWanIndex:_wanIndex];
+        [self closeSocketLocked];
         _wanIf = nil;
         _lanIf = nil;
         _wanIndex = 0;
@@ -286,7 +454,6 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         [self ensureIp6ForwardingLocked:NO];
         return;
     }
-    [self ensureTimerLocked];
 
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (![_configuredUpstream isEqualToString:@"auto"]) {
@@ -313,19 +480,32 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     unsigned int wanIdx = foundWan ? if_nametoindex(foundWan.UTF8String) : 0;
 
     if (!foundWan || wanIdx == 0) {
+        // Deprecate previously advertised prefix before clearing state
+        if (_hasPrefix && _sockFd >= 0 && _lanIndex > 0) {
+            [self sendRouterAdvertisementWithLifetime:0];
+        }
+        [self stopTimerLocked];
+        [self clearLanClientsLockedForWanIndex:_wanIndex];
         _wanIf = foundWan;
         _lanIf = @"bridge100";
         _wanIndex = wanIdx;
         _lanIndex = lanIdx;
         _hasPrefix = NO;
+        atomic_store(&_active, NO);
         [self ensureIp6ForwardingLocked:NO];
         return;
     }
 
     [self ensureIp6ForwardingLocked:YES];
 
+    unsigned int prevLanIndex = _lanIndex;
+    unsigned int prevWanIndex = _wanIndex;
     BOOL prefixChanged = (!_hasPrefix || memcmp(_prefix, foundAddr.s6_addr, 8) != 0 ||
                           wanIdx != _wanIndex || lanIdx != _lanIndex);
+
+    if (prefixChanged) {
+        [self clearLanClientsLockedForWanIndex:prevWanIndex];
+    }
 
     _wanIf = [foundWan copy];
     _lanIf = @"bridge100";
@@ -341,11 +521,13 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         int fd = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
         if (fd < 0) {
             AGLog(@"IPv6Gateway socket(ICMPV6) failed: %s", strerror(errno));
+            atomic_store(&_active, NO);
             return;
         }
         int one = 1;
         int hops = 255;
         setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, sizeof(one));
         setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
         setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, sizeof(hops));
 
@@ -353,23 +535,27 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         ICMP6_FILTER_SETBLOCKALL(&filter);
         ICMP6_FILTER_SETPASS(ND_ROUTER_SOLICIT, &filter);
         ICMP6_FILTER_SETPASS(ND_NEIGHBOR_SOLICIT, &filter);
+        ICMP6_FILTER_SETPASS(ND_NEIGHBOR_ADVERT, &filter);
         setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter));
 
-        // Join all-routers multicast ff02::2 on bridge100 to receive RS
-        struct ipv6_mreq mreq;
-        memset(&mreq, 0, sizeof(mreq));
-        inet_pton(AF_INET6, "ff02::2", &mreq.ipv6mr_multiaddr);
-        mreq.ipv6mr_interface = _lanIndex;
-        setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq));
-
         _sockFd = fd;
+        [self joinAllRoutersOnLanIndexLocked:_lanIndex];
+
         __weak typeof(self) weakSelf = self;
         _readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _queue);
         dispatch_source_set_event_handler(_readSource, ^{
             [weakSelf handleIcmp6PacketLocked];
         });
+        dispatch_source_set_cancel_handler(_readSource, ^{
+            close(fd);
+        });
         dispatch_resume(_readSource);
+    } else if (lanIdx != prevLanIndex) {
+        [self joinAllRoutersOnLanIndexLocked:lanIdx];
     }
+
+    atomic_store(&_active, (_sockFd >= 0 && _hasPrefix && _lanIndex > 0));
+    [self ensureTimerLocked];
 
     if (prefixChanged) {
         AGLog(@"IPv6Gateway active: %@ (%@) -> %@", _wanIf, [self prefixStringLocked], _lanIf);
@@ -472,23 +658,55 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     if (n < (ssize_t)sizeof(struct icmp6_hdr)) return;
 
     unsigned int inIf = 0;
+    int hopLimit = -1;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO) {
+        if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO &&
+            cm->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo))) {
             struct in6_pktinfo *pi = (struct in6_pktinfo *)CMSG_DATA(cm);
             inIf = pi->ipi6_ifindex;
-            break;
+        } else if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_HOPLIMIT &&
+                   cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(&hopLimit, CMSG_DATA(cm), sizeof(hopLimit));
         }
     }
 
-    uint8_t type = buf[0];
-    if (type == ND_ROUTER_SOLICIT && inIf == _lanIndex && _hasPrefix) {
-        [self sendRouterAdvertisementWithLifetime:1800];
+    // RFC 4861: NDP messages MUST have hop limit == 255 and icmp6_code == 0
+    if (hopLimit != 255) return;
+    struct icmp6_hdr *hdr = (struct icmp6_hdr *)buf;
+    if (hdr->icmp6_code != 0) return;
+
+    uint8_t type = hdr->icmp6_type;
+    if (inIf == _lanIndex && _hasPrefix) {
+        // Observe LAN client addresses from RS/NS/NA on bridge100
+        [self trackLanClientAddressLocked:&src.sin6_addr];
+        if (type == ND_NEIGHBOR_SOLICIT && n >= (ssize_t)sizeof(struct nd_neighbor_solicit)) {
+            struct nd_neighbor_solicit *ns = (struct nd_neighbor_solicit *)buf;
+            struct in6_addr target;
+            memcpy(&target, &ns->nd_ns_target, sizeof(target));
+            if (!IN6_IS_ADDR_MULTICAST(&target)) {
+                [self trackLanClientAddressLocked:&target];
+            }
+        } else if (type == ND_NEIGHBOR_ADVERT && n >= (ssize_t)sizeof(struct nd_neighbor_advert)) {
+            struct nd_neighbor_advert *na = (struct nd_neighbor_advert *)buf;
+            struct in6_addr target;
+            memcpy(&target, &na->nd_na_target, sizeof(target));
+            if (!IN6_IS_ADDR_MULTICAST(&target)) {
+                [self trackLanClientAddressLocked:&target];
+            }
+        } else if (type == ND_ROUTER_SOLICIT) {
+            [self sendRouterAdvertisementWithLifetime:1800];
+        }
     } else if (type == ND_NEIGHBOR_SOLICIT && inIf == _wanIndex && _hasPrefix &&
                n >= (ssize_t)sizeof(struct nd_neighbor_solicit)) {
         struct nd_neighbor_solicit *ns = (struct nd_neighbor_solicit *)buf;
-        // Proxy NS for addresses in our /64 prefix that belong to LAN clients (not our own WAN address)
-        if (memcmp(ns->nd_ns_target.s6_addr, _prefix, 8) == 0 &&
-            memcmp(&ns->nd_ns_target, &_wanAddr, sizeof(struct in6_addr)) != 0) {
+        struct in6_addr target;
+        memcpy(&target, &ns->nd_ns_target, sizeof(target));
+        if (IN6_IS_ADDR_MULTICAST(&target)) return;
+
+        // ONLY proxy NS for tracked LAN clients (never hijack arbitrary upstream WAN hosts)
+        if (memcmp(target.s6_addr, _prefix, 8) == 0 &&
+            memcmp(&target, &_wanAddr, sizeof(struct in6_addr)) != 0 &&
+            [self isTrackedLanClientLocked:&target]) {
             uint8_t reply[64];
             memset(reply, 0, sizeof(reply));
             struct nd_neighbor_advert *na = (struct nd_neighbor_advert *)reply;
@@ -496,7 +714,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
             na->nd_na_code = 0;
             BOOL isUnspec = IN6_IS_ADDR_UNSPECIFIED(&src.sin6_addr);
             na->nd_na_flags_reserved = ND_NA_FLAG_ROUTER | (isUnspec ? 0 : ND_NA_FLAG_SOLICITED);
-            na->nd_na_target = ns->nd_ns_target;
+            na->nd_na_target = target;
             size_t rlen = sizeof(struct nd_neighbor_advert);
 
             if (_hasWanMac) {

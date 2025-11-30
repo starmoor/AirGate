@@ -5,6 +5,8 @@
 #import "AGLog.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
+#import <net/if.h>
+#import <stdatomic.h>
 
 typedef const void *AGDynamicStoreRef;
 typedef struct {
@@ -26,7 +28,10 @@ typedef Boolean (*AGSCDynamicStoreSetDispatchQueue_t)(AGDynamicStoreRef, dispatc
     AGSCDynamicStoreSetNotificationKeys_t _scSetKeys;
     AGSCDynamicStoreSetDispatchQueue_t _scSetQueue;
     AGDynamicStoreRef _store;
+    _Atomic(BOOL) _enabledFlag;
+    _Atomic(BOOL) _engagedFlag;
     NSString *_mode; // @"nat" or @"bridge"
+    NSString *_engagedMode;
     BOOL _autoHotspot;
     NSString *_activeUsbIf;
     NSString *_activeUsbIp;
@@ -39,7 +44,8 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
     (void)store;
     (void)changedKeys;
     AGUsbWanWatcher *watcher = (__bridge AGUsbWanWatcher *)info;
-    [watcher evaluateInterfaces];
+    if (!atomic_load(&watcher->_enabledFlag)) return;
+    [watcher evaluateLocked];
 }
 
 - (instancetype)init {
@@ -53,7 +59,23 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
 }
 
 - (void)dealloc {
-    [self stop];
+    if (_store) {
+        if (_scSetQueue) _scSetQueue(_store, NULL);
+        CFRelease(_store);
+        _store = NULL;
+    }
+    if (_scHandle) {
+        dlclose(_scHandle);
+        _scHandle = NULL;
+    }
+}
+
+- (BOOL)enabled {
+    return atomic_load(&_enabledFlag);
+}
+
+- (BOOL)engaged {
+    return atomic_load(&_engagedFlag);
 }
 
 - (void)applyConfig:(NSDictionary *)config {
@@ -63,18 +85,28 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
         BOOL wantEnabled = globalEnabled && [cfg isKindOfClass:[NSDictionary class]] && [cfg[@"enabled"] boolValue];
 
         NSString *m = [cfg[@"mode"] isKindOfClass:[NSString class]] ? cfg[@"mode"] : @"nat";
-        _mode = ([m isEqualToString:@"bridge"]) ? @"bridge" : @"nat";
-        _autoHotspot = !cfg[@"auto_hotspot"] || [cfg[@"auto_hotspot"] boolValue];
+        NSString *newMode = ([m isEqualToString:@"bridge"]) ? @"bridge" : @"nat";
+        BOOL newAutoHotspot = !cfg[@"auto_hotspot"] || [cfg[@"auto_hotspot"] boolValue];
 
-        if (wantEnabled && !_enabled) {
-            _enabled = YES;
+        BOOL curEnabled = atomic_load(&self->_enabledFlag);
+        BOOL curEngaged = atomic_load(&self->_engagedFlag);
+
+        if (wantEnabled && curEnabled && curEngaged && ![newMode isEqualToString:self->_mode]) {
+            [self disengageLocked];
+        }
+
+        self->_mode = newMode;
+        self->_autoHotspot = newAutoHotspot;
+
+        if (wantEnabled && !curEnabled) {
+            atomic_store(&self->_enabledFlag, YES);
             [self startWatcherLocked];
             [self evaluateLocked];
-        } else if (!wantEnabled && _enabled) {
-            _enabled = NO;
+        } else if (!wantEnabled && curEnabled) {
+            atomic_store(&self->_enabledFlag, NO);
             [self stopWatcherLocked];
             [self disengageLocked];
-        } else if (_enabled) {
+        } else if (wantEnabled) {
             [self evaluateLocked];
         }
     });
@@ -82,7 +114,7 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
 
 - (void)stop {
     dispatch_sync(_queue, ^{
-        _enabled = NO;
+        atomic_store(&self->_enabledFlag, NO);
         [self stopWatcherLocked];
         [self disengageLocked];
     });
@@ -125,13 +157,6 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
     }
 }
 
-- (void)evaluateInterfaces {
-    dispatch_async(_queue, ^{
-        if (!_enabled) return;
-        [self evaluateLocked];
-    });
-}
-
 - (NSDictionary *)findActiveUsbEthernet {
     for (NSDictionary *info in AGListInterfaces()) {
         if (![info[@"kind"] isEqualToString:@"usb"]) continue;
@@ -145,31 +170,65 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
 
 - (void)evaluateLocked {
     NSDictionary *usb = [self findActiveUsbEthernet];
+    BOOL isEngaged = atomic_load(&_engagedFlag);
     if (usb) {
         NSString *ifname = usb[@"name"];
         NSString *ip = usb[@"ipv4"];
-        if (!_engaged || ![_activeUsbIf isEqualToString:ifname]) {
+        if (!isEngaged || ![_activeUsbIf isEqualToString:ifname]) {
             [self engageWithInterfaceLocked:ifname ipv4:ip];
         } else {
-            _activeUsbIp = ip;
+            _activeUsbIp = [ip copy];
         }
-    } else if (_engaged) {
+    } else if (isEngaged) {
         [self disengageLocked];
     }
 }
 
 - (void)engageWithInterfaceLocked:(NSString *)ifname ipv4:(NSString *)ip {
-    AGLog(@"USB WAN attached: %@ (%@), mode=%@", ifname, ip, _mode);
-    _activeUsbIf = [ifname copy];
-    _activeUsbIp = [ip copy];
-    _engaged = YES;
-
-    if ([_mode isEqualToString:@"bridge"]) {
-        NSError *err = nil;
-        if (self.bridgeManager) {
-            [self.bridgeManager setBridgeMember:ifname attached:YES error:&err];
-            if (err) AGLog(@"USB WAN bridge attach %@ failed: %@", ifname, err.localizedDescription);
+    // When switching between two USB adapters in bridge mode, detach the previous adapter first.
+    if (atomic_load(&_engagedFlag) && [_engagedMode isEqualToString:@"bridge"] &&
+        _activeUsbIf.length > 0 && ![_activeUsbIf isEqualToString:ifname]) {
+        AGBridgeManager *bm = self.bridgeManager;
+        if (bm) {
+            [bm setBridgeMember:_activeUsbIf attached:NO error:nil];
+            AGLog(@"USB WAN bridge detached previous adapter %@ before attaching %@", _activeUsbIf, ifname);
         }
+        atomic_store(&_engagedFlag, NO);
+        _engagedMode = nil;
+        _activeUsbIf = nil;
+        _activeUsbIp = nil;
+    }
+
+    AGHotspotController *hs = self.hotspotController;
+    if ([_mode isEqualToString:@"bridge"]) {
+        // In bridge mode, bridge100 must exist before attaching the USB adapter.
+        // If auto_hotspot is enabled and bridge100 is absent, start hotspot first and wait
+        // for bridge100 to appear (SCDynamicStore will re-trigger evaluateLocked).
+        if (if_nametoindex("bridge100") == 0) {
+            if (_autoHotspot && hs && ![hs hotspotServiceEnabled]) {
+                NSError *hsErr = nil;
+                [hs setHotspotEnabled:YES error:&hsErr];
+                if (hsErr) {
+                    AGLog(@"USB WAN auto-hotspot failed: %@", hsErr.localizedDescription);
+                } else {
+                    AGLog(@"USB WAN bridge mode waiting for bridge100 after starting Personal Hotspot");
+                }
+            }
+            return;
+        }
+
+        AGBridgeManager *bm = self.bridgeManager;
+        if (!bm) return;
+        NSError *err = nil;
+        if (![bm setBridgeMember:ifname attached:YES error:&err]) {
+            AGLog(@"USB WAN bridge attach %@ failed: %@", ifname, err.localizedDescription);
+            return;
+        }
+        _activeUsbIf = [ifname copy];
+        _activeUsbIp = [ip copy];
+        _engagedMode = @"bridge";
+        atomic_store(&_engagedFlag, YES);
+        AGLog(@"USB WAN attached: %@ (%@), mode=bridge", ifname, ip);
     } else {
         // NAT router mode: save previous uplink & switch to this USB interface
         NSDictionary *cfg = AGConfigLoad();
@@ -184,27 +243,33 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
                 @"interface": ifname
             }
         });
-        if (AGConfigSave(merged, nil) && self.onConfigMutated) {
-            void (^cb)(NSDictionary *) = self.onConfigMutated;
+        _activeUsbIf = [ifname copy];
+        _activeUsbIp = [ip copy];
+        _engagedMode = @"nat";
+        atomic_store(&_engagedFlag, YES);
+        AGLog(@"USB WAN attached: %@ (%@), mode=nat", ifname, ip);
+
+        void (^mutCb)(NSDictionary *) = self.onConfigMutated;
+        if (AGConfigSave(merged, nil) && mutCb) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                cb(merged);
+                mutCb(merged);
             });
+        }
+
+        if (_autoHotspot && hs && ![hs hotspotServiceEnabled]) {
+            NSError *hsErr = nil;
+            [hs setHotspotEnabled:YES error:&hsErr];
+            if (hsErr) AGLog(@"USB WAN auto-hotspot failed: %@", hsErr.localizedDescription);
         }
     }
 
-    if (_autoHotspot && self.hotspotController && ![self.hotspotController hotspotServiceEnabled]) {
-        NSError *hsErr = nil;
-        [self.hotspotController setHotspotEnabled:YES error:&hsErr];
-        if (hsErr) AGLog(@"USB WAN auto-hotspot failed: %@", hsErr.localizedDescription);
-    }
-
-    if (self.onEvent) {
+    void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+    if (evCb) {
         NSDictionary *ev = @{
             @"interface": ifname,
             @"ipv4": ip ?: @"",
-            @"mode": _mode
+            @"mode": _engagedMode ?: _mode
         };
-        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
         dispatch_async(dispatch_get_main_queue(), ^{
             evCb(@"usb_wan.attached", ev);
         });
@@ -212,12 +277,14 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
 }
 
 - (void)disengageLocked {
-    if (!_engaged) return;
+    if (!atomic_load(&_engagedFlag)) return;
     NSString *prevIf = _activeUsbIf ?: @"";
-    AGLog(@"USB WAN detached: %@ (mode=%@)", prevIf, _mode);
+    NSString *modeUsed = _engagedMode ?: _mode;
+    AGLog(@"USB WAN detached: %@ (mode=%@)", prevIf, modeUsed);
 
-    if ([_mode isEqualToString:@"bridge"] && prevIf.length > 0 && self.bridgeManager) {
-        [self.bridgeManager setBridgeMember:prevIf attached:NO error:nil];
+    AGBridgeManager *bm = self.bridgeManager;
+    if ([modeUsed isEqualToString:@"bridge"] && prevIf.length > 0 && bm) {
+        [bm setBridgeMember:prevIf attached:NO error:nil];
     } else if (_hasSavedUplink) {
         NSDictionary *cfg = AGConfigLoad();
         NSDictionary *merged = AGConfigMerge(cfg, @{
@@ -226,24 +293,25 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
                 @"interface": _savedUplinkIf ?: @""
             }
         });
-        if (AGConfigSave(merged, nil) && self.onConfigMutated) {
-            void (^cb)(NSDictionary *) = self.onConfigMutated;
+        void (^mutCb)(NSDictionary *) = self.onConfigMutated;
+        if (AGConfigSave(merged, nil) && mutCb) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                cb(merged);
+                mutCb(merged);
             });
         }
     }
 
-    _engaged = NO;
+    atomic_store(&_engagedFlag, NO);
+    _engagedMode = nil;
     _activeUsbIf = nil;
     _activeUsbIp = nil;
     _hasSavedUplink = NO;
     _savedUplinkMode = nil;
     _savedUplinkIf = nil;
 
-    if (self.onEvent) {
+    void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+    if (evCb) {
         NSDictionary *ev = @{ @"interface": prevIf };
-        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
         dispatch_async(dispatch_get_main_queue(), ^{
             evCb(@"usb_wan.detached", ev);
         });
@@ -254,13 +322,13 @@ static void AGUsbWanStoreCallback(AGDynamicStoreRef store, CFArrayRef changedKey
     __block NSDictionary *out = nil;
     dispatch_sync(_queue, ^{
         out = @{
-            @"enabled": @(_enabled),
-            @"engaged": @(_engaged),
-            @"mode": _mode ?: @"nat",
-            @"auto_hotspot": @(_autoHotspot),
-            @"usb_iface": _activeUsbIf ?: @"",
-            @"usb_ipv4": _activeUsbIp ?: @"",
-            @"saved_uplink_mode": _savedUplinkMode ?: @""
+            @"enabled": @(atomic_load(&self->_enabledFlag)),
+            @"engaged": @(atomic_load(&self->_engagedFlag)),
+            @"mode": self->_mode ?: @"nat",
+            @"auto_hotspot": @(self->_autoHotspot),
+            @"usb_iface": self->_activeUsbIf ?: @"",
+            @"usb_ipv4": self->_activeUsbIp ?: @"",
+            @"saved_uplink_mode": self->_savedUplinkMode ?: @""
         };
     });
     return out;

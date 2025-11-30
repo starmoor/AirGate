@@ -43,62 +43,31 @@ int main(int argc, const char *argv[]) {
         NSDictionary *cfg = AGConfigLoad();
 
         AGTelemetry *telemetry = [[AGTelemetry alloc] init];
-        [telemetry applyConfig:cfg];
-
         AGPfEngine *pfEngine = [[AGPfEngine alloc] init];
-        [pfEngine applyConfig:cfg error:nil];
-
         AGCapture *capture = [[AGCapture alloc] init];
-
         AGHotspotController *hotspotController = [[AGHotspotController alloc] init];
-        [hotspotController applyConfig:cfg];
-
         AGFailoverWatcher *failoverWatcher = [[AGFailoverWatcher alloc] init];
-        [failoverWatcher applyConfig:cfg];
-
         AGDnsSnooper *dnsSnooper = [[AGDnsSnooper alloc] init];
         AGTlsSnooper *tlsSnooper = [[AGTlsSnooper alloc] init];
-
         AGMdnsReflector *mdnsReflector = [[AGMdnsReflector alloc] init];
-        [mdnsReflector applyConfig:cfg];
-
         AGPowerGuard *powerGuard = [[AGPowerGuard alloc] init];
-
         AGGatewayTuning *gatewayTuning = [[AGGatewayTuning alloc] init];
-        [gatewayTuning applyConfig:cfg error:nil];
-
         AGBridgeManager *bridgeManager = [[AGBridgeManager alloc] init];
         AGWiFiRadio *wifiRadio = [[AGWiFiRadio alloc] init];
         AGCellularRadio *cellularRadio = [[AGCellularRadio alloc] init];
         AGEgressInspector *egressInspector = [[AGEgressInspector alloc] init];
         AGDiagnostics *diagnostics = [[AGDiagnostics alloc] init];
         AGNetConfigManager *netConfig = [[AGNetConfigManager alloc] init];
-        [netConfig applyConfig:cfg];
-
         AGNatPmpServer *natPmpServer = [[AGNatPmpServer alloc] init];
-        natPmpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
-            [pfEngine setDynamicPortForwards:pfForwards forSource:@"natpmp"];
-        };
-        [natPmpServer applyConfig:cfg];
-
         AGUpnpIgdServer *upnpServer = [[AGUpnpIgdServer alloc] init];
-        upnpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
-            [pfEngine setDynamicPortForwards:pfForwards forSource:@"upnp"];
-        };
-        [upnpServer applyConfig:cfg];
-
         AGUsbWanWatcher *usbWanWatcher = [[AGUsbWanWatcher alloc] init];
         usbWanWatcher.bridgeManager = bridgeManager;
         usbWanWatcher.hotspotController = hotspotController;
-
         AGBonjourBrowser *bonjourBrowser = [[AGBonjourBrowser alloc] init];
         AGLocalDnsServer *localDnsServer = [[AGLocalDnsServer alloc] init];
-        [localDnsServer applyConfig:cfg];
         AGIpv6Gateway *ipv6Gateway = [[AGIpv6Gateway alloc] init];
-        [ipv6Gateway applyConfig:cfg];
         AGLanScanner *lanScanner = [[AGLanScanner alloc] init];
         AGWifiKeepAlive *wifiKeepAlive = [[AGWifiKeepAlive alloc] init];
-        [wifiKeepAlive applyConfig:cfg];
 
         gServer = [[AGRpcServer alloc] init];
         gServer.telemetry = telemetry;
@@ -126,9 +95,16 @@ int main(int argc, const char *argv[]) {
         gServer.upnpServer = upnpServer;
         gServer.wifiKeepAlive = wifiKeepAlive;
 
+        // Wire all callbacks before calling applyConfig: on any module.
         __weak AGRpcServer *weakServer = gServer;
+        natPmpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
+            [pfEngine setDynamicPortForwards:pfForwards forSource:@"natpmp"];
+        };
         natPmpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
+        };
+        upnpServer.onLeasesChanged = ^(NSArray<NSDictionary *> *pfForwards) {
+            [pfEngine setDynamicPortForwards:pfForwards forSource:@"upnp"];
         };
         upnpServer.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
@@ -142,13 +118,15 @@ int main(int argc, const char *argv[]) {
         usbWanWatcher.onConfigMutated = ^(NSDictionary *updatedConfig) {
             [weakServer applyRuntimeConfig:updatedConfig];
         };
-        [usbWanWatcher applyConfig:cfg];
         hotspotController.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
             [wifiKeepAlive reevaluate];
         };
         failoverWatcher.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
+        };
+        failoverWatcher.onConfigMutated = ^(NSDictionary *updatedConfig) {
+            [weakServer applyRuntimeConfig:updatedConfig];
         };
         dnsSnooper.onQuery = ^(NSDictionary *entry) {
             [weakServer publishEvent:@"dns_snoop.query" data:entry];
@@ -159,7 +137,8 @@ int main(int argc, const char *argv[]) {
         powerGuard.onEvent = ^(NSString *eventType, NSDictionary *data) {
             [weakServer publishEvent:eventType data:data];
         };
-        powerGuard.onTrigger = ^NSArray<NSString *> *(BOOL pauseHeavy, BOOL disableHotspot, NSString *reason) {
+        powerGuard.onStateChanged = ^NSArray<NSString *> *(BOOL pauseHeavy, BOOL disableHotspot, BOOL restoreHeavy, NSString *reason) {
+            (void)reason;
             NSMutableArray<NSString *> *paused = [NSMutableArray array];
             if (pauseHeavy) {
                 if (capture.active) { [capture stop]; [capture stopAllStreams]; [paused addObject:@"capture"]; }
@@ -171,24 +150,41 @@ int main(int argc, const char *argv[]) {
                 if (localDnsServer.active) { [localDnsServer stop]; [paused addObject:@"local_dns"]; }
                 if (natPmpServer.active) { [natPmpServer stop]; [paused addObject:@"natpmp"]; }
                 if (upnpServer.active) { [upnpServer stop]; [paused addObject:@"upnp"]; }
-                if (wifiKeepAlive.active) { [wifiKeepAlive setSuspendedByPowerGuard:YES]; [paused addObject:@"wifi_keepalive"]; }
+                BOOL wasKeepAliveActive = wifiKeepAlive.active;
+                [wifiKeepAlive setSuspendedByPowerGuard:YES];
+                if (wasKeepAliveActive) { [paused addObject:@"wifi_keepalive"]; }
             }
             if (disableHotspot && [hotspotController hotspotServiceEnabled]) {
                 [hotspotController disableHotspot:nil];
                 [paused addObject:@"hotspot"];
             }
+            if (restoreHeavy) {
+                NSDictionary *curCfg = AGConfigLoad();
+                [telemetry applyConfig:curCfg];
+                [mdnsReflector applyConfig:curCfg];
+                [ipv6Gateway applyConfig:curCfg];
+                [localDnsServer applyConfig:curCfg];
+                [natPmpServer applyConfig:curCfg];
+                [upnpServer applyConfig:curCfg];
+                [wifiKeepAlive setSuspendedByPowerGuard:NO];
+            }
             return [paused copy];
         };
-        powerGuard.onClear = ^{
-            NSDictionary *curCfg = AGConfigLoad();
-            [telemetry applyConfig:curCfg];
-            [mdnsReflector applyConfig:curCfg];
-            [ipv6Gateway applyConfig:curCfg];
-            [localDnsServer applyConfig:curCfg];
-            [natPmpServer applyConfig:curCfg];
-            [upnpServer applyConfig:curCfg];
-            [wifiKeepAlive setSuspendedByPowerGuard:NO];
-        };
+
+        // Apply initial config after all callbacks are wired.
+        [telemetry applyConfig:cfg];
+        [pfEngine applyConfig:cfg error:nil];
+        [hotspotController applyConfig:cfg];
+        [failoverWatcher applyConfig:cfg];
+        [mdnsReflector applyConfig:cfg];
+        [gatewayTuning applyConfig:cfg error:nil];
+        [netConfig applyConfig:cfg];
+        [natPmpServer applyConfig:cfg];
+        [upnpServer applyConfig:cfg];
+        [localDnsServer applyConfig:cfg];
+        [ipv6Gateway applyConfig:cfg];
+        [wifiKeepAlive applyConfig:cfg];
+        [usbWanWatcher applyConfig:cfg];
         [powerGuard applyConfig:cfg];
 
         signal(SIGPIPE, SIG_IGN);
@@ -201,32 +197,45 @@ int main(int argc, const char *argv[]) {
 
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
+        void (^shutdownHandler)(const char *) = ^(const char *sigName) {
+            static dispatch_once_t onceToken;
+            dispatch_once(&onceToken, ^{
+                AGLog(@"airgated received %s, shutting down", sigName);
+                [powerGuard stop];
+                [wifiKeepAlive stop];
+                [usbWanWatcher stop];
+                [upnpServer stop];
+                [natPmpServer stop];
+                [ipv6Gateway stop];
+                [localDnsServer stop];
+                [mdnsReflector stop];
+                [tlsSnooper stop];
+                [dnsSnooper stop];
+                [failoverWatcher stop];
+                [capture stop];
+                [capture stopAllStreams];
+                [hotspotController restoreDefaults];
+                [hotspotController stop];
+                [telemetry stop];
+                [gatewayTuning restoreDefaults];
+                [netConfig restoreDefaults];
+                [bridgeManager detachTrackedMembers];
+                [pfEngine clearAll];
+                [gServer stop];
+                exit(0);
+            });
+        };
         dispatch_source_t termSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(termSrc, ^{
-            AGLog(@"airgated received SIGTERM, shutting down");
-            [powerGuard stop];
-            [wifiKeepAlive stop];
-            [usbWanWatcher stop];
-            [upnpServer stop];
-            [natPmpServer stop];
-            [ipv6Gateway stop];
-            [localDnsServer stop];
-            [mdnsReflector stop];
-            [tlsSnooper stop];
-            [dnsSnooper stop];
-            [failoverWatcher stop];
-            [capture stop];
-            [capture stopAllStreams];
-            [hotspotController stop];
-            [telemetry stop];
-            [gatewayTuning restoreDefaults];
-            [netConfig restoreDefaults];
-            [bridgeManager detachTrackedMembers];
-            [pfEngine clearAll];
-            [gServer stop];
-            exit(0);
+            shutdownHandler("SIGTERM");
         });
         dispatch_resume(termSrc);
+
+        dispatch_source_t intSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(intSrc, ^{
+            shutdownHandler("SIGINT");
+        });
+        dispatch_resume(intSrc);
 
         dispatch_main();
     }

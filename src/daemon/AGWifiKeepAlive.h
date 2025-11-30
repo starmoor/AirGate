@@ -9,8 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Holds IOKit sleep assertions + MobileWiFi background/WoW client only while engaged; zero overhead when off.
 @interface AGWifiKeepAlive : NSObject
 
-@property (nonatomic, readonly) BOOL active;
-@property (nonatomic, copy, nullable) void (^onEvent)(NSString *eventType, NSDictionary *data);
+@property (atomic, readonly) BOOL active;
+@property (atomic, copy, nullable) void (^onEvent)(NSString *eventType, NSDictionary *data);
 
 - (void)applyConfig:(NSDictionary *)config;
 - (void)setSuspendedByPowerGuard:(BOOL)suspended;

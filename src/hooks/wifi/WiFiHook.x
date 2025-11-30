@@ -29,17 +29,20 @@ static BOOL AGIsConcurrencyCaller(uintptr_t retAddr) {
     return NO;
 }
 
-static BOOL AGIsSoftAPActive(void) {
-    if (if_nametoindex("bridge100") != 0) return YES;
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return NO;
+static BOOL AGIsInterfaceActiveFlags(int fd, const char *ifname) {
     struct ifreq ifr;
     memset(&ifr, 0, sizeof(ifr));
-    strlcpy(ifr.ifr_name, "ap1", sizeof(ifr.ifr_name));
-    BOOL active = NO;
+    strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
     if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
-        active = ((ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+        return ((ifr.ifr_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
     }
+    return NO;
+}
+
+static BOOL AGIsSoftAPActive(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return NO;
+    BOOL active = AGIsInterfaceActiveFlags(fd, "bridge100") || AGIsInterfaceActiveFlags(fd, "ap1");
     close(fd);
     return active;
 }
@@ -65,18 +68,18 @@ static void hook_WiFiDeviceManagerSetInterfaceRank(void *mgr, void *network, int
     // but demotes en0 to kSCNetworkServicePrimaryRankNever (3) with reason "Concurrency",
     // which causes configd/IPMonitor to make pdp_ip0 primary (status bar shows 5G instead of Wi-Fi).
     if (network != NULL && override == 1 && rank == 3) {
-        void *ra = __builtin_return_address(0);
+        NSDictionary *cfg = AGConfigLoad();
+        BOOL enabled = [cfg[@"enabled"] boolValue];
+        BOOL keepWifi = [cfg[@"hotspot"][@"keep_wifi_connected"] boolValue];
+        if (enabled && keepWifi) {
+            void *ra = __builtin_return_address(0);
 #if __has_feature(ptrauth_returns)
-        ra = ptrauth_strip(ra, ptrauth_key_return_address);
+            ra = ptrauth_strip(ra, ptrauth_key_return_address);
 #endif
-        BOOL isConcurrency = (gConcurrencyRetCount > 0)
-            ? AGIsConcurrencyCaller((uintptr_t)ra)
-            : AGIsSoftAPActive();
-        if (isConcurrency) {
-            NSDictionary *cfg = AGConfigLoad();
-            BOOL enabled = [cfg[@"enabled"] boolValue];
-            BOOL keepWifi = [cfg[@"hotspot"][@"keep_wifi_connected"] boolValue];
-            if (enabled && keepWifi) {
+            BOOL isConcurrency = (gConcurrencyRetCount > 0)
+                ? AGIsConcurrencyCaller((uintptr_t)ra)
+                : AGIsSoftAPActive();
+            if (isConcurrency) {
                 AGLog(@"Overrode SoftAP concurrency interface rank (3 -> 0) to keep en0 primary");
                 rank = 0; // kSCNetworkServicePrimaryRankDefault
             }
@@ -114,7 +117,7 @@ static uintptr_t AGFindCStringAddr(const struct mach_header_64 *hdr, const char 
     return 0;
 }
 
-static BOOL AGIsAdrpAddToAddr(const uint32_t *text, unsigned long i, uintptr_t targetPage, uint32_t targetOff) {
+static BOOL AGIsAdrpAddToAddr(const uint32_t *text, unsigned long count, unsigned long i, uintptr_t targetPage, uint32_t targetOff) {
     uint32_t insn = text[i];
     if ((insn & 0x9F000000U) != 0x90000000U) return NO;
     uint32_t rd = insn & 0x1FU;
@@ -125,11 +128,22 @@ static BOOL AGIsAdrpAddToAddr(const uint32_t *text, unsigned long i, uintptr_t t
     uintptr_t pc = (uintptr_t)&text[i];
     if (((pc & ~0xFFFULL) + (imm << 12)) != targetPage) return NO;
 
-    uint32_t next = text[i + 1];
-    if ((next & 0xFFC00000U) != 0x91000000U) return NO;
-    uint32_t rn = (next >> 5) & 0x1FU;
-    uint32_t imm12 = (next >> 10) & 0xFFFU;
-    return (rn == rd && imm12 == targetOff);
+    // Allow up to 4 intervening instructions between ADRP and matching ADD.
+    for (unsigned long delta = 1; delta <= 5 && i + delta < count; delta++) {
+        uint32_t next = text[i + delta];
+        if ((next & 0xFFC00000U) == 0x91000000U) {
+            uint32_t rn = (next >> 5) & 0x1FU;
+            uint32_t imm12 = (next >> 10) & 0xFFFU;
+            if (rn == rd && imm12 == targetOff) {
+                return YES;
+            }
+        }
+        // Stop if rd is overwritten by another ADRP.
+        if ((next & 0x9F000000U) == 0x90000000U && (next & 0x1FU) == rd) {
+            break;
+        }
+    }
+    return NO;
 }
 
 static void *AGLocateFunctionByCString(const char *needle) {
@@ -146,10 +160,31 @@ static void *AGLocateFunctionByCString(const char *needle) {
     unsigned long count = text_size / sizeof(uint32_t);
 
     for (unsigned long i = 0; i + 1 < count; i++) {
-        if (!AGIsAdrpAddToAddr(text, i, target_page, target_off)) continue;
+        if (!AGIsAdrpAddToAddr(text, count, i, target_page, target_off)) continue;
+        // Prefer arm64e pacibsp prologue when present.
         for (unsigned long back = 1; back <= 80 && back <= i; back++) {
             if (text[i - back] == 0xD503237FU) { // pacibsp
                 return (void *)&text[i - back];
+            }
+        }
+        // Fallback for standard arm64 prologues: stp x29, x30, [sp, ...]
+        for (unsigned long back = 1; back <= 80 && back <= i; back++) {
+            unsigned long idx = i - back;
+            uint32_t insn = text[idx];
+            if ((insn & 0xFFC07FFFU) == 0xA9807BFDU) { // stp x29, x30, [sp, #imm]!
+                return (void *)&text[idx];
+            }
+            if ((insn & 0xFFC07FFFU) == 0xA9007BFDU) { // stp x29, x30, [sp, #imm]
+                unsigned long start = idx;
+                for (unsigned long pback = 1; pback <= 8 && pback <= idx; pback++) {
+                    uint32_t prev = text[idx - pback];
+                    if ((prev & 0xFF8003FFU) == 0xD10003FFU || // sub sp, sp, #imm
+                        (prev & 0xFFC003E0U) == 0xA98003E0U) { // stp xA, xB, [sp, #imm]!
+                        start = idx - pback;
+                        break;
+                    }
+                }
+                return (void *)&text[start];
             }
         }
     }
@@ -171,7 +206,7 @@ static void AGLocateConcurrencyCallSites(void *rankFn) {
     unsigned long count = text_size / sizeof(uint32_t);
 
     for (unsigned long i = 0; i + 1 < count && gConcurrencyRetCount < 8; i++) {
-        if (!AGIsAdrpAddToAddr(text, i, target_page, target_off)) continue;
+        if (!AGIsAdrpAddToAddr(text, count, i, target_page, target_off)) continue;
         // Walk backward up to 24 instructions to find `bl __WiFiDeviceManagerSetInterfaceRank`
         for (unsigned long back = 1; back <= 24 && back <= i; back++) {
             uint32_t insn = text[i - back];

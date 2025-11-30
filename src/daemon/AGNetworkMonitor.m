@@ -3,6 +3,7 @@
 #import "AGRouteCompat.h"
 #import <arpa/inet.h>
 #import <fcntl.h>
+#import <ifaddrs.h>
 #import <net/if.h>
 #import <net/if_dl.h>
 #import <netinet/in.h>
@@ -10,58 +11,106 @@
 #import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <time.h>
 #import <unistd.h>
 
-#ifndef ROUNDUP
-#define ROUNDUP(a) ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
-#endif
+static double AGMonotonicMillis(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    }
+    return CFAbsoluteTimeGetCurrent() * 1000.0;
+}
 
 NSArray<NSDictionary *> *AGListBridgeClients(void) {
     unsigned int bridgeIdx = if_nametoindex("bridge100");
     if (bridgeIdx == 0) return @[];
 
+    // Capture bridge100's own IPv4 and MAC so we skip self entries without hiding static ARP clients.
+    NSString *bridgeSelfIP = nil;
+    NSString *bridgeSelfMAC = nil;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0 && ifap) {
+        for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_name || strcmp(ifa->ifa_name, "bridge100") != 0 || !ifa->ifa_addr) continue;
+            if (ifa->ifa_addr->sa_family == AF_INET && !bridgeSelfIP) {
+                char ipSelfBuf[INET_ADDRSTRLEN] = {0};
+                struct sockaddr_in *sinSelf = (struct sockaddr_in *)ifa->ifa_addr;
+                if (inet_ntop(AF_INET, &sinSelf->sin_addr, ipSelfBuf, sizeof(ipSelfBuf))) {
+                    bridgeSelfIP = [NSString stringWithUTF8String:ipSelfBuf];
+                }
+            } else if (ifa->ifa_addr->sa_family == AF_LINK && !bridgeSelfMAC) {
+                struct sockaddr_dl *sdlSelf = (struct sockaddr_dl *)ifa->ifa_addr;
+                if (sdlSelf->sdl_alen == 6) {
+                    const unsigned char *m = (const unsigned char *)LLADDR(sdlSelf);
+                    bridgeSelfMAC = [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",
+                                     m[0], m[1], m[2], m[3], m[4], m[5]];
+                }
+            }
+        }
+        freeifaddrs(ifap);
+    }
+
     int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO };
     size_t needed = 0;
     if (sysctl(mib, 6, NULL, &needed, NULL, 0) < 0 || needed == 0) return @[];
 
-    uint8_t *buf = (uint8_t *)malloc(needed);
+    size_t allocSize = needed + needed / 4 + 4096;
+    uint8_t *buf = (uint8_t *)malloc(allocSize);
     if (!buf) return @[];
-    if (sysctl(mib, 6, buf, &needed, NULL, 0) < 0) {
+    size_t actual = allocSize;
+    if (sysctl(mib, 6, buf, &actual, NULL, 0) < 0) {
         free(buf);
         return @[];
     }
 
     NSMutableArray<NSDictionary *> *clients = [NSMutableArray array];
     uint8_t *next = buf;
-    uint8_t *lim = buf + needed;
+    uint8_t *lim = buf + actual;
 
-    while (next < lim) {
+    while (next + sizeof(struct ag_rt_msghdr) <= lim) {
         struct ag_rt_msghdr *rtm = (struct ag_rt_msghdr *)next;
-        if (rtm->rtm_msglen == 0) break;
-        next += rtm->rtm_msglen;
+        if (rtm->rtm_msglen < sizeof(struct ag_rt_msghdr)) break;
+        uint8_t *msgEnd = next + rtm->rtm_msglen;
+        if (msgEnd > lim) break;
+        next = msgEnd;
 
         if (rtm->rtm_index != bridgeIdx) continue;
+        if ((rtm->rtm_addrs & (RTA_DST | RTA_GATEWAY)) != (RTA_DST | RTA_GATEWAY)) continue;
 
-        struct ag_sockaddr_inarp *sin = (struct ag_sockaddr_inarp *)(rtm + 1);
-        struct sockaddr_dl *sdl = (struct sockaddr_dl *)((uint8_t *)sin + ROUNDUP(sin->sin_len));
+        uint8_t *cp = (uint8_t *)(rtm + 1);
+        if (cp + sizeof(struct ag_sockaddr_inarp) > msgEnd) continue;
+        struct ag_sockaddr_inarp *sin = (struct ag_sockaddr_inarp *)cp;
+        if (sin->sin_family != AF_INET) continue;
 
-        if (sin->sin_family != AF_INET || sdl->sdl_family != AF_LINK) continue;
-        if (sdl->sdl_alen != 6) continue;
+        size_t sinStep = ROUNDUP(sin->sin_len);
+        if (sinStep > (size_t)(msgEnd - cp)) continue;
+        cp += sinStep;
+
+        if (cp + offsetof(struct sockaddr_dl, sdl_data) > msgEnd) continue;
+        struct sockaddr_dl *sdl = (struct sockaddr_dl *)cp;
+        if (sdl->sdl_family != AF_LINK || sdl->sdl_alen != 6) continue;
+        if ((size_t)(offsetof(struct sockaddr_dl, sdl_data) + sdl->sdl_nlen + sdl->sdl_alen) > (size_t)(msgEnd - cp)) {
+            continue;
+        }
 
         char ipBuf[INET_ADDRSTRLEN] = {0};
         if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
 
-        // Skip bridge gateway itself (172.20.10.1) and broadcast/multicast
+        // Skip bridge gateway itself and broadcast/multicast
         NSString *ip = [NSString stringWithUTF8String:ipBuf];
-        if ([ip isEqualToString:@"172.20.10.1"] || [ip hasPrefix:@"224."] || [ip hasPrefix:@"255."]) {
+        if ((bridgeSelfIP && [ip isEqualToString:bridgeSelfIP]) ||
+            [ip isEqualToString:@"172.20.10.1"] ||
+            [ip hasPrefix:@"224."] || [ip hasPrefix:@"255."]) {
             continue;
         }
 
         const unsigned char *mac = (const unsigned char *)LLADDR(sdl);
         NSString *macStr = [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",
                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]];
-        BOOL permanent = (rtm->rtm_rmx.rmx_expire == 0);
-        if (permanent) continue;
+        if (bridgeSelfMAC && [macStr isEqualToString:bridgeSelfMAC]) {
+            continue;
+        }
 
         [clients addObject:@{
             @"ip": ip,
@@ -137,7 +186,7 @@ NSDictionary *AGProbeInterface(NSString *ifname, NSString *host, uint16_t port) 
         return @{ @"ok": @NO, @"interface": ifname, @"host": targetHost, @"port": @(targetPort), @"error": @"Invalid IPv4 host" };
     }
 
-    double t0 = CFAbsoluteTimeGetCurrent();
+    double t0 = AGMonotonicMillis();
     int rc = connect(fd, (struct sockaddr *)&sin, sizeof(sin));
     BOOL ok = NO;
     NSString *errMsg = @"";
@@ -146,7 +195,17 @@ NSDictionary *AGProbeInterface(NSString *ifname, NSString *host, uint16_t port) 
         ok = YES;
     } else if (errno == EINPROGRESS) {
         struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        int pr = poll(&pfd, 1, 2500);
+        int pr = 0;
+        do {
+            double elapsed = AGMonotonicMillis() - t0;
+            int remaining = 2500 - (int)elapsed;
+            if (remaining <= 0) {
+                pr = 0;
+                break;
+            }
+            pr = poll(&pfd, 1, remaining);
+        } while (pr < 0 && errno == EINTR);
+
         if (pr > 0) {
             int soErr = 0;
             socklen_t len = sizeof(soErr);
@@ -164,7 +223,8 @@ NSDictionary *AGProbeInterface(NSString *ifname, NSString *host, uint16_t port) 
         errMsg = [NSString stringWithUTF8String:strerror(errno)];
     }
 
-    double rttMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    double rttMs = AGMonotonicMillis() - t0;
+    if (rttMs < 0) rttMs = 0;
     close(fd);
 
     return @{

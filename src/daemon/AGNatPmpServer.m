@@ -2,12 +2,34 @@
 #import "AGConfig.h"
 #import "AGLog.h"
 #import <arpa/inet.h>
+#import <fcntl.h>
 #import <net/if.h>
+#import <net/if_dl.h>
 #import <netinet/in.h>
+#import <stdatomic.h>
 #import <sys/socket.h>
+#import <time.h>
 #import <unistd.h>
 
 static const uint16_t kAGNatPmpPort = 5351;
+
+static NSTimeInterval AGNatPmpMonotonicSec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (NSTimeInterval)ts.tv_sec + (NSTimeInterval)ts.tv_nsec / 1e9;
+}
+
+static uint16_t AGReadBe16(const uint8_t *p) {
+    uint16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return ntohs(v);
+}
+
+static uint32_t AGReadBe32(const uint8_t *p) {
+    uint32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return ntohl(v);
+}
 
 @interface AGNatPmpLease : NSObject
 @property (nonatomic, copy) NSString *clientIp;
@@ -29,6 +51,7 @@ static const uint16_t kAGNatPmpPort = 5351;
     int _sockFd;
     dispatch_source_t _readSrc;
     dispatch_source_t _expiryTimer;
+    _Atomic(BOOL) _active;
     NSTimeInterval _epochStart;
     NSMutableArray<AGNatPmpLease *> *_leases;
     NSDictionary *_lastConfig;
@@ -43,7 +66,8 @@ static const uint16_t kAGNatPmpPort = 5351;
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.natpmp", DISPATCH_QUEUE_SERIAL);
         _sockFd = -1;
-        _epochStart = [NSDate date].timeIntervalSince1970;
+        atomic_init(&_active, NO);
+        _epochStart = AGNatPmpMonotonicSec();
         _leases = [NSMutableArray array];
         _listenIf = @"bridge100";
         _externalIfCfg = @"auto";
@@ -54,11 +78,26 @@ static const uint16_t kAGNatPmpPort = 5351;
 }
 
 - (void)dealloc {
-    [self stop];
+    if (_expiryTimer) {
+        dispatch_source_cancel(_expiryTimer);
+        _expiryTimer = nil;
+    }
+    if (_readSrc) {
+        dispatch_source_cancel(_readSrc);
+        _readSrc = nil;
+    } else if (_sockFd >= 0) {
+        close(_sockFd);
+    }
+    _sockFd = -1;
+    atomic_store(&_active, NO);
+}
+
+- (BOOL)active {
+    return atomic_load(&_active);
 }
 
 - (uint32_t)currentEpoch {
-    NSTimeInterval dt = [NSDate date].timeIntervalSince1970 - _epochStart;
+    NSTimeInterval dt = AGNatPmpMonotonicSec() - _epochStart;
     return dt > 0 ? (uint32_t)dt : 0;
 }
 
@@ -78,9 +117,10 @@ static const uint16_t kAGNatPmpPort = 5351;
         uint32_t maxLife = (uint32_t)[cfg[@"max_lifetime_sec"] unsignedIntValue];
         _maxLifetimeSec = (maxLife >= 60 && maxLife <= 86400) ? maxLife : 7200;
 
-        if (wantEnabled && !_active) {
+        BOOL isActive = atomic_load(&_active);
+        if (wantEnabled && !isActive) {
             [self startLocked];
-        } else if (!wantEnabled && _active) {
+        } else if (!wantEnabled && isActive) {
             [self stopLocked];
         }
     });
@@ -135,6 +175,11 @@ static const uint16_t kAGNatPmpPort = 5351;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IP, IP_RECVIF, &one, sizeof(one));
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -149,8 +194,8 @@ static const uint16_t kAGNatPmpPort = 5351;
     }
 
     _sockFd = fd;
-    _epochStart = [NSDate date].timeIntervalSince1970;
-    _active = YES;
+    _epochStart = AGNatPmpMonotonicSec();
+    atomic_store(&_active, YES);
 
     _readSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, _queue);
     __weak typeof(self) weakSelf = self;
@@ -175,7 +220,7 @@ static const uint16_t kAGNatPmpPort = 5351;
     _sockFd = -1;
     BOOL hadLeases = (_leases.count > 0);
     [_leases removeAllObjects];
-    _active = NO;
+    atomic_store(&_active, NO);
     if (hadLeases) {
         [self notifyLeasesChangedLocked];
     }
@@ -204,7 +249,7 @@ static const uint16_t kAGNatPmpPort = 5351;
 }
 
 - (void)sweepExpiredLocked {
-    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval now = AGNatPmpMonotonicSec();
     NSUInteger before = _leases.count;
     NSMutableIndexSet *expired = [NSMutableIndexSet indexSet];
     [_leases enumerateObjectsUsingBlock:^(AGNatPmpLease *l, NSUInteger idx, BOOL *stop) {
@@ -245,12 +290,11 @@ static const uint16_t kAGNatPmpPort = 5351;
     return NO;
 }
 
-- (uint16_t)allocatePortForProto:(NSString *)proto requested:(uint16_t)reqPort clientIp:(NSString *)clientIp {
+- (uint16_t)allocatePortForProto:(NSString *)proto requested:(uint16_t)reqPort {
     BOOL (^isFree)(uint16_t) = ^BOOL(uint16_t p) {
         if (p == 0 || p == kAGNatPmpPort) return NO;
         for (AGNatPmpLease *l in _leases) {
             if ([l.proto isEqualToString:proto] && l.externalPort == p) {
-                if ([l.clientIp isEqualToString:clientIp]) return YES;
                 return NO;
             }
         }
@@ -271,7 +315,7 @@ static const uint16_t kAGNatPmpPort = 5351;
                          version:(NSString *)ver
                  grantedLifetime:(uint32_t *)outLifetime
                        resultOut:(uint16_t *)outResult {
-    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval now = AGNatPmpMonotonicSec();
     [self sweepExpiredLocked];
 
     // Lifetime == 0 => delete mapping(s)
@@ -279,7 +323,8 @@ static const uint16_t kAGNatPmpPort = 5351;
         BOOL changed = NO;
         NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
         [_leases enumerateObjectsUsingBlock:^(AGNatPmpLease *l, NSUInteger idx, BOOL *stop) {
-            if (![l.clientIp isEqualToString:clientIp] || ![l.proto isEqualToString:proto]) return;
+            if (![l.clientIp isEqualToString:clientIp]) return;
+            if (proto && ![l.proto isEqualToString:proto]) return;
             if (intPort == 0 && reqExtPort == 0) {
                 [toRemove addIndex:idx];
             } else if (l.internalPort == intPort) {
@@ -297,7 +342,7 @@ static const uint16_t kAGNatPmpPort = 5351;
         return 0;
     }
 
-    if (intPort == 0) {
+    if (intPort == 0 || proto.length == 0) {
         if (outLifetime) *outLifetime = 0;
         if (outResult) *outResult = 4; // Out of resources / bad request
         return 0;
@@ -309,9 +354,13 @@ static const uint16_t kAGNatPmpPort = 5351;
     // Check existing lease for same client + proto + internalPort
     for (AGNatPmpLease *l in _leases) {
         if ([l.clientIp isEqualToString:clientIp] && [l.proto isEqualToString:proto] && l.internalPort == intPort) {
+            BOOL ifChanged = ![l.externalIf isEqualToString:extIf];
             l.lifetimeSec = granted;
             l.expiresAt = now + granted;
             l.externalIf = extIf;
+            if (ifChanged) {
+                [self notifyLeasesChangedLocked];
+            }
             if (outLifetime) *outLifetime = granted;
             if (outResult) *outResult = 0;
             return l.externalPort;
@@ -324,7 +373,7 @@ static const uint16_t kAGNatPmpPort = 5351;
         return 0;
     }
 
-    uint16_t extPort = [self allocatePortForProto:proto requested:(reqExtPort ?: intPort) clientIp:clientIp];
+    uint16_t extPort = [self allocatePortForProto:proto requested:(reqExtPort ?: intPort)];
     if (extPort == 0) {
         if (outLifetime) *outLifetime = 0;
         if (outResult) *outResult = 4;
@@ -366,11 +415,37 @@ static const uint16_t kAGNatPmpPort = 5351;
     return extPort;
 }
 
+- (void)sendPcpErrorTo:(const struct sockaddr_in *)peer
+               peerLen:(socklen_t)peerLen
+                opcode:(uint8_t)op
+            resultCode:(uint8_t)resultCode
+                 epoch:(uint32_t)epochNet {
+    uint8_t resp[24];
+    memset(resp, 0, sizeof(resp));
+    resp[0] = 2;
+    resp[1] = (uint8_t)(0x80 | (op & 0x7F));
+    resp[3] = resultCode;
+    memcpy(resp + 8, &epochNet, 4);
+    sendto(_sockFd, resp, sizeof(resp), MSG_DONTWAIT, (const struct sockaddr *)peer, peerLen);
+}
+
 - (void)handleReadableLocked {
+    if (_sockFd < 0) return;
+
     uint8_t buf[128];
+    uint8_t cbuf[256];
     struct sockaddr_in peer;
-    socklen_t peerLen = sizeof(peer);
-    ssize_t n = recvfrom(_sockFd, buf, sizeof(buf), 0, (struct sockaddr *)&peer, &peerLen);
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &peer;
+    msg.msg_namelen = sizeof(peer);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n = recvmsg(_sockFd, &msg, MSG_DONTWAIT);
     if (n < 2) return;
 
     char ipBuf[INET_ADDRSTRLEN] = {0};
@@ -378,9 +453,24 @@ static const uint16_t kAGNatPmpPort = 5351;
     NSString *clientIp = [NSString stringWithUTF8String:ipBuf];
     if (![self isAllowedClientIP:clientIp]) return;
 
+    // Verify ingress interface matches _listenIf (except loopback 127.0.0.1)
+    if (![clientIp isEqualToString:@"127.0.0.1"]) {
+        unsigned int inIfIdx = 0;
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVIF) {
+                struct sockaddr_dl *sdl = (struct sockaddr_dl *)CMSG_DATA(cm);
+                inIfIdx = sdl->sdl_index;
+                break;
+            }
+        }
+        unsigned int listenIdx = _listenIf.length > 0 ? if_nametoindex(_listenIf.UTF8String) : 0;
+        if (listenIdx == 0 || inIfIdx != listenIdx) return;
+    }
+
     uint8_t ver = buf[0];
     uint8_t op = buf[1];
     uint32_t epoch = htonl([self currentEpoch]);
+    socklen_t peerLen = sizeof(peer);
 
     if (ver == 0) {
         // NAT-PMP v0 (RFC 6886)
@@ -389,7 +479,6 @@ static const uint16_t kAGNatPmpPort = 5351;
             memset(resp, 0, sizeof(resp));
             resp[0] = 0;
             resp[1] = 128;
-            // result = 0
             memcpy(resp + 4, &epoch, 4);
             NSString *extIf = [self resolveExternalInterfaceLocked];
             NSString *extIp = [self resolveExternalIPv4ForInterface:extIf];
@@ -397,13 +486,13 @@ static const uint16_t kAGNatPmpPort = 5351;
             memset(&extAddr, 0, sizeof(extAddr));
             inet_pton(AF_INET, extIp.UTF8String, &extAddr);
             memcpy(resp + 8, &extAddr.s_addr, 4);
-            sendto(_sockFd, resp, sizeof(resp), 0, (struct sockaddr *)&peer, peerLen);
+            sendto(_sockFd, resp, sizeof(resp), MSG_DONTWAIT, (struct sockaddr *)&peer, peerLen);
             return;
         }
         if ((op == 1 || op == 2) && n >= 12) {
-            uint16_t intPort = ntohs(*(const uint16_t *)(buf + 4));
-            uint16_t reqExtPort = ntohs(*(const uint16_t *)(buf + 6));
-            uint32_t reqLifetime = ntohl(*(const uint32_t *)(buf + 8));
+            uint16_t intPort = AGReadBe16(buf + 4);
+            uint16_t reqExtPort = AGReadBe16(buf + 6);
+            uint32_t reqLifetime = AGReadBe32(buf + 8);
             NSString *proto = (op == 1) ? @"udp" : @"tcp";
 
             uint32_t granted = 0;
@@ -430,16 +519,58 @@ static const uint16_t kAGNatPmpPort = 5351;
             memcpy(resp + 8, &intNet, 2);
             memcpy(resp + 10, &extNet, 2);
             memcpy(resp + 12, &lifeNet, 4);
-            sendto(_sockFd, resp, sizeof(resp), 0, (struct sockaddr *)&peer, peerLen);
+            sendto(_sockFd, resp, sizeof(resp), MSG_DONTWAIT, (struct sockaddr *)&peer, peerLen);
             return;
         }
-    } else if (ver == 2 && op == 1 && n >= 60) {
-        // PCP v2 MAP (RFC 6887)
-        uint32_t reqLifetime = ntohl(*(const uint32_t *)(buf + 4));
+    } else if (ver == 2) {
+        // PCP v2 (RFC 6887)
+        if ((op & 0x80) != 0) return; // Ignore responses
+        if (n < 24 || (n % 4) != 0) return;
+
+        // Validate 128-bit Client IP (bytes 8..23) against ::ffff:<peer>
+        uint8_t expectedClientIp[16] = {0};
+        expectedClientIp[10] = 0xFF;
+        expectedClientIp[11] = 0xFF;
+        memcpy(expectedClientIp + 12, &peer.sin_addr.s_addr, 4);
+        if (memcmp(buf + 8, expectedClientIp, 16) != 0) {
+            [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:12 epoch:epoch]; // ADDRESS_MISMATCH
+            return;
+        }
+
+        if (op != 1) {
+            [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:4 epoch:epoch]; // UNSUPP_OPCODE
+            return;
+        }
+        if (n < 60) {
+            [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:3 epoch:epoch]; // MALFORMED_REQUEST
+            return;
+        }
+
+        uint32_t reqLifetime = AGReadBe32(buf + 4);
         uint8_t ipProto = buf[36];
-        uint16_t intPort = ntohs(*(const uint16_t *)(buf + 40));
-        uint16_t reqExtPort = ntohs(*(const uint16_t *)(buf + 42));
-        NSString *proto = (ipProto == IPPROTO_UDP) ? @"udp" : @"tcp";
+        uint16_t intPort = AGReadBe16(buf + 40);
+        uint16_t reqExtPort = AGReadBe16(buf + 42);
+
+        NSString *proto = nil;
+        if (ipProto == IPPROTO_UDP) {
+            proto = @"udp";
+        } else if (ipProto == IPPROTO_TCP) {
+            proto = @"tcp";
+        } else if (ipProto == 0) {
+            if (intPort != 0) {
+                [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:3 epoch:epoch]; // MALFORMED_REQUEST
+                return;
+            }
+            if (reqLifetime != 0) {
+                [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:11 epoch:epoch]; // UNSUPP_PROTOCOL
+                return;
+            }
+            // ipProto == 0 && intPort == 0 && reqLifetime == 0 => delete all mappings for clientIp
+            proto = nil;
+        } else {
+            [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:11 epoch:epoch]; // UNSUPP_PROTOCOL
+            return;
+        }
 
         uint32_t granted = 0;
         uint16_t resCode = 0;
@@ -476,7 +607,21 @@ static const uint16_t kAGNatPmpPort = 5351;
         memset(&extAddr, 0, sizeof(extAddr));
         inet_pton(AF_INET, extIp.UTF8String, &extAddr);
         memcpy(resp + 56, &extAddr.s_addr, 4);
-        sendto(_sockFd, resp, sizeof(resp), 0, (struct sockaddr *)&peer, peerLen);
+        sendto(_sockFd, resp, sizeof(resp), MSG_DONTWAIT, (struct sockaddr *)&peer, peerLen);
+    } else {
+        // Unsupported version: reply with UNSUPP_VERSION (1)
+        if (n >= 24) {
+            [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:1 epoch:epoch];
+        } else {
+            uint8_t resp[12];
+            memset(resp, 0, sizeof(resp));
+            resp[0] = 0;
+            resp[1] = (uint8_t)(0x80 | (op & 0x7F));
+            uint16_t rcNet = htons(1); // UNSUPP_VERSION
+            memcpy(resp + 2, &rcNet, 2);
+            memcpy(resp + 4, &epoch, 4);
+            sendto(_sockFd, resp, sizeof(resp), MSG_DONTWAIT, (struct sockaddr *)&peer, peerLen);
+        }
     }
 }
 
@@ -484,7 +629,7 @@ static const uint16_t kAGNatPmpPort = 5351;
     __block NSDictionary *out = nil;
     dispatch_sync(_queue, ^{
         [self sweepExpiredLocked];
-        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        NSTimeInterval now = AGNatPmpMonotonicSec();
         NSMutableArray<NSDictionary *> *list = [NSMutableArray arrayWithCapacity:_leases.count];
         for (AGNatPmpLease *l in _leases) {
             NSInteger rem = (NSInteger)(l.expiresAt - now);
@@ -503,7 +648,7 @@ static const uint16_t kAGNatPmpPort = 5351;
         NSString *extIf = [self resolveExternalInterfaceLocked];
         NSString *extIp = [self resolveExternalIPv4ForInterface:extIf];
         out = @{
-            @"enabled": @(_active),
+            @"enabled": @(atomic_load(&_active)),
             @"port": @(kAGNatPmpPort),
             @"listen_if": _listenIf ?: @"bridge100",
             @"external_if": extIf ?: @"",

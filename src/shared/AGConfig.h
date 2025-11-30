@@ -6,6 +6,7 @@ FOUNDATION_EXPORT NSDictionary *AGConfigDefault(void);
 FOUNDATION_EXPORT NSDictionary *AGConfigLoad(void);
 FOUNDATION_EXPORT BOOL AGConfigSave(NSDictionary *config, NSError **error);
 FOUNDATION_EXPORT NSDictionary *AGConfigMerge(NSDictionary *base, NSDictionary *patch);
+FOUNDATION_EXPORT BOOL AGConfigValidatePatch(NSDictionary *patch, NSError **error);
 
 // Enumerate system interfaces with kind/status/IP/MAC/byte counters.
 FOUNDATION_EXPORT NSArray<NSDictionary *> *AGListInterfaces(void);

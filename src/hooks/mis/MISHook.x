@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <os/lock.h>
 #import <substrate.h>
+#import <time.h>
 #import "AGConfig.h"
 #import "AGLog.h"
 
@@ -83,11 +84,26 @@ static void AGPatchTetheringStatus(ag_mis_tethering_status_t *status, NSDictiona
 typedef CFPropertyListRef (*AGSCPreferencesGetValueFn)(void *prefs, CFStringRef key);
 static AGSCPreferencesGetValueFn orig_SCPreferencesGetValue = NULL;
 
+static time_t gLastAirplaneBypassLogTime = 0;
+static NSString *gLastAirplaneBypassUplink = nil;
+
 static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key) {
     if (gStatusAbiValid && key && CFEqual(key, CFSTR("AirplaneMode"))) {
         NSDictionary *cfg = AGConfigLoad();
-        if ([cfg[@"enabled"] boolValue] && [cfg[@"uplink"][@"allow_offline_cellular"] boolValue]) {
-            AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE");
+        NSString *resolved = AGResolveOfflineNonCellularUplink(cfg);
+        if (resolved) {
+            time_t now = time(NULL);
+            BOOL shouldLog = NO;
+            os_unfair_lock_lock(&gStateLock);
+            if (![gLastAirplaneBypassUplink isEqualToString:resolved] || (now - gLastAirplaneBypassLogTime) >= 60) {
+                gLastAirplaneBypassUplink = [resolved copy];
+                gLastAirplaneBypassLogTime = now;
+                shouldLog = YES;
+            }
+            os_unfair_lock_unlock(&gStateLock);
+            if (shouldLog) {
+                AGLog(@"Offline-cellular bypass: AirplaneMode -> FALSE (uplink=%@)", resolved);
+            }
             return kCFBooleanFalse;
         }
     }
@@ -312,25 +328,28 @@ static CFPropertyListRef hook_SCPreferencesGetValue(void *prefs, CFStringRef key
                 q = gMisQueue;
                 os_unfair_lock_unlock(&gStateLock);
 
-                if (!q) q = dispatch_get_main_queue();
-                NSString *uplinkCopy = [resolved copy];
-                NSDictionary *cfgCopy = [cfg copy];
-                dispatch_async(q, ^{
-                    os_unfair_lock_lock(&gStateLock);
-                    BOOL stillActive = gSyntheticActive;
-                    AGMISEventCallbackFn cb = gEventCallback;
-                    void *cbArg = gEventCallbackArg;
-                    os_unfair_lock_unlock(&gStateLock);
+                if (!q) {
+                    AGLog(@"Offline-cellular bypass: gMisQueue not captured; skipping synthetic callback");
+                } else {
+                    NSString *uplinkCopy = [resolved copy];
+                    NSDictionary *cfgCopy = [cfg copy];
+                    dispatch_async(q, ^{
+                        os_unfair_lock_lock(&gStateLock);
+                        BOOL stillActive = gSyntheticActive;
+                        AGMISEventCallbackFn cb = gEventCallback;
+                        void *cbArg = gEventCallbackArg;
+                        os_unfair_lock_unlock(&gStateLock);
 
-                    if (!stillActive || !cb || !cbArg) {
-                        return;
-                    }
-                    ag_mis_tethering_status_t st;
-                    memset(&st, 0, sizeof(st));
-                    AGPatchTetheringStatus(&st, cfgCopy, uplinkCopy, YES);
-                    AGLog(@"Offline-cellular bypass: synthetic tethering_status (state=3, uplink=%@)", uplinkCopy);
-                    cb(1, &st, cbArg);
-                });
+                        if (!stillActive || !cb || !cbArg) {
+                            return;
+                        }
+                        ag_mis_tethering_status_t st;
+                        memset(&st, 0, sizeof(st));
+                        AGPatchTetheringStatus(&st, cfgCopy, uplinkCopy, YES);
+                        AGLog(@"Offline-cellular bypass: synthetic tethering_status (state=3, uplink=%@)", uplinkCopy);
+                        cb(1, &st, cbArg);
+                    });
+                }
             }
             return 0;
         }

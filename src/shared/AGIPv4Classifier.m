@@ -10,7 +10,8 @@ AGIPv4Kind AGClassifyIPv4Kind(NSString * _Nullable ip) {
         return AGIPv4KindInvalid;
     }
     uint32_t v = ntohl(addr.s_addr);
-    if (v == 0) return AGIPv4KindInvalid;
+    // 0.0.0.0/8 — RFC 1122 "This host on this network" (unspecified / non-routable)
+    if ((v & 0xFF000000u) == 0) return AGIPv4KindInvalid;
     if (v == 0xFFFFFFFFu) return AGIPv4KindBroadcast;
 
     // 198.18.0.0/15 — RFC 2544 benchmark / Surge, Shadowrocket, Clash Fake-IP

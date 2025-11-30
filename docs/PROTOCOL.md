@@ -8,8 +8,8 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
   - iOS roothide: `jbroot("/var/run/airgate.sock")`
   - iOS rootless: `/var/jb/var/run/airgate.sock`
   - Android (planned): `/data/local/tmp/airgate.sock` or abstract `@airgate`
-- **Framing**: Newline-delimited JSON (NDJSON). One JSON-RPC 2.0 object per line (`\n`).
-- **Permissions**: Socket mode `0660` (root:wheel on iOS) or configurable group for trusted local clients.
+- **Framing**: Newline-delimited JSON (NDJSON). One JSON-RPC 2.0 object per line (`\n`), max request size 64 KB.
+- **Permissions**: Socket mode `0666` on iOS (so mobile UI clients `AirGate.app` and `AirGatePrefs` can connect alongside root `airgatectl`). Capture file paths are strictly sandboxed to `jbroot("/var/tmp/airgate-*.pcap")`.
 
 ## Config Schema (`/var/mobile/Library/Preferences/com.starmoor.airgate.json` under jbroot)
 
@@ -18,17 +18,19 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
   "version": 1,
   "enabled": true,
   "uplink": {
-    "mode": "auto",
+    "mode": "wifi",
     "interface": "",
     "allow_offline_cellular": false,
     "failover_enabled": false,
-    "fallback_interface": "pdp_ip0"
+    "fallback_interface": "pdp_ip0",
+    "excluded_utuns": []
   },
   "hotspot": {
     "max_hosts": 0,
     "keep_wifi_connected": true,
     "carplay_yield": true,
-    "auto_off_idle_sec": 0
+    "auto_off_idle_sec": 0,
+    "band": "auto"
   },
   "telemetry": {
     "enabled": false,
@@ -59,6 +61,60 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
     "tcp_autorcvbufmax": 0,
     "tcp_autosndbufmax": 0
   },
+  "network": {
+    "static_routes": [],
+    "static_arp": [],
+    "mac_overrides": {},
+    "static_dhcp_leases": [],
+    "mdns_reflector_enabled": false
+  },
+  "power": {
+    "mode": "system",
+    "low_battery_threshold": 0,
+    "pause_heavy_on_lpm": true,
+    "disable_hotspot_on_lpm": false
+  },
+  "subnet_router": {
+    "enabled": false,
+    "inbound_if": "auto",
+    "targets": ["en0"],
+    "masquerade": true
+  },
+  "natpmp": {
+    "enabled": false,
+    "listen_if": "bridge100",
+    "external_if": "auto",
+    "max_leases": 64,
+    "max_lifetime_sec": 7200
+  },
+  "upnp": {
+    "enabled": false,
+    "listen_if": "bridge100",
+    "external_if": "auto",
+    "http_port": 5352,
+    "max_leases": 64,
+    "max_lifetime_sec": 7200
+  },
+  "usb_wan": {
+    "enabled": false,
+    "mode": "nat",
+    "auto_hotspot": true
+  },
+  "local_dns": {
+    "enabled": false,
+    "domain": "lan",
+    "listen_port": 5354,
+    "upstream": "223.5.5.5",
+    "auto_dhcp_hosts": true,
+    "hosts": {}
+  },
+  "ipv6_gateway": {
+    "enabled": false,
+    "upstream_if": "auto"
+  },
+  "wifi_keepalive": {
+    "mode": "off"
+  },
   "capture": {
     "enabled": false
   }
@@ -86,7 +142,12 @@ Platform-neutral control protocol shared across iOS (`airgated`), future Android
 ### `system.ping`
 Health check and daemon metadata.
 - **Params**: `{}`
-- **Result**: `{ "pong": true, "version": "0.1.0", "platform": "ios", "pid": 1234, "uptime_sec": 42 }`
+- **Result**: `{ "pong": true, "version": "0.1.0", "platform": "ios", "pid": 1234, "uptime_sec": 42, "subscribers": 0 }`
+
+### `rpc.methods`
+Self-discovery endpoint listing all supported JSON-RPC methods (sorted alphabetically) for CLI and AI-agent introspection.
+- **Params**: `{}`
+- **Result**: `{ "count": 103, "methods": ["arp.static.add", "..."] }`
 
 ### `network.interfaces`
 Enumerate all candidate uplink and downlink interfaces.
@@ -166,7 +227,7 @@ Toggle iOS Personal Hotspot service (`Netrb` + `MobileWiFi` MIS discovery state)
 Inspect and configure hotspot radio & security parameters:
 - `hotspot.wireless`: returns `password`, `password_len`, `band`, `maximize_compatibility`, `security`, `max_hosts`, `keep_wifi_connected`, `carplay_yield`, `carplay_active`, `auto_off_idle_sec`.
 - `hotspot.set_password`: `{ "password": "..." }` (8–63 chars via `MobileWiFi`).
-- `hotspot.set_band`: `{ "band": "2.4ghz" | "5ghz" }` (`CoreWiFi` SoftAP band / Maximize Compatibility toggle).
+- `hotspot.set_band`: `{ "band": "auto" | "2.4ghz" | "5ghz" }` (aliases `"2.4g"`, `"compat"`, `"5g"` accepted; `CoreWiFi` SoftAP band / Maximize Compatibility toggle). When `enabled == false`, config is updated without mutating the active radio until enabled.
 
 ### `pf.states`
 On-demand snapshot of XNU `/dev/pf` active state table (`DIOCGETSTATES`).
@@ -213,9 +274,9 @@ Keep the Unix socket open after subscribing. `airgated` pushes NDJSON JSON-RPC n
 ```json
 {"jsonrpc":"2.0","method":"event","params":{"type":"config.changed","ts":1764499200,"data":{"resolved_uplink":"en0"}}}
 ```
-Event types: `config.changed`, `hotspot.changed`, `clients.renamed`, `clients.block`, `clients.unblock`, `redirect.changed`, `dns_override.changed`, `forward.changed`, `capture.started`, `capture.stopped`, `dns_snoop.started`, `dns_snoop.stopped`, `dns_snoop.query`, `tls_snoop.started`, `tls_snoop.stopped`, `tls_snoop.hello`, `mdns.changed`, `power.changed`, `power.guard_triggered`, `power.guard_cleared`, `failover.triggered`, `system.reset`.
-- **Params**: `{ "ip": "172.20.10.4" }`
-- **Result**: `{ "blocked_ips": ["172.20.10.4"] }`
+- **Params**: `{}`
+- **Result**: `{ "subscribed": true }` (initial handshake line, followed by pushed `event` notifications).
+- **Event types**: `config.changed`, `hotspot.changed`, `hotspot.password_changed`, `hotspot.band_changed`, `clients.renamed`, `clients.block`, `clients.unblock`, `redirect.changed`, `dns_override.changed`, `forward.changed`, `capture.started`, `capture.stopped`, `dns_snoop.started`, `dns_snoop.stopped`, `dns_snoop.query`, `tls_snoop.started`, `tls_snoop.stopped`, `tls_snoop.hello`, `mdns.changed`, `bridge.member_changed`, `gateway.tuning_changed`, `subnet_router.changed`, `natpmp.changed`, `upnp.changed`, `usb_wan.changed`, `local_dns.changed`, `ipv6_gateway.changed`, `wifi_keepalive.changed`, `power.changed`, `power.guard_triggered`, `power.guard_cleared`, `failover.triggered`, `system.reset`.
 
 ### `telemetry.status`
 Return current throughput snapshot (`bridge_rx_bps`, `bridge_tx_bps`, `uplink_rx_bps`, `uplink_tx_bps`, `session_rx_bytes`, `session_tx_bytes`). Zero background sampling unless `telemetry.enabled == true`.
@@ -349,9 +410,9 @@ Opt-in lock-screen Wi-Fi keep-alive controller (`off` follow-system default, `ho
 
 | Code | Meaning |
 |---|---|
-| `-32600` | Invalid JSON-RPC request |
+| `-32600` | Invalid JSON-RPC request (malformed JSON or >64 KB payload) |
 | `-32601` | Method not found |
-| `-32602` | Invalid parameters |
-| `-32001` | Requested uplink interface not available |
-| `-32002` | Feature disabled in config |
-| `-32003` | Platform driver error (PF / socket / permission) |
+| `-32602` | Invalid parameters / config schema validation error |
+| `-32603` | Internal server error (caught exception) |
+| `-32003` | Platform driver or persistence error (PF / socket / capture / config save) |
+| `-32004` | Operation failed or subsystem error (sysctl, routing, ARP, DHCP, radio, bridge, etc.) |

@@ -8,20 +8,8 @@
 #import <unistd.h>
 
 static const NSUInteger kAGMaxTlsLogs = 200;
-
-#ifndef AG_BIOCGDLT
-#define AG_BIOCGDLT _IOR('B', 106, u_int)
-#endif
-
-#ifndef DLT_NULL
-#define DLT_NULL 0
-#endif
-#ifndef DLT_EN10MB
-#define DLT_EN10MB 1
-#endif
-#ifndef DLT_RAW
-#define DLT_RAW 12
-#endif
+static const u_int kAGDltNull = 0;
+static const u_int kAGDltRaw = 12;
 
 @implementation AGTlsSnooper {
     dispatch_queue_t _queue;
@@ -42,14 +30,37 @@ static const NSUInteger kAGMaxTlsLogs = 200;
     if (self) {
         _queue = dispatch_queue_create("com.starmoor.airgate.tlssnoop", DISPATCH_QUEUE_SERIAL);
         _bpfFd = -1;
-        _dlt = DLT_EN10MB;
+        _dlt = AG_DLT_EN10MB;
         _logs = [NSMutableArray array];
     }
     return self;
 }
 
+- (void)dealloc {
+    if (_timeoutTimer) {
+        dispatch_source_cancel(_timeoutTimer);
+        _timeoutTimer = nil;
+    }
+    if (_readSource) {
+        dispatch_source_cancel(_readSource);
+        _readSource = nil;
+        _bpfFd = -1;
+    } else if (_bpfFd >= 0) {
+        close(_bpfFd);
+        _bpfFd = -1;
+    }
+    if (_buf) {
+        free(_buf);
+        _buf = NULL;
+    }
+}
+
 - (BOOL)active {
-    return _bpfFd >= 0;
+    __block BOOL isActive = NO;
+    dispatch_sync(_queue, ^{
+        isActive = (self->_bpfFd >= 0);
+    });
+    return isActive;
 }
 
 - (NSDictionary *)status {
@@ -131,23 +142,35 @@ static const NSUInteger kAGMaxTlsLogs = 200;
         u_int immediate = 1;
         (void)ioctl(fd, AG_BIOCIMMEDIATE, &immediate);
 
-        u_int dlt = DLT_EN10MB;
+        u_int dlt = AG_DLT_EN10MB;
         if (ioctl(fd, AG_BIOCGDLT, &dlt) < 0) {
-            dlt = DLT_EN10MB;
+            dlt = AG_DLT_EN10MB;
+        }
+
+        uint8_t *buf = (uint8_t *)malloc(bufLen);
+        if (!buf) {
+            close(fd);
+            localErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM
+                                       userInfo:@{ NSLocalizedDescriptionKey: @"Failed to allocate BPF buffer" }];
+            return;
         }
 
         self->_bpfFd = fd;
         self->_bufLen = bufLen;
-        self->_buf = (uint8_t *)malloc(bufLen);
+        self->_buf = buf;
         self->_dlt = dlt;
         self->_interface = [iface copy];
         self->_startTime = time(NULL);
         self->_totalHellos = 0;
 
         __weak typeof(self) weakSelf = self;
-        self->_readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self->_queue);
+        int bpfFd = fd;
+        self->_readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)bpfFd, 0, self->_queue);
         dispatch_source_set_event_handler(self->_readSource, ^{
             [weakSelf drainBpfLocked];
+        });
+        dispatch_source_set_cancel_handler(self->_readSource, ^{
+            if (bpfFd >= 0) close(bpfFd);
         });
         dispatch_resume(self->_readSource);
 
@@ -269,13 +292,25 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
 - (void)drainBpfLocked {
     if (_bpfFd < 0 || !_buf) return;
     ssize_t n = read(_bpfFd, _buf, _bufLen);
-    if (n <= 0) return;
+    if (n < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            AGLog(@"TLS snooper BPF read error on %@: %s", _interface, strerror(errno));
+            [self stopLocked];
+        }
+        return;
+    }
+    if (n == 0) return;
 
     uint8_t *ptr = _buf;
     uint8_t *end = _buf + n;
-    while (ptr + sizeof(struct ag_bpf_hdr) <= end) {
+    while ((size_t)(end - ptr) >= sizeof(struct ag_bpf_hdr)) {
         struct ag_bpf_hdr *bh = (struct ag_bpf_hdr *)ptr;
-        if (bh->bh_hdrlen == 0 || ptr + bh->bh_hdrlen + bh->bh_caplen > end) break;
+        size_t avail = (size_t)(end - ptr);
+        if (bh->bh_hdrlen < sizeof(struct ag_bpf_hdr) ||
+            bh->bh_hdrlen > avail ||
+            bh->bh_caplen > avail - bh->bh_hdrlen) {
+            break;
+        }
 
         const uint8_t *pkt = ptr + bh->bh_hdrlen;
         uint32_t caplen = bh->bh_caplen;
@@ -284,7 +319,7 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
         uint32_t ipLen = 0;
         int ipVer = 0;
 
-        if (_dlt == DLT_EN10MB && caplen >= 14) {
+        if (_dlt == AG_DLT_EN10MB && caplen >= 14) {
             uint16_t ethType = ((uint16_t)pkt[12] << 8) | pkt[13];
             if (ethType == 0x0800) {
                 ip = pkt + 14;
@@ -295,7 +330,7 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
                 ipLen = caplen - 14;
                 ipVer = 6;
             }
-        } else if (_dlt == DLT_NULL && caplen >= 4) {
+        } else if (_dlt == kAGDltNull && caplen >= 4) {
             uint32_t fam = 0;
             memcpy(&fam, pkt, 4);
             if (fam == AF_INET) {
@@ -307,7 +342,7 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
                 ipLen = caplen - 4;
                 ipVer = 6;
             }
-        } else if (_dlt == DLT_RAW && caplen >= 20) {
+        } else if (_dlt == kAGDltRaw && caplen >= 20) {
             uint8_t v = pkt[0] >> 4;
             if (v == 4 || v == 6) {
                 ip = pkt;
@@ -360,13 +395,19 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
                     if (_logs.count > kAGMaxTlsLogs) {
                         [_logs removeObjectAtIndex:0];
                     }
-                    AGTlsSnoopEventBlock cb = self.onHello;
-                    if (cb) cb(entry);
+                    AGTlsSnoopEventBlock cb = [self.onHello copy];
+                    if (cb) {
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                            cb(entry);
+                        });
+                    }
                 }
             }
         }
 
-        ptr += AG_BPF_WORDALIGN(bh->bh_hdrlen + bh->bh_caplen);
+        size_t step = AG_BPF_WORDALIGN((size_t)bh->bh_hdrlen + (size_t)bh->bh_caplen);
+        if (step == 0 || step > avail) break;
+        ptr += step;
     }
 }
 
@@ -378,14 +419,14 @@ static NSString *AGParseTlsClientHelloSNI(const uint8_t *data, uint32_t len, NSS
     if (_readSource) {
         dispatch_source_cancel(_readSource);
         _readSource = nil;
-    }
-    if (_bpfFd >= 0) {
+        _bpfFd = -1;
+    } else if (_bpfFd >= 0) {
         close(_bpfFd);
         _bpfFd = -1;
     }
     if (_buf) {
         free(_buf);
-        _buf = nil;
+        _buf = NULL;
     }
 }
 

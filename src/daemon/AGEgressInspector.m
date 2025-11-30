@@ -19,6 +19,32 @@ static double AGNowMs(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+static double AGNowSec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static BOOL AGSkipDnsName(const uint8_t *resp, size_t n, size_t *ioOff) {
+    size_t off = *ioOff;
+    while (off < n) {
+        uint8_t b = resp[off];
+        if (b == 0) {
+            *ioOff = off + 1;
+            return YES;
+        }
+        if ((b & 0xC0) == 0xC0) {
+            if (off + 2 > n) return NO;
+            *ioOff = off + 2;
+            return YES;
+        }
+        if ((b & 0xC0) != 0) return NO;
+        off += 1 + (size_t)b;
+        if (off > n) return NO;
+    }
+    return NO;
+}
+
 static NSString *AGLocalIPv4ForInterface(NSString *iface) {
     if (!iface.length) return nil;
     struct ifaddrs *ifap = NULL;
@@ -50,22 +76,26 @@ static BOOL AGDnsQueryIPv4Bound(const char *host, const char *dnsServer, unsigne
     q[4] = 0x00; q[5] = 0x01; // QDCOUNT=1
     size_t pos = 12;
     const char *p = host;
-    while (*p && pos + 64 < sizeof(q)) {
+    while (*p) {
         const char *dot = strchr(p, '.');
         size_t len = dot ? (size_t)(dot - p) : strlen(p);
         if (len == 0 || len > 63) return NO;
+        if (pos + len + 6 > sizeof(q)) return NO;
         q[pos++] = (uint8_t)len;
         memcpy(q + pos, p, len);
         pos += len;
         if (!dot) break;
         p = dot + 1;
     }
+    if (pos + 5 > sizeof(q)) return NO;
     q[pos++] = 0x00;
     q[pos++] = 0x00; q[pos++] = 0x01; // QTYPE=A
     q[pos++] = 0x00; q[pos++] = 0x01; // QCLASS=IN
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return NO;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     if (ifindex > 0) {
         setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
     }
@@ -73,7 +103,10 @@ static BOOL AGDnsQueryIPv4Bound(const char *host, const char *dnsServer, unsigne
     memset(&srv, 0, sizeof(srv));
     srv.sin_family = AF_INET;
     srv.sin_port = htons(53);
-    inet_pton(AF_INET, dnsServer, &srv.sin_addr);
+    if (inet_pton(AF_INET, dnsServer, &srv.sin_addr) != 1) {
+        close(fd);
+        return NO;
+    }
 
     if (sendto(fd, q, pos, 0, (struct sockaddr *)&srv, sizeof(srv)) != (ssize_t)pos) {
         close(fd);
@@ -81,12 +114,19 @@ static BOOL AGDnsQueryIPv4Bound(const char *host, const char *dnsServer, unsigne
     }
 
     uint8_t resp[512];
-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    if (poll(&pfd, 1, timeoutMs) <= 0) {
-        close(fd);
-        return NO;
+    double deadline = AGNowMs() + timeoutMs;
+    ssize_t n = -1;
+    while (1) {
+        double rem = deadline - AGNowMs();
+        if (rem <= 0) break;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
+        n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+        break;
     }
-    ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
     close(fd);
     if (n < 12) return NO;
     if (resp[0] != q[0] || resp[1] != q[1]) return NO;
@@ -95,21 +135,12 @@ static BOOL AGDnsQueryIPv4Bound(const char *host, const char *dnsServer, unsigne
 
     // Skip question
     size_t off = 12;
-    while (off < (size_t)n && resp[off] != 0) {
-        if ((resp[off] & 0xC0) == 0xC0) { off += 2; goto q_done; }
-        off += (size_t)resp[off] + 1;
-    }
-    off++; // null label
-q_done:
+    if (!AGSkipDnsName(resp, (size_t)n, &off)) return NO;
+    if (off + 4 > (size_t)n) return NO;
     off += 4; // QTYPE + QCLASS
 
-    for (uint16_t i = 0; i < ancount && off + 12 <= (size_t)n; i++) {
-        if ((resp[off] & 0xC0) == 0xC0) {
-            off += 2;
-        } else {
-            while (off < (size_t)n && resp[off] != 0) off += (size_t)resp[off] + 1;
-            off++;
-        }
+    for (uint16_t i = 0; i < ancount && off < (size_t)n; i++) {
+        if (!AGSkipDnsName(resp, (size_t)n, &off)) break;
         if (off + 10 > (size_t)n) break;
         uint16_t rtype = (uint16_t)((resp[off] << 8) | resp[off + 1]);
         uint16_t rdlen = (uint16_t)((resp[off + 8] << 8) | resp[off + 9]);
@@ -186,8 +217,16 @@ static NSDictionary *AGHttpJsonGetBound(const char *host, uint16_t port, const c
     }
 
     if (rc < 0) {
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-        int pr = poll(&pfd, 1, timeoutMs);
+        double deadline = AGNowMs() + timeoutMs;
+        int pr = 0;
+        while (1) {
+            double rem = deadline - AGNowMs();
+            if (rem <= 0) { pr = 0; break; }
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
         int soErr = 0;
         socklen_t soLen = sizeof(soErr);
         if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
@@ -206,21 +245,41 @@ static NSDictionary *AGHttpJsonGetBound(const char *host, uint16_t port, const c
 
     char req[512];
     int reqLen = snprintf(req, sizeof(req),
-                          "GET %s HTTP/1.1\r\n"
+                          "GET %s HTTP/1.0\r\n"
                           "Host: %s\r\n"
                           "User-Agent: AirGate/0.2\r\n"
                           "Accept: application/json\r\n"
                           "Connection: close\r\n\r\n",
                           path, host);
-    if (send(fd, req, (size_t)reqLen, 0) != reqLen) {
+    if (reqLen <= 0 || (size_t)reqLen >= sizeof(req)) {
         close(fd);
         return nil;
     }
 
+    size_t sentTotal = 0;
+    while (sentTotal < (size_t)reqLen) {
+        ssize_t w = send(fd, req + sentTotal, (size_t)reqLen - sentTotal, 0);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return nil;
+        }
+        if (w == 0) {
+            close(fd);
+            return nil;
+        }
+        sentTotal += (size_t)w;
+    }
+
     NSMutableData *buf = [NSMutableData data];
     char chunk[2048];
-    ssize_t n;
-    while ((n = recv(fd, chunk, sizeof(chunk), 0)) > 0) {
+    for (;;) {
+        ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         [buf appendBytes:chunk length:(NSUInteger)n];
         if (buf.length > 65536) break;
     }
@@ -231,17 +290,20 @@ static NSDictionary *AGHttpJsonGetBound(const char *host, uint16_t port, const c
     NSRange r = [buf rangeOfData:sep options:0 range:NSMakeRange(0, buf.length)];
     if (r.location == NSNotFound) return nil;
 
-    NSData *body = [buf subdataWithRange:NSMakeRange(NSMaxRange(r), buf.length - NSMaxRange(r))];
-    // Handle chunked transfer encoding if JSON doesn't start with '{'
-    const char *bytes = (const char *)body.bytes;
-    NSUInteger start = 0;
-    while (start < body.length && bytes[start] != '{') start++;
-    NSUInteger end = body.length;
-    while (end > start && bytes[end - 1] != '}') end--;
-    if (start >= end) return nil;
+    NSData *headerData = [buf subdataWithRange:NSMakeRange(0, r.location)];
+    NSString *headerStr = [[NSString alloc] initWithData:headerData encoding:NSASCIIStringEncoding];
+    if (!headerStr) return nil;
+    NSRange eol = [headerStr rangeOfString:@"\r\n"];
+    NSString *statusLine = (eol.location != NSNotFound) ? [headerStr substringToIndex:eol.location] : headerStr;
+    NSArray<NSString *> *statusParts = [statusLine componentsSeparatedByString:@" "];
+    if (statusParts.count < 2 || ![statusParts[0] hasPrefix:@"HTTP/"]) return nil;
+    NSInteger statusCode = [statusParts[1] integerValue];
+    if (statusCode < 200 || statusCode >= 300) return nil;
 
-    NSData *jsonData = [body subdataWithRange:NSMakeRange(start, end - start)];
-    id obj = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+    NSData *body = [buf subdataWithRange:NSMakeRange(NSMaxRange(r), buf.length - NSMaxRange(r))];
+    if (body.length == 0) return nil;
+
+    id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
 }
 
@@ -276,9 +338,14 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         if (rem <= 0) break;
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) break;
 
         ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            break;
+        }
         if (n < 20) continue;
         // Verify Binding Success Response (0x0101) and Transaction ID
         if (resp[0] != 0x01 || resp[1] != 0x01) continue;
@@ -339,7 +406,7 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         NSDictionary<NSString *, id> *entry = _cache[key];
         NSNumber *ts = _cacheTs[key];
         if (!entry || !ts) return nil;
-        if (maxAgeSec > 0 && ((double)time(NULL) - ts.doubleValue) > maxAgeSec) {
+        if (maxAgeSec > 0 && (AGNowSec() - ts.doubleValue) > maxAgeSec) {
             return nil;
         }
         return entry;
@@ -391,6 +458,8 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
 
     int ufd = socket(AF_INET, SOCK_DGRAM, 0);
     if (ufd >= 0) {
+        int ufl = fcntl(ufd, F_GETFL, 0);
+        if (ufl >= 0) fcntl(ufd, F_SETFL, ufl | O_NONBLOCK);
         if (ifindex > 0) {
             setsockopt(ufd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof(ifindex));
         }
@@ -477,7 +546,7 @@ static AGStunResult AGStunProbeSocket(int fd, const char *host, uint16_t port, u
         NSString *key = iface.length ? iface : @"default";
         @synchronized (self) {
             _cache[key] = result;
-            _cacheTs[key] = @((double)time(NULL));
+            _cacheTs[key] = @(AGNowSec());
         }
     }
     return result;

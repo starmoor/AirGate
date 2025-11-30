@@ -1,5 +1,7 @@
 #import "AGRpcClient.h"
 #import "AGPaths.h"
+#import <errno.h>
+#import <string.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <unistd.h>
@@ -12,13 +14,19 @@ NSDictionary *AGRpcCall(NSString *method, NSDictionary *params, NSError **error)
         return nil;
     }
 
+    int nosigpipe = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+
     int rcvSec = 3;
     if ([method isEqualToString:@"network.egress"] ||
         [method isEqualToString:@"network.ping"] ||
         [method isEqualToString:@"network.traceroute"] ||
         [method isEqualToString:@"network.probe_all"] ||
         [method isEqualToString:@"wifi.scan"] ||
-        [method isEqualToString:@"cellular.radio"]) {
+        [method isEqualToString:@"cellular.radio"] ||
+        [method isEqualToString:@"mdns.browse"] ||
+        [method isEqualToString:@"lan.scan"] ||
+        [method isEqualToString:@"lan.ports"]) {
         rcvSec = 30;
     }
     struct timeval rcvTv = { .tv_sec = rcvSec, .tv_usec = 0 };
@@ -56,20 +64,58 @@ NSDictionary *AGRpcCall(NSString *method, NSDictionary *params, NSError **error)
 
     NSMutableData *line = [reqData mutableCopy];
     [line appendBytes:"\n" length:1];
-    (void)write(fd, line.bytes, line.length);
+
+    const uint8_t *bytes = (const uint8_t *)line.bytes;
+    size_t remaining = (size_t)line.length;
+    while (remaining > 0) {
+        ssize_t w = write(fd, bytes, remaining);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            if (error) {
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                             code:e
+                                         userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Failed to send RPC '%@': %s", method, strerror(e)] }];
+            }
+            return nil;
+        }
+        bytes += w;
+        remaining -= (size_t)w;
+    }
 
     NSMutableData *respBuf = [NSMutableData data];
     char chunk[4096];
-    ssize_t n = 0;
-    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
-        [respBuf appendBytes:chunk length:(NSUInteger)n];
-        if (memchr(chunk, '\n', (size_t)n) != NULL) break;
+    int readErr = 0;
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            [respBuf appendBytes:chunk length:(NSUInteger)n];
+            if (memchr(chunk, '\n', (size_t)n) != NULL) break;
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            readErr = errno;
+            break;
+        }
     }
     close(fd);
 
     if (respBuf.length == 0) {
         if (error) {
-            *error = [NSError errorWithDomain:@"AirGateRPC" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"Empty response from airgated" }];
+            if (readErr != 0) {
+                NSString *desc = (readErr == EAGAIN || readErr == EWOULDBLOCK)
+                    ? [NSString stringWithFormat:@"Timed out waiting for airgated response to '%@' (%ds)", method, rcvSec]
+                    : [NSString stringWithFormat:@"Failed to read airgated response to '%@': %s", method, strerror(readErr)];
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                             code:readErr
+                                         userInfo:@{ NSLocalizedDescriptionKey: desc }];
+            } else {
+                *error = [NSError errorWithDomain:@"AirGateRPC"
+                                             code:1
+                                         userInfo:@{ NSLocalizedDescriptionKey: @"Empty response from airgated (EOF)" }];
+            }
         }
         return nil;
     }

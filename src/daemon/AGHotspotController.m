@@ -9,7 +9,28 @@
 #import <sys/ioctl.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
+#import <time.h>
 #import <unistd.h>
+
+static uint64_t AGMonotonicSeconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec > 0) {
+        return (uint64_t)ts.tv_sec;
+    }
+    return 0;
+}
+
+static NSString *AGNormalizeSoftAPBand(NSString *band) {
+    if (![band isKindOfClass:[NSString class]]) return nil;
+    NSString *b = [band lowercaseString];
+    if ([b isEqualToString:@"2.4ghz"] || [b isEqualToString:@"2.4g"] || [b isEqualToString:@"compat"]) {
+        return @"2.4ghz";
+    }
+    if ([b isEqualToString:@"5ghz"] || [b isEqualToString:@"5g"] || [b isEqualToString:@"auto"]) {
+        return @"5ghz";
+    }
+    return nil;
+}
 
 static BOOL AGIsInterfaceUpRunning(const char *ifname) {
     if (!ifname || !ifname[0]) return NO;
@@ -47,10 +68,11 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     dispatch_queue_t _queue;
     dispatch_source_t _timer;
     NSUInteger _autoOffIdleSec;
-    time_t _idleSince;
-    time_t _lastEnableRequestedAt;
+    uint64_t _idleSince;
+    uint64_t _lastEnableRequestedAt;
     BOOL _carPlayYieldEnabled;
     BOOL _carPlayActive;
+    BOOL _bandDirty;
     NSString *_lastAppliedBand;
 
     void *_netrbHandle;
@@ -87,7 +109,9 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 }
 
 - (void)dealloc {
-    [self stop];
+    [self unregisterBridgeWatcherLocked];
+    [self stopTimerLocked];
+    [self teardownCarPlayObserverLocked];
     if (_netrbHandle) { dlclose(_netrbHandle); _netrbHandle = NULL; }
     if (_wifiHandle) { dlclose(_wifiHandle); _wifiHandle = NULL; }
     if (_coreWifiHandle) { dlclose(_coreWifiHandle); _coreWifiHandle = NULL; }
@@ -193,8 +217,9 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         AGLog(@"CarPlay active: yielding Personal Hotspot");
         NSError *err = nil;
         BOOL ok = [self disableHotspotLocked:&err];
-        if (self.onEvent) {
-            self.onEvent(@"hotspot.carplay_yielded", @{
+        void (^evCb)(NSString *, NSDictionary *) = self.onEvent;
+        if (evCb) {
+            evCb(@"hotspot.carplay_yielded", @{
                 @"carplay_active": @YES,
                 @"hotspot_disabled": @(ok)
             });
@@ -229,19 +254,39 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     __block NSUInteger v = 0;
     dispatch_sync(_queue, ^{
         if (self->_idleSince > 0) {
-            time_t now = time(NULL);
+            uint64_t now = AGMonotonicSeconds();
             v = (now > self->_idleSince) ? (NSUInteger)(now - self->_idleSince) : 0;
         }
     });
     return v;
 }
 
+- (void)restoreSoftAPBandLocked {
+    if (!_bandDirty) {
+        _lastAppliedBand = nil;
+        return;
+    }
+    if ([self setSoftAPBandLocked:@"5ghz" error:nil]) {
+        AGLog(@"Restored SoftAP band to system default (5ghz)");
+    }
+    _bandDirty = NO;
+    _lastAppliedBand = nil;
+}
+
+- (void)restoreDefaults {
+    dispatch_sync(_queue, ^{
+        [self restoreSoftAPBandLocked];
+    });
+}
+
 - (void)applyConfig:(NSDictionary *)config {
     dispatch_async(_queue, ^{
         BOOL enabled = [config[@"enabled"] boolValue];
         NSUInteger idleSec = enabled ? [config[@"hotspot"][@"auto_off_idle_sec"] unsignedIntegerValue] : 0;
+        if (idleSec == 0 || idleSec != self->_autoOffIdleSec) {
+            self->_idleSince = 0;
+        }
         self->_autoOffIdleSec = idleSec;
-        self->_idleSince = 0;
         self->_carPlayYieldEnabled = enabled && [config[@"hotspot"][@"carplay_yield"] boolValue];
 
         if (self->_carPlayYieldEnabled) {
@@ -253,20 +298,19 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         [self syncIdleTimerForBridgeLocked];
 
         // Sync SoftAP band with CoreWiFi:
-        // - When enabled, apply explicit 2.4ghz/5ghz selection if changed.
-        // - When disabled, only restore 5ghz if AirGate itself switched SoftAP to 2.4ghz.
-        NSString *band = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
+        // - Normalize aliases ("2.4g"/"compat" -> "2.4ghz", "5g"/"auto" -> "5ghz").
+        // - When disabled or switched back to "auto", restore 5ghz if AirGate dirtied the band.
+        NSString *rawBand = [config[@"hotspot"][@"band"] isKindOfClass:[NSString class]] ? config[@"hotspot"][@"band"] : @"auto";
+        BOOL isAuto = [[rawBand lowercaseString] isEqualToString:@"auto"];
+        NSString *normBand = AGNormalizeSoftAPBand(rawBand) ?: @"5ghz";
         if (!enabled) {
-            if ([self->_lastAppliedBand isEqualToString:@"2.4ghz"]) {
-                if ([self setSoftAPBandLocked:@"5ghz" error:nil]) {
-                    AGLog(@"AirGate disabled: restored SoftAP band to system default (5ghz)");
-                }
+            [self restoreSoftAPBandLocked];
+        } else if (isAuto) {
+            if (self->_bandDirty) {
+                [self restoreSoftAPBandLocked];
             }
-            self->_lastAppliedBand = nil;
-        } else if (![band isEqualToString:@"auto"] && ![band isEqualToString:self->_lastAppliedBand]) {
-            if ([self setSoftAPBandLocked:band error:nil]) {
-                self->_lastAppliedBand = [band copy];
-            }
+        } else if (![normBand isEqualToString:self->_lastAppliedBand]) {
+            [self setSoftAPBandLocked:normBand error:nil];
         }
     });
 }
@@ -308,6 +352,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         [self unregisterBridgeWatcherLocked];
         [self stopTimerLocked];
         [self teardownCarPlayObserverLocked];
+        [self restoreSoftAPBandLocked];
         self->_idleSince = 0;
     });
 }
@@ -353,15 +398,15 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         return;
     }
 
-    time_t now = time(NULL);
+    uint64_t now = AGMonotonicSeconds();
     if (_idleSince == 0) {
         _idleSince = now;
         return;
     }
 
-    if ((NSUInteger)(now - _idleSince) >= _autoOffIdleSec) {
-        AGLog(@"Hotspot idle for %lds (limit=%lus), auto-disabling Personal Hotspot",
-              (long)(now - _idleSince), (unsigned long)_autoOffIdleSec);
+    if (now >= _idleSince && (NSUInteger)(now - _idleSince) >= _autoOffIdleSec) {
+        AGLog(@"Hotspot idle for %llus (limit=%lus), auto-disabling Personal Hotspot",
+              (unsigned long long)(now - _idleSince), (unsigned long)_autoOffIdleSec);
         NSError *err = nil;
         if (![self disableHotspotLocked:&err]) {
             AGLog(@"Auto-disable hotspot failed: %@", err.localizedDescription);
@@ -419,7 +464,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     _fnDestroy(client);
 
     if (ok && enabled) {
-        _lastEnableRequestedAt = time(NULL);
+        _lastEnableRequestedAt = AGMonotonicSeconds();
         [self setWifiMisEnabled:YES];
     } else if (!enabled) {
         _lastEnableRequestedAt = 0;
@@ -471,7 +516,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     size_t fwdLen = sizeof(ipFwd);
     sysctlbyname("net.inet.ip.forwarding", &ipFwd, &fwdLen, NULL, 0);
 
-    time_t now = time(NULL);
+    uint64_t now = AGMonotonicSeconds();
     BOOL recentlyRequested = (_lastEnableRequestedAt > 0 && now >= _lastEnableRequestedAt && (now - _lastEnableRequestedAt) <= 15);
 
     NSString *stage = @"off";
@@ -570,12 +615,8 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
 }
 
 - (BOOL)setSoftAPBandLocked:(NSString *)band error:(NSError **)error {
-    NSInteger cwfBand = kAGCWFChannelBand5GHz;
-    if ([band isEqualToString:@"2.4ghz"] || [band isEqualToString:@"2.4g"] || [band isEqualToString:@"compat"]) {
-        cwfBand = kAGCWFChannelBand2GHz;
-    } else if ([band isEqualToString:@"5ghz"] || [band isEqualToString:@"5g"] || [band isEqualToString:@"auto"]) {
-        cwfBand = kAGCWFChannelBand5GHz;
-    } else {
+    NSString *norm = AGNormalizeSoftAPBand(band);
+    if (!norm) {
         if (error) {
             *error = [NSError errorWithDomain:@"AirGateHotspot"
                                          code:-32602
@@ -583,6 +624,7 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         }
         return NO;
     }
+    NSInteger cwfBand = [norm isEqualToString:@"2.4ghz"] ? kAGCWFChannelBand2GHz : kAGCWFChannelBand5GHz;
 
     Class cwfCls = NSClassFromString(@"CWFInterface");
     if (!cwfCls) {
@@ -612,8 +654,11 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
         ((void (*)(id, SEL))objc_msgSend)(cwf, @selector(invalidate));
     }
 
-    AGLog(@"CoreWiFi updateSoftAPBand(%ld -> %@) = %d", (long)cwfBand, band, ok);
-    if (!ok && error) {
+    AGLog(@"CoreWiFi updateSoftAPBand(%ld -> %@) = %d", (long)cwfBand, norm, ok);
+    if (ok) {
+        _lastAppliedBand = norm;
+        _bandDirty = [norm isEqualToString:@"2.4ghz"];
+    } else if (error) {
         *error = [NSError errorWithDomain:@"AirGateHotspot"
                                      code:-32004
                                  userInfo:@{ NSLocalizedDescriptionKey: @"CoreWiFi updateSoftAPBand failed" }];
@@ -626,7 +671,6 @@ static const NSInteger kAGCWFChannelBand5GHz = 2;
     __block NSError *localErr = nil;
     dispatch_sync(_queue, ^{
         ok = [self setSoftAPBandLocked:band error:&localErr];
-        if (ok) self->_lastAppliedBand = [band copy];
     });
     if (!ok && error) *error = localErr;
     return ok;
