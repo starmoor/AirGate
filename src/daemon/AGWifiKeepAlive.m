@@ -88,7 +88,9 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (void)dealloc {
-    [self stop];
+    self.onEvent = nil;
+    [self unregisterWatchersLocked];
+    [self releaseLocked];
 }
 
 - (BOOL)active {
@@ -275,8 +277,9 @@ static BOOL AGIsIfUpRunning(const char *ifname) {
 }
 
 - (void)reevaluate {
+    __weak typeof(self) weakSelf = self;
     dispatch_async(_queue, ^{
-        [self evaluateLocked];
+        [weakSelf evaluateLocked];
     });
 }
 

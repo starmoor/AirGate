@@ -349,6 +349,23 @@ static NSDictionary *AGCanonicalArpEntry(NSString *ip, NSString *mac, NSString *
     return ok;
 }
 
+- (BOOL)setUnmanagedDefaultGateway:(NSString *)gateway interface:(NSString *)ifname error:(NSError **)error {
+    __block BOOL ok = NO;
+    __block NSError *localErr = nil;
+    dispatch_sync(_queue, ^{
+        BOOL existed = NO;
+        ok = [self routeOpLocked:YES dst:@"0.0.0.0/0" gateway:gateway interface:ifname existed:&existed error:&localErr];
+        if (ok && existed) {
+            // Default route already exists in kernel (e.g. Wi-Fi/Cellular); do not silently mask it
+            // and never record into _appliedRoutes so AirGate config sync won't wipe it.
+            ok = NO;
+            localErr = AGNetCfgError(-32004, [NSString stringWithFormat:@"default route 0.0.0.0/0 already exists; cannot install unmanaged gateway %@", gateway]);
+        }
+    });
+    if (!ok && error) *error = localErr;
+    return ok;
+}
+
 - (BOOL)deleteStaticRouteDst:(NSString *)dst gateway:(NSString *)gateway interface:(NSString *)ifname error:(NSError **)error {
     __block BOOL ok = NO;
     __block NSError *localErr = nil;

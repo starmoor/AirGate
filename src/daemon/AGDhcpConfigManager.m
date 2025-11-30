@@ -165,7 +165,8 @@ static NSString *AGSanitizeLeaseName(NSString *raw) {
                 NSString *v = [trimmed substringFromIndex:11];
                 NSRange comma = [v rangeOfString:@","];
                 if (comma.location != NSNotFound) v = [v substringFromIndex:comma.location + 1];
-                curMac = [v lowercaseString];
+                uint8_t mb[6];
+                curMac = AGParseMacBytes(v, mb) ? AGFormatMacBytes(mb) : [v lowercaseString];
             } else if ([trimmed caseInsensitiveCompare:@"lease=0x7fffffff"] == NSOrderedSame) {
                 isPinned = YES;
             }
@@ -359,7 +360,7 @@ static NSString *AGSanitizeLeaseName(NSString *raw) {
 
     if ([router isKindOfClass:[NSString class]] && router.length > 0) {
         NSError *routeErr = nil;
-        if (!_routeArpManager || ![_routeArpManager addStaticRouteDst:@"0.0.0.0/0" gateway:router interface:ifname error:&routeErr]) {
+        if (!_routeArpManager || ![_routeArpManager setUnmanagedDefaultGateway:router interface:ifname error:&routeErr]) {
             NSString *detail = routeErr.localizedDescription ?: @"route manager unavailable";
             if (error) {
                 *error = AGNetCfgError(-32004, [NSString stringWithFormat:@"Static IP %@/%@ applied via ioctl on %@, but default router %@ failed: %@",
@@ -587,7 +588,8 @@ static NSString *AGSanitizeLeaseName(NSString *raw) {
                 NSString *v = [trimmed substringFromIndex:11];
                 NSRange comma = [v rangeOfString:@","];
                 if (comma.location != NSNotFound) v = [v substringFromIndex:comma.location + 1];
-                curMac = [v lowercaseString];
+                uint8_t mb[6];
+                curMac = AGParseMacBytes(v, mb) ? AGFormatMacBytes(mb) : [v lowercaseString];
             } else if ([trimmed hasPrefix:@"ip_address="]) {
                 curIp = [trimmed substringFromIndex:11];
             } else if ([trimmed caseInsensitiveCompare:@"lease=0x7fffffff"] == NSOrderedSame) {

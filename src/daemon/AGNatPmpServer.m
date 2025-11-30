@@ -105,8 +105,8 @@ static uint32_t AGReadBe32(const uint8_t *p) {
     dispatch_sync(_queue, ^{
         _lastConfig = [config copy];
         BOOL globalEnabled = [config[@"enabled"] boolValue];
-        NSDictionary *cfg = config[@"natpmp"];
-        BOOL wantEnabled = globalEnabled && [cfg isKindOfClass:[NSDictionary class]] && [cfg[@"enabled"] boolValue];
+        NSDictionary *cfg = [config[@"natpmp"] isKindOfClass:[NSDictionary class]] ? config[@"natpmp"] : nil;
+        BOOL wantEnabled = globalEnabled && [cfg[@"enabled"] boolValue];
 
         _listenIf = ([cfg[@"listen_if"] isKindOfClass:[NSString class]] && [cfg[@"listen_if"] length] > 0)
                     ? cfg[@"listen_if"] : @"bridge100";
@@ -613,10 +613,11 @@ static uint32_t AGReadBe32(const uint8_t *p) {
         if (n >= 24) {
             [self sendPcpErrorTo:&peer peerLen:peerLen opcode:op resultCode:1 epoch:epoch];
         } else {
-            uint8_t resp[12];
+            // RFC 6886 §3.5: 8-byte UNSUPP_VERSION response (vers=0, opcode=0, result=1, epoch)
+            uint8_t resp[8];
             memset(resp, 0, sizeof(resp));
             resp[0] = 0;
-            resp[1] = (uint8_t)(0x80 | (op & 0x7F));
+            resp[1] = 0;
             uint16_t rcNet = htons(1); // UNSUPP_VERSION
             memcpy(resp + 2, &rcNet, 2);
             memcpy(resp + 4, &epoch, 4);

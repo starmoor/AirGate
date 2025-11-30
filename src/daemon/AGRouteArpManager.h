@@ -25,6 +25,9 @@ BOOL AGParseCidr(NSString * _Nullable cidr, struct in_addr *outAddr, int *outPre
                      gateway:(nullable NSString *)gateway
                    interface:(nullable NSString *)ifname
                        error:(NSError **)error;
+- (BOOL)setUnmanagedDefaultGateway:(NSString *)gateway
+                         interface:(nullable NSString *)ifname
+                             error:(NSError **)error;
 
 - (BOOL)addStaticArpIp:(NSString *)ip
                    mac:(NSString *)mac

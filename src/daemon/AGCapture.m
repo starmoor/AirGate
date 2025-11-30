@@ -67,13 +67,19 @@ static NSString *AGValidateCapturePath(NSString *path, BOOL allowEmpty, BOOL for
                           name.length > [@"airgate-.pcap" length] &&
                           ![name containsString:@"/"] &&
                           ![name containsString:@".."]);
-        if (![parent isEqualToString:baseDir] || !validName) {
+        char resolvedBase[PATH_MAX];
+        char resolvedParent[PATH_MAX];
+        BOOL sameDir = (realpath(baseDir.UTF8String, resolvedBase) != NULL &&
+                        realpath(parent.UTF8String, resolvedParent) != NULL &&
+                        strcmp(resolvedBase, resolvedParent) == 0);
+        if (!sameDir || !validName) {
             if (error) {
                 *error = [NSError errorWithDomain:@"AirGateCapture" code:-32602
                                          userInfo:@{ NSLocalizedDescriptionKey: @"Invalid capture file path: must be airgate-*.pcap under /var/tmp" }];
             }
             return nil;
         }
+        stdPath = [baseDir stringByAppendingPathComponent:name];
     }
 
     struct stat st;
@@ -200,10 +206,12 @@ static NSString *AGValidateCapturePath(NSString *path, BOOL allowEmpty, BOOL for
         int clientFd = self->_clientFd;
         self->_clientSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)clientFd, 0, self->_queue);
         dispatch_source_set_event_handler(self->_clientSource, ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_clientFd < 0) return;
             char tmp[64];
-            ssize_t r = recv(self->_clientFd, tmp, sizeof(tmp), MSG_DONTWAIT);
+            ssize_t r = recv(strongSelf->_clientFd, tmp, sizeof(tmp), MSG_DONTWAIT);
             if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                [weakSelf stopLockedWithNotify:YES];
+                [strongSelf stopLockedWithNotify:YES];
             }
         });
         dispatch_source_set_cancel_handler(self->_clientSource, ^{

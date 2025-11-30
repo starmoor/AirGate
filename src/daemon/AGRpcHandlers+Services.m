@@ -386,10 +386,12 @@
         (void)clientFd; (void)keepOpen; (void)handoff;
         __strong typeof(self) self = weakSelf;
         if (!self) return nil;
-        NSUInteger limit = (NSUInteger)AGParamIntClamped(params, @"limit", 100, 1, 10000);
+        NSNumber *rawLimit = AGParamNumber(params, @"limit");
+        NSInteger limitVal = (rawLimit && rawLimit.integerValue > 0) ? rawLimit.integerValue : 100;
+        if (limitVal > 10000) limitVal = 10000;
         return [self okResponse:reqId result:@{
             @"status": [self.dnsSnooper status],
-            @"logs": [self.dnsSnooper recentLogs:limit]
+            @"logs": [self.dnsSnooper recentLogs:(NSUInteger)limitVal]
         }];
     };
 
@@ -405,9 +407,11 @@
         __strong typeof(self) self = weakSelf;
         if (!self) return nil;
         NSString *iface = AGParamString(params, @"interface", @"bridge100");
-        NSUInteger timeoutSec = (NSUInteger)AGParamIntClamped(params, @"timeout_sec", 300, 1, 86400);
+        NSNumber *rawTimeout = AGParamNumber(params, @"timeout_sec");
+        NSInteger timeoutVal = (rawTimeout && rawTimeout.integerValue > 0) ? rawTimeout.integerValue : 300;
+        if (timeoutVal > 86400) timeoutVal = 86400;
         NSError *sErr = nil;
-        if (![self.tlsSnooper startOnInterface:iface timeoutSec:timeoutSec error:&sErr]) {
+        if (![self.tlsSnooper startOnInterface:iface timeoutSec:(NSUInteger)timeoutVal error:&sErr]) {
             return [self errorResponse:reqId code:-32003 message:sErr.localizedDescription ?: @"TLS snoop failed"];
         }
         NSDictionary *st = [self.tlsSnooper status];
@@ -428,10 +432,12 @@
         (void)clientFd; (void)keepOpen; (void)handoff;
         __strong typeof(self) self = weakSelf;
         if (!self) return nil;
-        NSUInteger limit = (NSUInteger)AGParamIntClamped(params, @"limit", 100, 1, 10000);
+        NSNumber *rawLimit = AGParamNumber(params, @"limit");
+        NSInteger limitVal = (rawLimit && rawLimit.integerValue > 0) ? rawLimit.integerValue : 100;
+        if (limitVal > 10000) limitVal = 10000;
         return [self okResponse:reqId result:@{
             @"status": [self.tlsSnooper status],
-            @"logs": [self.tlsSnooper recentLogs:limit]
+            @"logs": [self.tlsSnooper recentLogs:(NSUInteger)limitVal]
         }];
     };
 

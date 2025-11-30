@@ -442,8 +442,8 @@ static BOOL AGReadIpForwarding(void) {
     }
 
     // Resolve VPN inbound subnet router targets
-    NSDictionary *sr = config[@"subnet_router"];
-    BOOL srEnabled = enabled && [sr isKindOfClass:[NSDictionary class]] && [sr[@"enabled"] boolValue];
+    NSDictionary *sr = [config[@"subnet_router"] isKindOfClass:[NSDictionary class]] ? config[@"subnet_router"] : nil;
+    BOOL srEnabled = enabled && [sr[@"enabled"] boolValue];
     BOOL srMasquerade = !sr[@"masquerade"] || [sr[@"masquerade"] boolValue];
     NSString *srInbound = nil;
     NSMutableArray<NSDictionary *> *resolvedSrTargets = [NSMutableArray array];

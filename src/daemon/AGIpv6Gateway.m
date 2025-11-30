@@ -3,6 +3,7 @@
 #import "AGIpv6Gateway.h"
 #import "AGConfig.h"
 #import "AGLog.h"
+#import "AGRouteCompat.h"
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
@@ -283,6 +284,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
                               2 * NSEC_PER_SEC);
     dispatch_source_set_event_handler(_raTimer, ^{
         [weakSelf reconcileLocked];
+        [weakSelf harvestKernelLanNeighborsLocked];
         [weakSelf pruneLanClientsLocked];
         if (weakSelf && weakSelf.active) {
             [weakSelf sendRouterAdvertisementWithLifetime:1800];
@@ -323,19 +325,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     [_lanClients removeAllObjects];
 }
 
-- (void)pruneLanClientsLocked {
-    if (_lanClients.count == 0) return;
-    NSTimeInterval now = AGIpv6MonotonicSec();
-    NSMutableArray<NSData *> *expired = [NSMutableArray array];
-    for (NSData *key in _lanClients) {
-        if ((now - _lanClients[key].doubleValue) > kAGLanClientTtlSec) {
-            [expired addObject:key];
-        }
-    }
-    if (expired.count == 0) return;
-    [_lanClients removeObjectsForKeys:expired];
-
-    // Recompute needed solicited-node groups and leave unused ones
+- (void)leaveUnusedSolNodeGroupsLocked {
     NSMutableSet<NSData *> *stillNeeded = [NSMutableSet set];
     for (NSData *key in _lanClients) {
         struct in6_addr addr;
@@ -358,6 +348,53 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     }
 }
 
+- (void)pruneLanClientsLocked {
+    if (_lanClients.count == 0) return;
+    NSTimeInterval now = AGIpv6MonotonicSec();
+    NSMutableArray<NSData *> *expired = [NSMutableArray array];
+    for (NSData *key in _lanClients) {
+        if ((now - _lanClients[key].doubleValue) > kAGLanClientTtlSec) {
+            [expired addObject:key];
+        }
+    }
+    if (expired.count == 0) return;
+    [_lanClients removeObjectsForKeys:expired];
+    [self leaveUnusedSolNodeGroupsLocked];
+}
+
+- (void)harvestKernelLanNeighborsLocked {
+    if (!_hasPrefix || _lanIndex == 0) return;
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET6, NET_RT_FLAGS, RTF_LLINFO };
+    size_t needed = 0;
+    if (sysctl(mib, 6, NULL, &needed, NULL, 0) != 0 || needed == 0) return;
+    size_t allocLen = needed + needed / 4 + 4096;
+    uint8_t *buf = malloc(allocLen);
+    if (!buf) return;
+    size_t actual = allocLen;
+    if (sysctl(mib, 6, buf, &actual, NULL, 0) != 0) {
+        free(buf);
+        return;
+    }
+    uint8_t *lim = buf + actual;
+    for (uint8_t *next = buf; next + sizeof(struct ag_rt_msghdr) <= lim; ) {
+        struct ag_rt_msghdr *rtm = (struct ag_rt_msghdr *)next;
+        if (rtm->rtm_msglen < sizeof(struct ag_rt_msghdr) || next + rtm->rtm_msglen > lim) break;
+        if (rtm->rtm_index == _lanIndex && (rtm->rtm_addrs & RTA_DST)) {
+            uint8_t *cp = (uint8_t *)(rtm + 1);
+            uint8_t *msgEnd = next + rtm->rtm_msglen;
+            if (cp + sizeof(struct sockaddr_in6) <= msgEnd) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)cp;
+                if (sin6->sin6_family == AF_INET6) {
+                    struct in6_addr addr = sin6->sin6_addr;
+                    [self trackLanClientAddressLocked:&addr];
+                }
+            }
+        }
+        next += rtm->rtm_msglen;
+    }
+    free(buf);
+}
+
 - (void)trackLanClientAddressLocked:(const struct in6_addr *)addr {
     if (!_hasPrefix || !addr) return;
     if (!AGIsGlobalOrUlaV6(addr)) return;
@@ -368,7 +405,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
     if (!_lanClients[key] && _lanClients.count >= kAGMaxTrackedLanClients) {
         [self pruneLanClientsLocked];
         if (_lanClients.count >= kAGMaxTrackedLanClients) {
-            // Evict oldest entry
+            // Evict oldest entry and leave unused solicited-node group
             NSData *oldestKey = nil;
             NSTimeInterval oldestTs = DBL_MAX;
             for (NSData *k in _lanClients) {
@@ -378,7 +415,10 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
                     oldestKey = k;
                 }
             }
-            if (oldestKey) [_lanClients removeObjectForKey:oldestKey];
+            if (oldestKey) {
+                [_lanClients removeObjectForKey:oldestKey];
+                [self leaveUnusedSolNodeGroupsLocked];
+            }
         }
     }
     _lanClients[key] = @(AGIpv6MonotonicSec());
@@ -429,12 +469,15 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
 
 - (void)joinAllRoutersOnLanIndexLocked:(unsigned int)lanIdx {
     if (_sockFd < 0 || lanIdx == 0) return;
-    struct ipv6_mreq mreq;
-    memset(&mreq, 0, sizeof(mreq));
-    inet_pton(AF_INET6, "ff02::2", &mreq.ipv6mr_multiaddr);
-    mreq.ipv6mr_interface = lanIdx;
-    if (setsockopt(_sockFd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq)) < 0 && errno != EADDRINUSE) {
-        AGLog(@"IPv6Gateway join ff02::2 on ifindex %u failed: %s", lanIdx, strerror(errno));
+    const char *groups[2] = { "ff02::2", "ff02::1" };
+    for (int i = 0; i < 2; i++) {
+        struct ipv6_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        inet_pton(AF_INET6, groups[i], &mreq.ipv6mr_multiaddr);
+        mreq.ipv6mr_interface = lanIdx;
+        if (setsockopt(_sockFd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq)) < 0 && errno != EADDRINUSE) {
+            AGLog(@"IPv6Gateway join %s on ifindex %u failed: %s", groups[i], lanIdx, strerror(errno));
+        }
     }
 }
 
@@ -556,6 +599,7 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
 
     atomic_store(&_active, (_sockFd >= 0 && _hasPrefix && _lanIndex > 0));
     [self ensureTimerLocked];
+    [self harvestKernelLanNeighborsLocked];
 
     if (prefixChanged) {
         AGLog(@"IPv6Gateway active: %@ (%@) -> %@", _wanIf, [self prefixStringLocked], _lanIf);
@@ -704,6 +748,12 @@ static BOOL AGFindGlobalV6OnInterface(NSString *ifName, struct in6_addr *outAddr
         if (IN6_IS_ADDR_MULTICAST(&target)) return;
 
         // ONLY proxy NS for tracked LAN clients (never hijack arbitrary upstream WAN hosts)
+        if (memcmp(target.s6_addr, _prefix, 8) == 0 &&
+            memcmp(&target, &_wanAddr, sizeof(struct in6_addr)) != 0) {
+            if (![self isTrackedLanClientLocked:&target]) {
+                [self harvestKernelLanNeighborsLocked];
+            }
+        }
         if (memcmp(target.s6_addr, _prefix, 8) == 0 &&
             memcmp(&target, &_wanAddr, sizeof(struct in6_addr)) != 0 &&
             [self isTrackedLanClientLocked:&target]) {
