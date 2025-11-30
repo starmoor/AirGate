@@ -28,6 +28,12 @@ NSDictionary *AGRpcCall(NSString *method, NSDictionary *params, NSError **error)
         [method isEqualToString:@"lan.scan"] ||
         [method isEqualToString:@"lan.ports"]) {
         rcvSec = 30;
+    } else if ([method isEqualToString:@"hotspot.set_band"] ||
+               [method isEqualToString:@"hotspot.set_enabled"] ||
+               [method isEqualToString:@"hotspot.set_password"] ||
+               [method isEqualToString:@"config.set"] ||
+               [method isEqualToString:@"system.reset"]) {
+        rcvSec = 15;
     }
     struct timeval rcvTv = { .tv_sec = rcvSec, .tv_usec = 0 };
     struct timeval sndTv = { .tv_sec = 3, .tv_usec = 0 };

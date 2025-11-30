@@ -14,7 +14,7 @@
 
 static NSString *AGUsageString(void) {
     return @"Usage: airgatectl [--json] [-br|--brief] [-h|--help] [-v|--version] [--] <object> <action> [args...]\n"
-           @"       (Trailing --json is also accepted except on hotspot password, client rename, rpc, and config set)\n\n"
+           @"       (Trailing --json is also accepted except on hotspot password and client rename)\n\n"
            @"Objects (iproute2 style):\n"
            @"  link       list | show <if> | up <if> | down <if> | mtu <if> <val> | mac <if> <addr|random|restore> [--persist]\n"
            @"  route      list | get <dst_ip> | static list | static add <dst> [via <gw>] [dev <if>] | static del <dst>\n"
@@ -324,8 +324,6 @@ static BOOL AGIsFreeformValueCommand(NSArray<NSString *> *args) {
     if (args.count < 2) return NO;
     NSString *cmd = args[0];
     NSString *sub = args[1];
-    if ([cmd isEqualToString:@"rpc"]) return YES;
-    if ([cmd isEqualToString:@"config"] && [sub isEqualToString:@"set"]) return YES;
     if ([cmd isEqualToString:@"hotspot"] && [sub isEqualToString:@"password"]) return YES;
     if ([cmd isEqualToString:@"client"] && [sub isEqualToString:@"rename"]) return YES;
     return NO;
